@@ -1278,9 +1278,12 @@ class MarksTests(LocalTest):
         self.git("status")
         self.assertIn("monitor", self.ran())
 
-    def test_no_process_filter_is_run_which_ends_a_status_of_gits(self):
+    def test_no_process_filter_is_run(self):
+        # The control holds that a status of Git's runs the process filter, which then dies. How
+        # that status ends is Git's own and differs between versions of Git (128 on some, 0 on
+        # others), so it is not held here.
         self.planted(process=True)
-        self.assertEqual(self.nothing_ran("process").returncode, 128)
+        self.nothing_ran("process")
 
     def test_no_filter_of_a_submodules_own_configuration_is_run(self):
         inner = self.submodule()

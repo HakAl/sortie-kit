@@ -528,13 +528,17 @@ class HostReviewTests(ReviewFixture):
                 self.assertEqual((attempt["status"], attempt["repository"], state["last_review"]["outcome"]),
                                  ("complete", "unchanged", "ACCEPT"))
                 # The control: what Git ran for the host's two questions before, an archive and a status.
+                # Each is looked at alone: with a process filter both write the same word.
                 archive = subprocess.run(["git", "-C", str(self.target), "archive", "--format=tar", "HEAD"],
                                          capture_output=True, timeout=20)
+                self.assertEqual(sorted(set(log.read_text().split())), ["process"] if process else ["smudge"])
+                log.write_text("")
                 status = subprocess.run(["git", "--no-optional-locks", "-C", str(self.target), "-c", "core.fsmonitor=false",
                                          "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
                                         capture_output=True, timeout=20)
-                self.assertEqual(sorted(set(log.read_text().split())), ["process"] if process else ["clean", "smudge"])
-                self.assertEqual((archive.returncode, status.returncode), (128, 128) if process else (0, 0))
+                self.assertEqual(sorted(set(log.read_text().split())), ["process"] if process else ["clean"])
+                if not process:  # how Git ends when a process filter died differs between versions of Git
+                    self.assertEqual((archive.returncode, status.returncode), (0, 0))
 
     def test_a_reviewer_that_edits_a_file_and_restores_it_has_changed_the_repository(self):
         """A reviewer is told to change nothing, and the host cannot know what stood there in between."""

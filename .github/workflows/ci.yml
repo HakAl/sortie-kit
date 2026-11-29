@@ -52,6 +52,13 @@ jobs:
           python3 --version
           python3 -c 'import os, sys; want = os.environ["WANT"]; have = "%d.%d" % sys.version_info[:2]; sys.exit(0 if have == want else "python3 is " + have + ", not " + want)'
 
+      # Tests of what Git runs lean on Git's own behaviour, which differs
+      # between versions; a failure is read against the version printed here.
+      - name: The Git this job runs
+        run: |
+          command -v git
+          git --version
+
       - name: Every test in tests/
         run: python3 tests/run_suites.py
 
