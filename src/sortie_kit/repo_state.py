@@ -365,11 +365,11 @@ def unstaged_edits(root, listing, since, left):
     return seen
 
 
-PARTED = "\x01"  # stands where something that is no text stood in a line of a message, while it is read
-# Characters that count as printable and that a reader sees as nothing or as a blank: they part a line as
-# what is no text does. A list of those known here, not of all there are.
-UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
-                    "\U000e0100-\U000e01ef]")
+# Shared with `cli_words.last`, which reads the last words of a CLI by places too: the stand-in for
+# what is no text in a line of a message, and the characters that count as printable and that a reader
+# sees as nothing or as a blank. A list of those known, not of all there are.
+PARTED = cli_words.PARTED
+UNSEEN = cli_words.UNSEEN
 
 
 def message_of(raw):

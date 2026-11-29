@@ -13,6 +13,7 @@ filter by shape and no proof that no secret is shown.
 from __future__ import annotations
 
 from importlib.resources import files
+import itertools
 import json
 import re
 
@@ -37,9 +38,20 @@ FORMS = {"driver": "interactive_argv", "builder": "headless_argv", "reviewer": "
 # (a charset designation such as ESC ( B, which a terminal reset writes) and the
 # two-character escapes.
 CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]")
-NO_TEXT = "\ufffd"  # what a byte that is no UTF-8 decodes to: taken out, so that it cannot part a credential in two
+NO_TEXT = "\ufffd"  # what a byte that is no UTF-8 decodes to: a place in a line, read closed and as a space
 BREAK = re.compile(r"\r\n|\n|\r")
 MARK = "\x00"  # stands for LEFT_OUT while the masks run; no cleaned line holds it
+# Where something stood that is no text, a line is read both ways, closed and as a space (see `last`).
+PARTED = "\x01"  # stands where a control sequence or a byte that is no UTF-8 stood, while a line is read
+GAP = "\x02"  # stands where a character stood that is not printable and no whitespace, or one of UNSEEN
+PLACE = re.compile("[" + PARTED + GAP + "]+")
+BESIDE = re.compile("[ " + PARTED + GAP + "]* [ " + PARTED + GAP + "]*")  # a run with a space in it is that space
+PARTS = 8  # places of one line that are read both ways; a line with more is left out unread
+WORK = 256 * 1024  # characters read in all readings of one call; a line that would pass it is left out unread
+# Characters that count as printable and that a reader sees as nothing or as a blank: they part a line as
+# what is no text does. A list of those known here, not of all there are.
+UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+                    "\U000e0100-\U000e01ef]")
 
 SECRET_NAME = r"(?:key|token|secret|password|passwd|credential|cookie)"
 # What stands before a value: a name, a quote that may close the name, and `=` or `:`. The quote may
@@ -142,30 +154,75 @@ def masked(line):
     return re.sub(MARK + r"(?:\s*" + MARK + r")*", LEFT_OUT, line)
 
 
+def placed(line):
+    """One line with its places: single spaces between words, and PARTED or GAP, one character,
+    wherever something that is no text stood between two characters of text with no space beside
+    it. GAP where the place held anything but control sequences and bytes that are no UTF-8."""
+    line = "".join(c if c.isprintable() or c == PARTED else " " if c.isspace() else GAP for c in line)
+    line = PLACE.sub(lambda run: GAP if GAP in run.group() else PARTED, line).strip(" " + PARTED + GAP)
+    return BESIDE.sub(" ", line)
+
+
 def last(raw):
     """The last lines of what a CLI wrote, as a list of strings: at most LINES lines of
     at most LINE characters, TOTAL in all, from the last TAIL bytes of `raw`.
 
-    Decoded as UTF-8 with replacement; terminal control sequences removed; every
-    other character that is not printable becomes a space; a byte that is no UTF-8
-    is taken out; empty lines dropped; masked; and only then cut. Where `raw` holds
-    TAIL bytes or more its beginning may be the middle of a line, which the masks
-    could not read as what it was: the first line is then dropped whole, also when
-    it is the only one. What stands before a space in it may be the name or the
-    scheme word that tells a mask what the value after it is."""
+    Decoded as UTF-8 with replacement; empty lines dropped; masked; and only then cut.
+    Where `raw` holds TAIL bytes or more its beginning may be the middle of a line, which
+    the masks could not read as what it was: the first line is then dropped whole, also
+    when it is the only one. What stands before a space in it may be the name or the
+    scheme word that tells a mask what the value after it is.
+
+    What is no text is never simply taken out or made a space before the masks run.
+    Taken out, a control sequence between a word and a token joins the two and no mask
+    sees the token; made a space, a character inside a token makes two short words of
+    it. So each run of such things is a place: a control sequence, a byte that is no
+    UTF-8, a character that is not printable and no whitespace, a character of UNSEEN.
+    Whitespace that is not printable (a tab) is a space. A place at an edge of a line
+    is dropped, and a place beside a space is that space, since every mask takes
+    whitespace as any amount of it. A line with places left is read in every way, each
+    place closed or a space, and every reading is masked. Where the masked readings are
+    equal once whitespace is taken out of them, one of them is shown: a place of
+    control sequences and bytes that are no UTF-8 alone closed, any other a space.
+    Where they are not, the whole line is left out: no reading says where in the others
+    the thing stands. The readings double with each place, so a line with more than
+    PARTS places is left out unread, and so is one whose readings would take the call
+    past WORK characters. A line with no place is masked once and is not counted in that."""
     if not isinstance(raw, (bytes, bytearray)) or not raw:
         return []
     partial = len(raw) >= TAIL
-    text = CONTROL.sub("", bytes(raw[-TAIL:]).decode("utf-8", "replace")).replace(NO_TEXT, "")
+    # A sequence is marked before the text is split: one that holds a line break splits nothing.
+    text = bytes(raw[-TAIL:]).decode("utf-8", "replace").replace(PARTED, GAP)
+    text = UNSEEN.sub(GAP, CONTROL.sub(PARTED, text).replace(NO_TEXT, PARTED))
     lines = BREAK.split(text)
     if partial:
         lines = lines[1:]
-    cleaned = []
-    for line in lines:
-        line = " ".join("".join(c if c.isprintable() else " " for c in line).split())
-        if line:
+    # A mask makes no line empty, so the last LINES lines that are left are all that is read.
+    cleaned, work = [], 0
+    for line in [line for line in map(placed, lines) if line][-LINES:]:
+        kinds = PLACE.findall(line)
+        if not kinds:
             cleaned.append(masked(line))
-    out = [line if len(line) <= LINE else line[:LINE - len(CUT)] + CUT for line in cleaned[-LINES:]]
+            continue
+        cost = len(line) << min(len(kinds), PARTS)
+        if len(kinds) > PARTS or work + cost > WORK:
+            cleaned.append(LEFT_OUT)
+            continue
+        work += cost
+        parts = PLACE.split(line)
+        join = lambda gaps: parts[0] + "".join(gap + part for gap, part in zip(gaps, parts[1:]))
+        # Each reading is masked once, the one that is shown among them; readings that differ end the line.
+        shown, seen = tuple("" if kind == PARTED else " " for kind in kinds), set()
+        for gaps in itertools.product(("", " "), repeat=len(kinds)):
+            reading = masked(join(gaps))
+            seen.add("".join(reading.split()))
+            if gaps == shown:
+                line = reading
+            if len(seen) > 1:
+                line = LEFT_OUT
+                break
+        cleaned.append(line)
+    out = [line if len(line) <= LINE else line[:LINE - len(CUT)] + CUT for line in cleaned]
     while out and sum(len(line) for line in out) > TOTAL:
         out = out[1:]
     return out

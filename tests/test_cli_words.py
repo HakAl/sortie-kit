@@ -91,11 +91,12 @@ class LastTests(unittest.TestCase):
                 ('{\\"Set-Cookie\\":\\"sid=abc\\"}', '{\\"Set-Cookie\\":\\"' + LEFT + '\\"}'),
                 ('password: "two words ' + 'here" was refused', 'password: "' + LEFT + '" was refused'),
                 ("api_key\x1b(B=" + "short" + "secret", "api_key=" + LEFT),
-                ("key s" + "k-ab\ufffd1234567890 refused", "key " + LEFT + " refused")):
+                # What is no text inside a credential: closed it is one, as a space it is two short words that
+                # no mask takes. The readings differ, so the whole line goes (see PlacesTests).
+                ("key s" + "k-ab\ufffd1234567890 refused", LEFT)):
             with self.subTest(line=line):
                 self.assertEqual(cli_words.last(line.encode()), [wanted])
-        # A byte that is no text inside a credential does not make two short words of it.
-        self.assertEqual(cli_words.last(b"key s" + b"k-ab\xff1234567890 refused"), ["key " + LEFT + " refused"])
+        self.assertEqual(cli_words.last(b"key s" + b"k-ab\xff1234567890 refused"), [LEFT])
 
     def test_a_quote_inside_a_value_does_not_end_it_however_often_the_text_was_encoded(self):
         """Major of the merge gate: in a JSON text that is itself a string the quotes of a field have
@@ -181,6 +182,144 @@ class LastTests(unittest.TestCase):
         self.assertEqual(said("timeout", -9, True, out, err), [])
         self.assertEqual(said("stopped: host stopped; stop not confirmed", -15, True, out, err), [])
         self.assertEqual(said(cli_words.LATE, 1, True, out, err), ["the error"])
+
+
+ESC = "\x1b[0m"  # a control sequence of a terminal, as a CLI that colours its output writes beside words
+OSC = "\x1b]0;a title\x07"
+BLANK = "\u2800"  # printable, seen as a blank, and no whitespace to a mask: one of cli_words.UNSEEN
+VALUE = "my" + "secret12345678"
+SPLIT = ("qR7p", "9sT2uV4w")  # a made-up token in two pieces
+
+
+class PlacesTests(unittest.TestCase):
+    """R56: where something that is no text stood (a control sequence, a byte that is no UTF-8, a
+    character that is not printable, a character seen as nothing) a line is read both ways, closed and
+    as a space. One masked reading is shown when all readings agree, and the whole line is left out
+    when they do not. Before, a sequence between a word and a token joined the two and no mask saw
+    the token."""
+
+    def one(self, line):
+        got = cli_words.last(line if isinstance(line, bytes) else line.encode())
+        self.assertEqual(len(got), 1, got)
+        return got[0]
+
+    def test_what_is_no_text_between_a_word_and_a_credential_does_not_let_it_through(self):
+        for line, secret in (("see" + ESC + PAT, PAT), (b"see\xff" + PAT.encode(), PAT), ("see" + OSC + PAT, PAT),
+                             ("Bearer" + ESC + VALUE, VALUE),
+                             ("foo" + ESC + "Authorization: " + VALUE, VALUE),
+                             ("foo" + ESC + "Cookie: a b " + VALUE, VALUE)):
+            with self.subTest(line=line):
+                got = self.one(line)
+                self.assertNotIn(secret, got)
+                self.assertNotIn(secret[-8:], got)
+                self.assertEqual(got, LEFT)
+
+    def test_a_character_seen_as_a_blank_is_such_a_place_too(self):
+        self.assertEqual(self.one("Bearer" + BLANK + VALUE), LEFT)
+        # The readings agree, and what is shown is one of them, masked: the character itself is not shown.
+        got = self.one("api_key" + BLANK + "=" + "short" + "secret")
+        self.assertEqual(got, "api_key =" + LEFT)
+        # Beside a space it is that space.
+        self.assertEqual(self.one("Bearer " + BLANK + VALUE), "Bearer " + LEFT)
+        self.assertEqual(self.one("Bearer" + BLANK + " " + VALUE), "Bearer " + LEFT)
+        self.assertEqual(cli_words.last((BLANK * 3 + "\n" + BLANK + "the error" + BLANK + "\n").encode()), ["the error"])
+
+    def test_a_character_that_is_not_printable_inside_a_token_does_not_make_two_short_words_of_it(self):
+        for gap in ("\x00", "\x07"):
+            with self.subTest(gap=gap):
+                got = self.one("see " + PAT[:8] + gap + PAT[8:])
+                self.assertEqual(got, LEFT)
+
+    def test_a_line_that_no_single_reading_gets_right_is_left_out(self):
+        """The merge gate's case on R53, for these lines: in the first two one place has to be a space
+        and another closed before a mask sees the token. The third has one place, inside the token, and
+        the reading with a space there masks nothing."""
+        for line in ("note\tBearer" + ESC + SPLIT[0] + "\x00" + SPLIT[1],
+                     "note" + ESC + "Bearer\x00" + SPLIT[0] + ESC + SPLIT[1],
+                     "note\tBearer\t" + SPLIT[0] + ESC + SPLIT[1]):
+            with self.subTest(line=line):
+                got = self.one(line)
+                self.assertEqual(got, LEFT)
+
+    def test_readings_that_agree_keep_the_words(self):
+        uuid = "3f2a9c1e-7b4d-4e2a-9c1e-7b4d4e2a9c1e"
+        for line, wanted in (
+                ("[\x1b[31mERROR" + ESC + "] request " + uuid + " failed", "[ERROR] request " + LEFT + " failed"),
+                ("foo" + ESC + "\tbar", "foo bar"),
+                ("a  \t b", "a b"),
+                ("\x1b[31msee " + PAT + ESC, "see " + LEFT),
+                ("see\t" + PAT, "see " + LEFT),
+                ("key=a" + ESC + PAT, "key=" + LEFT),  # by one mask or by two: what is kept is the same text
+                ("model" + ESC + "name is" + "\x00" + "gone", "modelname is gone")):
+            with self.subTest(line=line):
+                self.assertEqual(self.one(line), wanted)
+
+    def test_a_place_beside_a_space_is_that_space(self):
+        words = ["w%d" % n for n in range(12)]
+        self.assertEqual(self.one(" ".join("\x1b[1m" + word + ESC for word in words)), " ".join(words))
+
+    def test_doubling_a_space_changes_nothing_that_a_mask_leaves_out(self):
+        """What the rule above rests on: every mask takes whitespace as any amount of it. Asked of
+        `masked` itself, since `last` makes one space of any run before a mask sees the line."""
+        bare = lambda text: "".join(text.split())
+        lines = ["api_key=" + MIXED + " was refused", '{"error": "bad", "api_key": "' + MIXED + '", "n": 1}',
+                 "ACCESS_TOKEN: abc", "client_secret = 'hunter2" + "hunter2'", "Authorization: Bearer " + MIXED,
+                 "authorization=Basic dXNlcjpwYXNz", "sent Bearer " + MIXED + " and was refused",
+                 "Set-Cookie: session=abc; Path=/", "token " + PAT + " expired", "key " + KEYLIKE + " is not valid",
+                 "id " + "0123456789abcdef" * 4 + " unknown", 'Authorization: Digest username="alice", nonce="short' + 'nonce"',
+                 'password: "two words ' + 'here" was refused', "fetch https://user:pass" + "word@example.invalid/x failed",
+                 "foo Cookie: a b " + VALUE, "note Bearer " + VALUE + " then"]
+        for line in lines:
+            first = cli_words.masked(line)
+            self.assertIn(LEFT, first)
+            for at, c in enumerate(line):
+                if c == " ":
+                    with self.subTest(line=line, at=at):
+                        self.assertEqual(bare(cli_words.masked(line[:at] + " " + line[at:])), bare(first))
+
+    def test_lines_of_sequences_alone_take_none_of_the_six(self):
+        real = ["line %d" % n for n in range(6)]
+        raw = "\n".join(real) + "\n" + (ESC + "\n" + " \t\n" + OSC + ESC + "\n" + BLANK + "\n") * 3
+        self.assertEqual(cli_words.last(raw.encode()), real)
+
+    def test_a_sequence_that_holds_a_line_break_splits_nothing(self):
+        osc = "\x1b]0;a\nb\x07"
+        self.assertEqual(cli_words.last(("one" + osc + " two\nthree\n").encode()), ["one two", "three"])
+        # In a full tail the first line goes, as it does without the sequence.
+        full = ("x" * cli_words.TAIL + "\none" + osc + " two\nthree\n").encode()
+        self.assertEqual(cli_words.last(full), ["one two", "three"])
+
+    def test_the_readings_are_bounded_in_number_and_in_work(self):
+        self.assertEqual((cli_words.PARTS, cli_words.WORK), (8, 256 * 1024))
+        glued = lambda places: "a" + (ESC + "b") * places
+        self.assertEqual(self.one(glued(8)), "a" + "b" * 8)
+        self.assertEqual(self.one(glued(9)), LEFT)
+        # The cost of a line is its length times the number of its readings. A line that would take the
+        # call past the bound is left out unread; one after it that still fits is read.
+        with mock.patch.object(cli_words, "WORK", 4 * len("one tw o") + 2 * len("a b")):
+            got = cli_words.last(("one" + ESC + "tw" + ESC + "o\n" + "long" + ESC + "er" + ESC + "line\n" + "a" + ESC + "b\n").encode())
+        self.assertEqual(got, ["onetwo", LEFT, "ab"])
+        with mock.patch.object(cli_words, "masked", side_effect=cli_words.masked) as asked:
+            self.assertEqual(self.one(glued(9)), LEFT)
+            self.assertEqual(self.one("x" * 2000 + (ESC + "y") * 8), LEFT)  # 2008 characters, 256 readings
+        asked.assert_not_called()
+        # Each reading is masked once, the one that is shown among them, and a line whose readings
+        # differ is read no further than the reading that shows it.
+        with mock.patch.object(cli_words, "masked", side_effect=cli_words.masked) as asked:
+            self.assertEqual(self.one(glued(3)), "abbb")
+        self.assertEqual(asked.call_count, 8)
+        with mock.patch.object(cli_words, "masked", side_effect=cli_words.masked) as asked:
+            self.assertEqual(self.one("see" + ESC + PAT + (ESC + "b") * 5), LEFT)
+        self.assertLess(asked.call_count, 64)
+
+    def test_the_names_shared_with_the_reading_of_a_commit_message_are_the_same_objects(self):
+        from sortie_kit import repo_state
+        self.assertIs(repo_state.UNSEEN, cli_words.UNSEEN)
+        self.assertIs(repo_state.PARTED, cli_words.PARTED)
+
+    def test_a_character_that_is_the_stand_in_itself_is_read_as_any_that_is_not_printable(self):
+        self.assertEqual(self.one("model\x01gone\x02now"), "model gone now")
+        self.assertEqual(self.one("see " + PAT[:8] + "\x01" + PAT[8:]), LEFT)
 
 
 class KnobsTests(unittest.TestCase):
@@ -285,6 +424,20 @@ class TurnWordsTests(Waiting, LifecycleFixture):
         text, doc = self.report()
         self.assertNotIn(tail, text)
         self.assertNotIn(tail, json.dumps(doc))
+        self.assertIn("left out", text)
+
+    def test_a_token_after_a_control_sequence_reaches_neither_the_driver_nor_the_report(self):
+        """R56, end to end: a CLI that colours its output prints a scheme word, a sequence and a value."""
+        value = "my" + "secret12345678"
+        self.begin(running=True)
+        self.prints(b"working...\nsent Bearer\x1b[0m" + value.encode() + b" and was refused\n")
+        self.end_turn(1)
+        result = self.wait()
+        self.assertEqual(result["last_turn"]["said"], ["working...", LEFT])
+        self.assertNotIn(value, json.dumps(result))
+        text, doc = self.report()
+        self.assertNotIn(value, text)
+        self.assertNotIn(value, json.dumps(doc))
         self.assertIn("left out", text)
 
     def test_the_report_shows_the_lines_under_the_turn_as_inert_text(self):

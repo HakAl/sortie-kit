@@ -1307,6 +1307,32 @@ class ExportTests(LocalTest):
         new = inside(inner, "rev-parse", "HEAD")
         return base, self.commit(), old, new, inner
 
+    def test_the_patch_runs_no_text_conversion_the_repository_names(self):
+        """A text conversion is a command of the repository's that Git runs to show a file in a diff:
+        `diff.NAME.textconv` in the configuration and one line under the Git directory, with nothing
+        committed. A builder can write both. Held here for the patch of a review; the three other
+        commands of the host that compare pass the same flag and are held by it and by one probe."""
+        (self.target / "data.bin").write_text("old\n")
+        base = self.commit()
+        (self.target / "data.bin").write_text("new\n")
+        head = self.commit()
+        self.git("config", "diff.spy.textconv", self.tool("textconv", 'cat "$1"'))
+        (self.target / ".git/info/attributes").write_text("*.bin diff=spy\n")
+        # The control: a diff with every flag of the review's patch but the one against a text
+        # conversion runs the helper. Only whether it ran is asked, nothing of how Git ended.
+        flags = ["diff", "--no-color", "--no-ext-diff", *repo_state.SUBMODULES, "-M"]
+        self.assertNotIn("--no-textconv", flags)
+        subprocess.run(["git", "-C", str(self.target), *flags, base, head, "--"], capture_output=True, timeout=20)
+        self.assertIn("textconv", self.log.read_text().split())
+        self.log.write_text("")
+        for start in (base, None):
+            with self.subTest(start=start):
+                patch = review_dir.patch(self.target, start, head, 20).decode()
+                self.assertEqual(self.log.read_text(), "")
+                self.assertIn("+new\n", patch)
+                if start:
+                    self.assertIn("-old\n", patch)
+
     def test_the_patch_of_a_moved_submodule_starts_nothing_in_the_submodule(self):
         # With `diff.submodule=diff` Git starts a diff of its own inside the submodule, which
         # reads the submodule's configuration: an external diff named there runs whatever the

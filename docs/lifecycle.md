@@ -1030,7 +1030,11 @@ This was probed with Git 2.54.0 on one machine and with no other version.
 "Nothing" is what those probes and the tests show for the settings they
 plant (filters, hooks, a monitor, a pager, a text conversion, an external
 diff, also in a submodule's configuration), and no proof for a setting
-nobody thought of.
+nobody thought of. For a text conversion the two are not the same: a test
+plants one and holds that the patch of a review does not run it, with and
+without a base. The three other commands of the host that compare (two
+`git diff-index` and one `git log`) pass the same `--no-textconv`, and for
+them there is the flag and one probe and no test.
 
 **The reviewer's tree.** The host lists the commit's tree and reads its
 objects (`git ls-tree`, one `git cat-file --batch`) and writes the files
@@ -1120,9 +1124,11 @@ quotes, and beside the quote it names what a person can change, in sentences
 made from the signed seat alone.
 
 What is quoted are the last lines that came through the pipe the host holds:
-at most 6 lines of at most 200 characters, 800 in all, from the last 8 KiB,
-with terminal control sequences removed and bytes that are no UTF-8 taken
-out. The host keeps that end of each pipe in memory while the process runs,
+at most 6 lines of at most 200 characters, 800 in all, from the last 8 KiB.
+A terminal control sequence, a byte that is no UTF-8 and a character that
+is not printable are not shown; a line that holds one between two words is
+read as "What is left out" below says, and may be left out whole. The host
+keeps that end of each pipe in memory while the process runs,
 so the quote is the end of what was printed also when the log is full at
 4 MiB, and what a seat wrote into a file under `logs/` is not quoted.
 
@@ -1222,13 +1228,49 @@ the file people pass on. Before any line is cut, these are replaced by
 Where more than 8 KiB were printed, the first line of what is kept may be the
 end of a longer one, which no mask could read as what it was: it is dropped
 whole, also when it is the only line, so of one line longer than 8 KiB
-nothing is quoted. A charset escape of a terminal and a byte that is no
-UTF-8 are taken out before the masks run, so that neither parts a credential
-into two words that are each too short to be seen as one.
+nothing is quoted.
+
+A CLI that colours its output writes terminal control sequences beside
+words. Taken out, a sequence between a word and a credential joins the two,
+and a mask that needs the beginning of a word there (2 and 4 of the five)
+then does not see the credential. Made a space, a
+character inside a credential parts it into two words that are each too
+short to be seen as one. So neither is done before the masks run. Each run
+of such things is a place: a control sequence, a byte that is no UTF-8, a
+character that is not printable and is no whitespace (a NUL, a BEL), and
+one of some characters that count as printable and are seen as nothing or
+as a blank. A tab and other whitespace that is not printable is a space. A
+place at the beginning or the end of a line is dropped, and a place beside
+a space is that space, since every mask takes whitespace as any amount of
+it. So a coloured word with spaces around it costs nothing. A line with
+places left is read in every way, each place closed or a space, and every
+reading is masked. Where all readings keep the same text once whitespace is
+taken out of them, one of them is shown: a place of control sequences and
+bytes that are no UTF-8 alone is closed in it, any other is a space. Where
+they do not, the whole line is `[left out]`, since no reading says where in
+the others the thing stands. `see`, a colour reset and a token is such a
+line: its words are lost with the token.
+
+The readings double with each place. A line with more than 8 places is
+`[left out]` unread, and so is a line whose readings would take the quote
+of one CLI past 256 KiB of characters read; a line with no place is read
+once and is not counted in that. Measured on one machine with
+made-up lines, the slowest quote took about 0.04 seconds, where one without
+places takes about 0.002. The report reads these lines inside its time
+budget, and the host where it holds its lock.
 
 **This is a filter by shape and no proof that no secret is shown.** A short
 secret that none of the five names is shown. A path keeps its slashes and
-dots and is shown. The whole output stays where it was, in the logs of the
+dots and is shown. A credential with a blank in it, a space or a tab, is
+two words to the masks and may be shown in two pieces. The characters seen
+as nothing or as a blank are a list of those known here: another one that
+is printable and no whitespace still joins a word to a credential. The
+readings of a line are compared by the text they keep, not by what they
+leave out. `key=a`, a colour reset and a token gives `key=[left out]` in
+both readings, by one mask in the one and by two in the other, and that is
+shown: readings that leave out different things and keep the same text
+count as agreeing. No real agent CLI was run for this, so how many lines of
+real coloured output lose their words is not measured. The whole output stays where it was, in the logs of the
 shift on your machine; the report did not hold any of it before and now
 holds these lines, and the driver, which could read the log before, is
 handed them. Nothing is quoted of a turn or a review the host stopped, and
