@@ -145,9 +145,13 @@ class BuilderHost:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", HOME=str(self.shift / "scratch"),
                    TMPDIR=str(self.shift / "scratch"), TMP=str(self.shift / "scratch"), TEMP=str(self.shift / "scratch"))
-        result = subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", "-C", str(self.admission.trust.repo),
+        # No pager of the repository's and nothing read from the input. `worktree add` is a checkout
+        # and runs the repository's smudge filter, as the builder that asks for it could itself.
+        result = subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", "--no-pager",
+                                 "-C", str(self.admission.trust.repo),
                                  "-c", "core.hooksPath=" + str(self.shift / "scratch" / "empty-hooks"),
-                                 "-c", "core.fsmonitor=false", *args], env=env, capture_output=True,
+                                 "-c", "core.fsmonitor=false", *args], env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True,
                                 timeout=min(5, seconds, self.driver.active_seconds()))
         if result.returncode:
             raise Refused("scratch Git operation refused: " + result.stderr.decode("utf-8", "replace")[:500])

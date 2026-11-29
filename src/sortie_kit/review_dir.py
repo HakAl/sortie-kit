@@ -2,9 +2,10 @@
 
 Nothing here starts a reviewer. One directory is made for one run of one
 review, under the shift: the review instructions, the brief, the plan, the
-task's whole patch and a plain export of the files (`git archive`, not a
-linked worktree, so nothing the reviewer does there reaches the repository's
-Git data). The reviewer is started in that directory.
+task's whole patch and a plain export of the files (written by the host
+itself from the commit's objects, not a linked worktree, so nothing the
+reviewer does there reaches the repository's Git data). The reviewer is
+started in that directory.
 
 Beside them, under `evidence/`, is what the host took from the builder for
 the task: each receipt it consumed, the files those receipts name, from the
@@ -13,18 +14,29 @@ statement of what it took, when, what it checked and what is not shown. A
 reviewer asked to check that something was done and reported can then read
 the report. Nothing of it can fail a review: what cannot be shown is named.
 
-`git archive` leaves out paths the tree itself marks `export-ignore`. The
-patch beside it is made without that rule and shows every change, the
-attribute included.
+The export holds every path of the commit with the bytes the commit holds.
+The host lists the commit's tree and reads its objects (`git ls-tree`, one
+`git cat-file --batch`) and writes the files itself. It asks for no archive
+and no checkout: `git archive` runs the repository's smudge or process
+filter, for which a filter in the repository's configuration and one line in
+`.git/info/attributes` are enough, on every run of every review. No attribute
+is read, so a path marked `export-ignore` is there, `export-subst` is not
+expanded and no line ending is converted, as in the patch beside it.
+
+How the host tells that a review changed something is `snapshot`: its own
+marks of the repository (`repo_state.marks`), and no `git status`, which runs
+the repository's clean filter.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import posixpath
+import select
 import stat
 import subprocess
-import tarfile
 import time
 
 from . import cli_words, receipts, repo_state, review
@@ -33,7 +45,14 @@ from .receipt_schema import decode
 
 FOLDER = "reviews"
 PATCH_LIMIT = 16 * 1024 * 1024
-TREE_LIMIT = 1024 * 1024 * 1024  # bytes of the exported archive
+TREE_LIMIT = 1024 * 1024 * 1024  # bytes of the files of an exported commit, by its listing
+TREE_LISTING = 64 * 1024 * 1024  # bytes read of the listing of a commit's tree
+TREE_ENTRIES = 500000  # entries of that listing
+LINK_LIMIT = 4096  # bytes of what a link of the commit names
+FILE_MODES = {"100644": 0o644, "100755": 0o755}
+LINK_MODE, SUBMODULE_MODE = "120000", "160000"
+LATE_EXPORT = "the export for the review did not finish in its time"
+ANSWER = "Git did not give an object of the commit as its listing names it"
 NAME = review.re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -60,17 +79,32 @@ NAME_LENGTH = 200
 UNREAD = "what its look gave is not in a form it can state"
 
 
-def git(repo, args, seconds, *, stdout=subprocess.PIPE):
-    """One read-only Git command on the repository, as the receipt check runs them:
-    no inherited Git variables, no optional locks, no replaced objects, no prompt."""
-    if seconds <= 0:
-        raise Refused("no time was left for a Git command")
+def quiet(repo, *args):
+    """The words of one Git command on the repository that runs nothing the repository's
+    own configuration names: no hook, no file-system monitor, no pager, and no replaced
+    object is followed. Refused when the directory has no `.git` of its own, so that Git
+    does not answer from a repository further up."""
+    if not os.path.lexists(os.path.join(str(repo), ".git")):
+        raise Refused("there is no .git at the repository root")
+    return ["git", "--no-optional-locks", "--no-replace-objects", "--no-pager", "-C", str(repo),
+            "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull, *args]
+
+
+def clean_env():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+def git(repo, args, seconds, *, stdout=subprocess.PIPE):
+    """One read-only Git command on the repository, as the receipt check runs them:
+    no inherited Git variables, no optional locks, no replaced objects, no prompt,
+    no input, and no hook, monitor or pager of the repository's."""
+    if seconds <= 0:
+        raise Refused("no time was left for a Git command")
     try:
-        result = subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", "-C", str(repo),
-                                 "-c", "core.fsmonitor=false", *args],
-                                env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE, timeout=seconds)
+        result = subprocess.run(quiet(repo, *args), env=clean_env(), stdin=subprocess.DEVNULL, stdout=stdout,
+                                stderr=subprocess.PIPE, timeout=seconds)
     except subprocess.TimeoutExpired as exc:
         raise Refused("a Git command did not finish in its time: git " + args[0]) from exc
     except OSError as exc:
@@ -89,15 +123,21 @@ def head(repo, seconds=5):
     raise Refused("the repository's current commit could not be read")
 
 
-def snapshot(repo, seconds=5):
-    """The repository's commit and status, to compare before and after a review.
-    The shift itself is under an excluded directory and is no part of the status."""
-    end = time.monotonic() + seconds
-    at = head(repo, seconds)
-    result = git(repo, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"], end - time.monotonic())
-    if result.returncode:
-        raise Refused("the repository's status could not be read")
-    return dict(head=at, status_sha256=hashlib.sha256(result.stdout).hexdigest())
+def snapshot(repo, seconds=5, start=None):
+    """What the host compares before and after a run of a reviewer: the repository's
+    commit and the host's own marks of the index, of each tracked file and of what is
+    untracked (`repo_state.marks`). Nothing is asked of Git but listings, so that no
+    filter of the repository's is run, and a file that was edited and then restored
+    reads as changed. The shift itself is under an excluded directory and is no part
+    of it. `start` is the look taken when the shift began: a repository whose Git
+    directories are no longer those is refused. Refused with the reason, which names
+    the bound, when the marks cannot be taken whole."""
+    if seconds <= 0:
+        raise Refused("no time was left to look at the repository")
+    try:
+        return repo_state.marks(repo, seconds, start=start)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise Refused("the repository could not be looked at: " + str(exc)[:200]) from exc
 
 
 def empty_tree(repo, seconds):
@@ -115,7 +155,8 @@ def patch(repo, base, commit, seconds):
         if value is not None and not review.COMMIT.fullmatch(value):
             raise Refused("a patch is made between full commit IDs")
     start = base if base is not None else empty_tree(repo, end - time.monotonic())
-    result = git(repo, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", start, commit, "--"],
+    result = git(repo, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", *repo_state.SUBMODULES, "-M",
+                        start, commit, "--"],
                  end - time.monotonic())
     if result.returncode:
         raise Refused("the task's patch could not be made")
@@ -124,62 +165,328 @@ def patch(repo, base, commit, seconds):
     return result.stdout
 
 
-def member_ok(member):
-    name = member.name
-    return ((member.isreg() or member.isdir()) and name and not name.startswith("/")
-            and ".." not in name.split("/") and "\x00" not in name)
+def listing(repo, commit, seconds):
+    """The entries of the commit's tree as (mode, object, size, parts of the path), in
+    Git's order: every file, link and submodule, and nothing else. One `git ls-tree`,
+    read as it comes and ended at a bound. Refused for an entry the host does not write:
+    another mode or kind, a path that is empty or absolute, or a part of one that is
+    empty, `.`, `..` or `.git` in any case of its letters, which a tree made by hand can
+    hold and under which a reviewer's Git would find a repository. Refused before
+    anything is read when the files come to more than TREE_LIMIT."""
+    if seconds <= 0:
+        raise Refused(LATE_EXPORT)
+    try:
+        out, code, cut = repo_state.run(quiet(repo, "ls-tree", "-r", "-z", "-l", commit), None, seconds, None, TREE_LISTING)
+    except OSError as exc:
+        raise Refused("Git could not be run: " + str(exc)[:200]) from exc
+    if cut and len(out) >= TREE_LISTING:
+        raise Refused("the repository is too large to export for a review: the listing of the commit is longer than "
+                      + str(TREE_LISTING) + " bytes")
+    if cut:
+        raise Refused(LATE_EXPORT)
+    if code:
+        raise Refused("the commit could not be exported for the review")
+    # Counted before it is split: 64 MiB of short names are millions of entries.
+    if out.count(b"\0") > TREE_ENTRIES:
+        raise Refused("the repository holds too many files to export for a review: more than " + str(TREE_ENTRIES))
+    rows = repo_state.entries(out, False)
+    found, total = [], 0
+    for row in rows:
+        meta, tab, name = row.partition(b"\t")
+        fields = meta.decode("ascii", "replace").split()
+        if not tab or len(fields) != 4:
+            raise Refused("the commit holds an entry in a form the host does not know")
+        mode, kind, oid, size = fields
+        if len(oid) not in (40, 64) or not set(oid) <= repo_state.OBJECT:
+            raise Refused("the commit holds an entry in a form the host does not know")
+        if mode == SUBMODULE_MODE and kind == "commit" and size == "-":
+            size = None
+        elif (mode in FILE_MODES or mode == LINK_MODE) and kind == "blob" and size.isascii() and size.isdigit():
+            size = int(size)
+            total += size
+        else:
+            raise Refused("the commit holds an entry of a kind the host does not write (mode " + mode[:12] + ")")
+        parts = os.fsdecode(name).split("/")
+        if not name or any(part in ("", ".", "..") or part.lower() == ".git" for part in parts):
+            raise Refused("the commit holds a name the host does not write: a path that is empty or absolute, or "
+                          "that has a part that is empty, `.`, `..` or `.git`")
+        if mode == LINK_MODE and size > LINK_LIMIT:
+            raise Refused("the commit holds a link that names more than " + str(LINK_LIMIT) + " bytes")
+        found.append((mode, oid, size, parts))
+    if total > TREE_LIMIT:
+        raise Refused("the repository is too large to export for a review")
+    return found
+
+
+def batch_command(repo):
+    """One command that gives the bytes of every object asked for. No `--filters` and no
+    `--textconv`: the bytes are the commit's, and no attribute is read."""
+    return quiet(repo, "cat-file", "--batch")
+
+
+def batch(repo, names):
+    """`batch_command` started, with the object names it is asked for read from the open
+    file `names`, so that the host never writes to it while it reads from it. Its error
+    output goes nowhere: nobody reads it, and it must not fill a pipe."""
+    return subprocess.Popen(batch_command(repo), env=clean_env(), stdin=names, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+
+
+class Answers:
+    """What a batch command prints, read with one deadline: every read waits no longer
+    than until `end`, and one that passes it is the refusal LATE_EXPORT."""
+    def __init__(self, child, end):
+        self.fd, self.end, self.held, self.at = child.stdout.fileno(), end, b"", 0
+
+    def more(self):
+        """The next bytes, empty at the end of the output."""
+        left = self.end - time.monotonic()
+        if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+            raise Refused(LATE_EXPORT)
+        return os.read(self.fd, 1024 * 1024)
+
+    def fill(self):
+        """What is held and not yet taken, with the next bytes after it. False at the end of the output."""
+        chunk = self.more()
+        self.held, self.at = self.held[self.at:] + chunk, 0
+        return bool(chunk)
+
+    def header(self):
+        while True:
+            cut = self.held.find(b"\n", self.at)
+            if cut >= 0:
+                line, self.at = self.held[self.at:cut], cut + 1
+                return line
+            if len(self.held) - self.at >= 200 or not self.fill():
+                raise Refused(ANSWER)
+
+    def body(self, size, write):
+        """`size` bytes handed to `write` as they come, and the line feed after them."""
+        while size:
+            if self.at >= len(self.held) and not self.fill():
+                raise Refused(ANSWER)
+            piece = self.held[self.at:self.at + size]
+            self.at += len(piece)
+            size -= len(piece)
+            write(piece)
+        if self.at >= len(self.held):
+            self.fill()
+        if self.held[self.at:self.at + 1] != b"\n":
+            raise Refused(ANSWER)
+        self.at += 1
+
+    def ended(self):
+        return self.at >= len(self.held) and not self.more()
+
+
+class Tree:
+    """The directory an export is written into, reached one component at a time from its
+    own descriptor and never through a link: the export makes its links last. The
+    directory of the last path stays open, since a listing is sorted."""
+    def __init__(self, where):
+        self.root, self.at, self.fd = os.open(where, DIRECTORY), None, None
+
+    def parent(self, parts):
+        """A descriptor of the directory of the path, made where it is missing; None when
+        a name on the way is taken by something that is no directory."""
+        if self.at != parts[:-1] or self.fd is None:
+            self.drop()
+            fd = os.dup(self.root)
+            try:
+                for part in parts[:-1]:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=fd)
+                        made = True
+                    except FileExistsError:
+                        made = False
+                    try:
+                        inner = os.open(part, DIRECTORY, dir_fd=fd)
+                    except (NotADirectoryError, FileNotFoundError):
+                        os.close(fd)
+                        return None
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP, errno.EMLINK):
+                            os.close(fd)
+                            return None
+                        raise
+                    os.close(fd)
+                    fd = inner
+                    if made:
+                        os.fchmod(fd, 0o755)  # whatever the umask, as a file's mode is set
+            except OSError:
+                os.close(fd)
+                raise
+            self.at, self.fd = parts[:-1], fd
+        return self.fd
+
+    def drop(self):
+        if self.fd is not None:
+            os.close(self.fd)
+        self.at = self.fd = None
+
+    def close(self):
+        self.drop()
+        os.close(self.root)
+
+
+def leaves(parts, target):
+    """Whether a link at the path, naming `target`, is absolute or leaves the tree by
+    its own words alone, read from where it stands and through no other link."""
+    if target.startswith("/"):
+        return True
+    reached = posixpath.normpath(posixpath.join("/".join(parts[:-1]), target))
+    return reached == ".." or reached.startswith("../")
 
 
 def export(repo, commit, where, seconds):
-    """Write the files of `commit` under the new directory `where`. Returns how many
-    entries the archive held that were not written (links and special files when
-    this Python has no extraction filter)."""
+    """Write the files of `commit` under the new directory `where`, each with the bytes
+    the commit holds: nothing of the repository's is run for it and no attribute is
+    read. A file gets the mode 644, or 755 where the commit marks it executable; a
+    submodule is an empty directory; a link is made as a link, after every file, so
+    that no file is written through one.
+
+    Refused, the whole of it: a name the host does not write (see `listing`); a link
+    that names an absolute path, more than LINK_LIMIT bytes or a NUL, or that, resolved
+    as it stands in the finished tree, leaves it; an answer of Git's that is not the
+    object asked for; a bound of size or time. The links made are taken out again
+    before a refusal for one of them.
+
+    A path whose name is there already, or on whose way something stands that is no
+    directory (two names of the commit that differ only in case, on a file system that
+    takes them for one; a tree that holds one name twice), is not written. Returns how
+    many those are: the reviewer is told."""
     end = time.monotonic() + seconds
     if not review.COMMIT.fullmatch(commit):
         raise Refused("an export is of a full commit ID")
     os.mkdir(where, 0o700)
-    # The archive of a commit that holds no file is a header and nothing else, which
-    # tarfile refuses to read: such a commit is exported as the empty directory.
-    tree = git(repo, ["rev-parse", "--verify", "--quiet", commit + "^{tree}"], end - time.monotonic())
-    if tree.returncode:
-        raise Refused("the commit could not be exported for the review")
-    if tree.stdout.decode("ascii", "replace").strip() == empty_tree(repo, end - time.monotonic()):
-        return 0
-    archive = where + ".tar"
-    fd = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    rows = listing(repo, commit, end - time.monotonic())
+    wanted = [row for row in rows if row[2] is not None]
+    names = where + ".objects"
+    fd = os.open(names, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    child, tree, skipped, links, made = None, None, 0, [], []
     try:
-        with os.fdopen(fd, "wb") as stream:
-            result = git(repo, ["archive", "--format=tar", commit], end - time.monotonic(), stdout=stream)
-        if result.returncode:
-            raise Refused("the commit could not be exported for the review")
-        if os.stat(archive).st_size > TREE_LIMIT:
-            raise Refused("the repository is too large to export for a review")
-        skipped = 0
         try:
-            with tarfile.open(archive, "r:") as tar:
-                if hasattr(tarfile, "data_filter"):
-                    for member in tar:
-                        if time.monotonic() >= end:
-                            raise Refused("the export for the review did not finish in its time")
-                        tar.extract(member, where, filter="data")
-                else:
-                    for member in tar:
-                        if time.monotonic() >= end:
-                            raise Refused("the export for the review did not finish in its time")
-                        if member.type in (tarfile.XGLTYPE, tarfile.XHDTYPE):
-                            continue
-                        if not member_ok(member):
-                            skipped += 1
-                            continue
-                        tar.extract(member, where)
-        except (tarfile.TarError, OSError) as exc:
-            raise Refused("the export for the review could not be unpacked: " + str(exc)[:200]) from exc
+            writing(fd, "".join(oid + "\n" for _, oid, _, _ in wanted).encode())
+            os.lseek(fd, 0, os.SEEK_SET)
+            tree = Tree(where)
+            if wanted:
+                if time.monotonic() >= end:
+                    raise Refused(LATE_EXPORT)
+                child = batch(repo, fd)
+                answers = Answers(child, end)
+            for mode, oid, size, parts in rows:
+                if time.monotonic() >= end:
+                    raise Refused(LATE_EXPORT)
+                if size is None:  # a submodule
+                    parent = tree.parent(parts)
+                    try:
+                        if parent is None:
+                            raise FileExistsError()
+                        os.mkdir(parts[-1], 0o755, dir_fd=parent)
+                        # Its mode through a descriptor, as `Tree.parent` sets one: a change of
+                        # mode by name that follows no link is not there on every system.
+                        inner = os.open(parts[-1], DIRECTORY, dir_fd=parent)
+                        try:
+                            os.fchmod(inner, 0o755)
+                        finally:
+                            os.close(inner)
+                    except FileExistsError:
+                        skipped += 1
+                    continue
+                if answers.header() != (oid + " blob " + str(size)).encode():
+                    raise Refused(ANSWER)
+                if mode == LINK_MODE:
+                    pieces = []
+                    answers.body(size, pieces.append)
+                    target = b"".join(pieces)
+                    if b"\0" in target or not target:
+                        raise Refused("the commit holds a link that names nothing or holds a NUL")
+                    target = os.fsdecode(target)
+                    if target.startswith("/"):
+                        raise Refused("the commit holds a link to an absolute path, which is not exported")
+                    links.append((parts, target))  # and no directory made for it before the files are written
+                    continue
+                out, parent = None, tree.parent(parts)
+                if parent is not None:
+                    try:
+                        out = os.open(parts[-1], CREATE, 0o600, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                if out is None:
+                    skipped += 1
+                    answers.body(size, len)  # read and not kept
+                    continue
+                try:
+                    answers.body(size, lambda piece: writing(out, piece))
+                    os.fchmod(out, FILE_MODES[mode])
+                finally:
+                    os.close(out)
+            if child is not None:
+                if not answers.ended():
+                    raise Refused(ANSWER)
+                try:
+                    code = child.wait(timeout=max(0, end - time.monotonic()))
+                except subprocess.TimeoutExpired as exc:
+                    raise Refused(LATE_EXPORT) from exc
+                if code:
+                    raise Refused(ANSWER)
+            real = os.path.realpath(where)
+            try:
+                for parts, target in links:
+                    if time.monotonic() >= end:
+                        raise Refused(LATE_EXPORT)
+                    parent = tree.parent(parts)
+                    try:
+                        if parent is None:
+                            raise FileExistsError()
+                        os.symlink(target, parts[-1], dir_fd=parent)
+                        made.append(parts)
+                    except FileExistsError:
+                        # Not written, and so not resolved below: refused here for what its own words say.
+                        if leaves(parts, target):
+                            raise Refused("the commit holds a link that leaves the tree, which is not exported")
+                        skipped += 1
+                for parts in made:
+                    if time.monotonic() >= end:
+                        raise Refused(LATE_EXPORT)
+                    reached = os.path.realpath(os.path.join(real, *parts))
+                    if reached != real and not reached.startswith(real + os.sep):
+                        raise Refused("the commit holds a link that leaves the tree, which is not exported")
+            except BaseException:
+                for parts in made:
+                    try:
+                        parent = tree.parent(parts)
+                        if parent is not None:
+                            os.unlink(parts[-1], dir_fd=parent)
+                    except OSError:
+                        pass
+                raise
+        except OSError as exc:
+            raise Refused("the export for the review could not be made: " + str(exc)[:200]) from exc
         return skipped
     finally:
+        if tree is not None:
+            tree.close()
+        if child is not None:
+            child.stdout.close()
+            if child.poll() is None:
+                child.kill()
+                try:
+                    child.wait(timeout=max(0.2, end - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass  # killed and not yet collected after a fifth of a second at the least
+        os.close(fd)
         try:
-            os.unlink(archive)
+            os.unlink(names)
         except FileNotFoundError:
             pass
+
+
+def writing(fd, piece):
+    """The whole piece written, however much of it one write takes."""
+    sent = 0
+    while sent < len(piece):
+        sent += os.write(fd, piece[sent:])
 
 
 def moment():
@@ -866,9 +1173,11 @@ def make(view, name, *, kind, target, base, brief, plan, prior, findings, answer
     relative = FOLDER + "/" + name
     where = os.path.join(str(view.shift), FOLDER, name)
     if commit is not None:
-        export(view.repo, commit, os.path.join(where, "tree"), end - time.monotonic())
+        # How many paths of the commit a name already taken kept out of the tree: the reviewer is told.
+        left_out = export(view.repo, commit, os.path.join(where, "tree"), end - time.monotonic())
     else:
         os.mkdir(os.path.join(where, "tree"), 0o700)  # a repository without a commit has no files to show
+        left_out = None
     outcome = "no_time"
     if evidence is not None:
         # After everything a review cannot do without, in a share of the time that is
@@ -900,7 +1209,7 @@ def make(view, name, *, kind, target, base, brief, plan, prior, findings, answer
             pass
     # The same one write as before evidence was shown, now after it: nothing above reads
     # this file, and what the reviewer is told of evidence/ is what is there.
-    told = review.instructions(kind, target, nonce, prior, outcome, refused).encode()
+    told = review.instructions(kind, target, nonce, prior, outcome, refused, left_out).encode()
     with view.parent(relative + "/REVIEW.md") as (folder, leaf):
         put(folder, [leaf], told)
     view.guard()

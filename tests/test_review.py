@@ -409,8 +409,10 @@ class InstructionTests(unittest.TestCase):
             # commit instructions that a `not_met` may be such a finding, two more (145 for a plan before, with
             # 143 lines; 145 and 222 then). The commit instructions name since R53 the host's two further facts,
             # edits that are not staged and the candidate's message, two lines, and say in a paragraph of
-            # seventeen how a line of the brief on either is answered (now 145 and 242).
-            self.assertLess(len(text.splitlines()), 150 if kind == "plan" else 245)
+            # seventeen how a line of the brief on either is answered (145 and 242 then). Since R54 both say of
+            # `tree/` what it holds and that the host ran and converted nothing, four lines for the one before
+            # and five for a plan (now 148 and 245), and five or four more where the host left paths out.
+            self.assertLess(len(text.splitlines()), 155 if kind == "plan" else 255)
         self.assertIn("change.patch", review.instructions("commit", COMMIT, NONCE))
         self.assertIn("plan.md", review.instructions("plan", PLAN, NONCE))
         # A plan review is not asked for the requirement list.
@@ -500,12 +502,49 @@ class InstructionTests(unittest.TestCase):
                      "answers those `not_checked`, and the report counts them as accepted unchecked."):
             self.assertIn(part, text)
 
+    def test_the_reviewer_is_told_what_the_tree_holds_and_of_paths_the_host_left_out(self):
+        """R54: the host writes `tree/` from the commit's objects. Nothing the reviewer read said before
+        what the tree leaves out; now it holds every file, and the text says what it is."""
+        for kind, target in (("commit", COMMIT), ("plan", PLAN)):
+            usual = review.instructions(kind, target, NONCE)
+            self.assertEqual(usual, review.instructions(kind, target, NONCE, left_out=0))
+            flat = " ".join(usual.split())
+            for part in ("- `tree/`: every file of the ", "with the bytes the commit holds. The host wrote them from "
+                         "Git's objects and ran and converted nothing: a file that a large-file filter keeps is its "
+                         "pointer here, and a submodule is an empty directory."):
+                self.assertIn(part, flat)
+            self.assertNotIn("left", flat.split("- `tree/`")[1].split("- `evidence/`")[0])
+            self.assertLess(len(usual.splitlines()), 150 if kind == "plan" else 250)
+            for count, words in ((1, "The host left 1 path of the commit out of `tree/`"),
+                                 (12, "The host left 12 paths of the commit out of `tree/`")):
+                text = review.instructions(kind, target, NONCE, left_out=count)
+                flat = " ".join(text.split())
+                for part in (words, "a name on the way was taken already, as by two names that differ only in case. "
+                             "That is a limit of the host's file system and no fault of the builder's.",
+                             "What you could not read for it goes under `not_examined`."):
+                    self.assertIn(part, flat)
+                self.assertEqual("`change.patch` still shows what the task changed there." in flat, kind == "commit")
+                self.assertLess(len(text.splitlines()), 155 if kind == "plan" else 255)
+                self.assertTrue(all(len(line) <= 80 for line in text.split("## How to review")[0].splitlines()))
+            for wrong in (-1, True, "2", 1.0):
+                with self.assertRaises(Refused):
+                    review.instructions(kind, target, NONCE, left_out=wrong)
+        # A plan review of a repository that has no commit: an empty directory, and a line that is true of it.
+        text = " ".join(review.instructions("plan", PLAN, NONCE, left_out=None).split())
+        self.assertIn("- `tree/`: empty. The repository has no commit yet, so there are no files to check the plan "
+                      "against.", text)
+        self.assertNotIn("every file of", text)
+        with self.assertRaises(Refused):
+            review.instructions("commit", COMMIT, NONCE, left_out=None)
+        for count in (0, 3, None):
+            self.assertNotIn("not_checked", review.instructions("plan", PLAN, NONCE, left_out=count))
+
     def test_a_review_the_host_showed_no_evidence_is_told_so_and_no_directory_is_described(self):
         """What the host did with the builder's receipts is one of four. For three of them
         there is no evidence/ to rely on, and the text says that, why, and what to do."""
         self.assertEqual(review.EVIDENCE, ("shown", "no_time", "late", "failed"))
         bullet = "`evidence/`: the builder's receipts"
-        for kind, target, most in (("commit", COMMIT, 245), ("plan", PLAN, 150)):
+        for kind, target, most in (("commit", COMMIT, 255), ("plan", PLAN, 155)):
             usual = review.instructions(kind, target, NONCE)
             self.assertEqual(usual, review.instructions(kind, target, NONCE, evidence="shown"))
             self.assertIn(bullet, usual)

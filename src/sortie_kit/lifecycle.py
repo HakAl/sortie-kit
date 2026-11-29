@@ -751,7 +751,9 @@ class Driver:
                 with view.parent(path) as (parent, leaf):
                     opened.append(os.open(leaf, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                           0o600, dir_fd=parent))
-            before = review_dir.snapshot(repo, min(5, view.budget.remaining() - 2 * WRITE_RESERVE))
+            # Held to the Git directories of the look taken when the shift began, as the look for the review is.
+            before = review_dir.snapshot(repo, min(5, view.budget.remaining() - 2 * WRITE_RESERVE),
+                                         start=self.repo.get("start"))
             marks = receipt_marks(view)
             cwd = os.path.join(str(self.shift), made)
             argv = self.admission.seat_start("reviewer", reviewer_prompt(cwd), cwd=cwd)
@@ -895,12 +897,17 @@ class Driver:
                 reasons.append("the review could not be checked: " + str(exc)[:300])
         repository = "not checked"
         try:
-            after = review_dir.snapshot(self.admission.trust.repo, min(5, view.budget.remaining() - 2 * WRITE_RESERVE))
+            after = review_dir.snapshot(self.admission.trust.repo, min(5, view.budget.remaining() - 2 * WRITE_RESERVE),
+                                        start=self.repo.get("start"))
             marks = receipt_marks(view)
             if held.get("before") is not None and held.get("marks") is not None and marks is not None:
                 repository = "unchanged" if (after, marks) == (held["before"], held["marks"]) else "changed"
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            # Why the host could not look, which bound or which command, is kept in its log: the
+            # receipt's reason keeps its words.
+            from .launcher import host_log  # at the call: the launcher imports this module
+            host_log(self.shift, "review " + str(review.get("review")) + " of task " + str(task.get("id"))
+                     + ": the repository could not be looked at after the reviewer ended (" + str(exc)[:300] + ")")
         if repository == "changed":
             reasons.append("the repository or the shift's receipts/ changed while the review ran")
         elif repository != "unchanged":

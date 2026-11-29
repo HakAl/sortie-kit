@@ -43,7 +43,7 @@ report its own review.
 - `CHANGES` hands the findings to the builder, which answers each one in its
   next receipt; the next review is given those answers. Three rounds at most.
 - A run that gives nothing usable (no object, a wrong one, an error exit, the
-  limit passed, or a repository whose commit or status changed while it ran)
+  limit passed, or a repository whose commit, index or files changed while it ran)
   is a failed review.
   It is not an accept and it uses no repair round. The host runs it once
   more; a second failure blocks that task for you and the shift goes on with

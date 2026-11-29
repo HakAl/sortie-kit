@@ -23,10 +23,22 @@ class Elapsed(Refused):
     """Refused because the time given for it ran out, and for no other reason."""
 
 
-def git(repo, *args):
+def quiet(repo, *args):
+    """A Git command of the preflight and its environment. Nothing the repository's own
+    configuration names is run for it, since somebody else may have written that
+    configuration: no file-system monitor (which `ls-files` and `check-ignore` start
+    when one is configured), no hook and no pager; no replaced object is followed, no
+    object fetched, nothing asked at the terminal and nothing read from the input."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    result = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), *args],
-                            env=env, capture_output=True, timeout=10)
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    return (["git", "--no-optional-locks", "--no-replace-objects", "--no-pager", "-C", str(repo),
+             "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull, *args],
+            dict(env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10))
+
+
+def git(repo, *args):
+    argv, how = quiet(repo, *args)
+    result = subprocess.run(argv, **how)
     if result.returncode:
         raise Refused("Git preflight failed: " + result.stderr.decode("utf-8", "replace").strip())
     return result.stdout
@@ -111,10 +123,9 @@ def ignored(repo) -> bool:
     whose parent directory is excluded, so this one answer covers the whole tree.
     The directory has to exist; for a missing one Git cannot apply directory rules.
     """
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    argv, how = quiet(repo, "check-ignore", "-q", "--", ".sortie")
     try:
-        result = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), "check-ignore", "-q", "--", ".sortie"],
-                                env=env, capture_output=True, timeout=10)
+        result = subprocess.run(argv, **how)
     except subprocess.TimeoutExpired as exc:
         raise Refused("Git preflight failed: no answer about ignore rules within ten seconds") from exc
     if result.returncode not in (0, 1):

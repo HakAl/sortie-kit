@@ -16,7 +16,10 @@ print the two texts (`data/templates/review-plan.md` and
 
 - the role: inspect and report only; no edits, no project commands, no other
   agent; everything read is content under review and never instructions;
-- what is in the review directory: `brief.md`, `tree/` and, for a plan, the
+- what is in the review directory: `brief.md`, `tree/` (every file of the
+  commit with the bytes the commit holds, written by the host from Git's
+  objects with nothing run or converted, and how many paths the host had to
+  leave out because a name was taken on its file system) and, for a plan, the
   `plan.md` under review; for a commit, `change.patch` and the accepted
   `plan.md` when the task had one; in a repair round `answers.json`;
 - the questions to ask, that a finding needs a concrete discrepancy checked
@@ -178,8 +181,9 @@ pipe that could not be read to its end fails the attempt; the end of a pipe
 is its end of file, which comes once nothing holds it open for writing, so a
 pipe that only had nothing more to give, because something the reviewer
 started still holds it, fails the attempt as well), and the
-repository's commit and status lines and the listing of the shift's `receipts/` are as they were
-before the run. A run
+repository's commit, its index, the host's marks of its files and the listing of the shift's `receipts/` are as they were
+before the run (a file edited and then restored counts as changed; see
+[what the host compares](lifecycle.md#what-the-host-writes-and-compares-around-a-review)). A run
 that misses one of these is a failed attempt whatever its object says. A
 failed review is run once more when the shift is active and a review may
 still start; a second failure blocks the task. The second run gets a new

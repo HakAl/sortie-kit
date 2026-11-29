@@ -27,7 +27,7 @@ and report only.
 - `change.patch`: the whole change of this task, from where the repository
   stood when the task began to the candidate commit. This is what you
   review.
-- `tree/`: the files of the candidate commit, to read around the patch.
+$TREE
 $EVIDENCE
 $ANSWERS
 ## How to review

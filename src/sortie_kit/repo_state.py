@@ -1,6 +1,6 @@
 """What the target repository looks like to Git: HEAD and what is uncommitted.
 
-Two looks. `observe` is an observation for the closeout, taken by the host when a shift begins and
+Two looks and the marks. `observe` is an observation for the closeout, taken by the host when a shift begins and
 when it ends, so that what a stopped builder turn left behind is named. Git is
 asked only for listings of its index and of untracked files, which read no
 tracked file's content. Nothing the repository itself configures is run: no
@@ -35,6 +35,14 @@ of Git's (`diff`, `diff-files`, `ls-files -m` and `status` can each run the
 repository's clean filter), and for every tracked file as far as the time
 allows, whatever the file's times: an edit that the index and not the file
 made stale (`git reset --mixed`) is seen too.
+
+`marks` is what the host compares before and after a run of a reviewer, in
+place of `git status`: the commit, a digest of the index as Git lists it, and
+for each tracked path and each untracked file an `lstat` (type and mode,
+size, time, inode). No file is opened, so no filter can be asked about one,
+and a file edited and then restored has other marks. Its Git commands are
+pinned as those of `observe` and held to the Git directories of the look
+taken when the shift began. It is taken whole or not at all.
 """
 import errno
 import hashlib
@@ -97,6 +105,23 @@ SCHEMES = ("http", "https", "ssh", "git")
 NO_HOST = frozenset(SCHEMES + ("file", "ftp", "ftps"))  # before a single colon these are a scheme, not a host
 UNLISTED = ("added", "changed", "unsure")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# The marks of a repository, taken before and after a run of a reviewer (`marks`).
+MARKS_OUTPUT = 64 * 1024 * 1024  # bytes read of one listing: over it there are no marks
+MARKS_TRACKED, MARKS_UNTRACKED = 500000, 100000  # entries of the index, and untracked names
+MARKS_EVERY = 256  # paths looked for between two looks at the clock
+# What every command of `marks` is told before anything else, and after where the repository is: nothing
+# the repository's own configuration names is run for it.
+QUIET = ("--no-optional-locks", "--no-replace-objects", "--no-pager")
+SWITCHED_OFF = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull)
+# What every command of the host that compares commits or the index is told of submodules, whatever the
+# repository's configuration says. A moved submodule is its two commit IDs and no more: with
+# `diff.submodule=diff` Git starts a command of its own inside the submodule, which reads the submodule's
+# configuration and runs an external diff named there, whatever the outer command was told, and with `log`
+# it reads the submodule's commits itself and puts their subjects where the two IDs stood.
+# And a submodule is never left out or looked into for what is not committed in it: `diff.ignoreSubmodules`
+# set to `all`, or `submodule.NAME.ignore` in the configuration or in `.gitmodules`, would take a moved
+# submodule out of a patch, and a look into one is a `git status` there.
+SUBMODULES = ("--submodule=short", "--ignore-submodules=dirty")
 
 
 def run(argv, cwd, seconds, common=None, limit=None):
@@ -527,8 +552,8 @@ def observe(repo, seconds=3.0, clock=time.monotonic, since=None, git_dir=None, c
             left = end - clock()
             if left <= 0:
                 raise TimeoutError("no time left")
-            return run(["git", "--no-optional-locks", "--no-replace-objects", *base, "-c", "core.fsmonitor=false",
-                        "-c", "core.hooksPath=" + os.devnull, *args], root, left, common)
+            return run(["git", "--no-optional-locks", "--no-replace-objects", "--no-pager", *base,
+                        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull, *args], root, left, common)
 
         def listing(*args):
             out, code, cut = git(bound, *args, common=shared)
@@ -555,7 +580,8 @@ def observe(repo, seconds=3.0, clock=time.monotonic, since=None, git_dir=None, c
             raise ValueError("git rev-parse HEAD did not answer")
         index, cut = listing("ls-files", "-z", "--stage")
         untracked, cut_untracked = listing("ls-files", "-z", "--others", "--exclude-standard")
-        staged, cut_staged = (listing("diff-index", "-z", "--cached", "--name-only", "--no-ext-diff", "--no-textconv", head)
+        staged, cut_staged = (listing("diff-index", "-z", "--cached", "--name-only", "--no-ext-diff", "--no-textconv",
+                                      *SUBMODULES, head)
                               if head else listing("ls-files", "-z", "--cached"))
         rows, cut_tracked = tracked(root, index, since, end, clock)
         linked = worktrees(lambda *args: git(bound, *args, common=shared), root)
@@ -581,6 +607,141 @@ def observe(repo, seconds=3.0, clock=time.monotonic, since=None, git_dir=None, c
         if len(named) > REMOTES:
             seen["remotes_truncated"] = True
     return seen
+
+
+def marks(repo, seconds, start=None, clock=time.monotonic):
+    """The host's own marks of the repository, to compare before and after a run of a
+    reviewer: `{head, git_dir, common_dir, index_sha256, tracked_sha256,
+    untracked_sha256, entries, untracked}`. Two that are equal mean that the host
+    saw no difference in what it looked at; digests and counts, no names.
+
+    Git is asked for the commit and for two listings and never to compare: `status`
+    and every `diff` of Git's read a tracked file's content through the repository's
+    clean or process filter, also a submodule's own, and no switch of Git's turns
+    that off. No file is opened here and no byte of content is read.
+
+    - `head`: the commit HEAD is at, None when the repository has none.
+    - `index_sha256`: the bytes of `ls-files --sparse -z -v --stage`, every entry's
+      flag, mode, object, stage and path: whatever was staged, unstaged, merged, or
+      marked skip-worktree or assume-unchanged. `--sparse` keeps a sparse index from
+      being written out entry by entry; a Git that does not know the flag is asked
+      without it. `entries` counts them.
+    - `tracked_sha256`: for each path of that listing, once, the type and mode, the
+      size, the time of change in nanoseconds and the inode of what stands there,
+      by an `lstat` through `Walk`, or that it is gone or could not be looked at.
+      Not the time the inode changed, which a hard link or a backup tool moves.
+      An entry a sparse checkout keeps off disk is not looked for. A submodule is
+      one entry, its directory, and nothing inside it is looked at. A path with an
+      empty, `.` or `..` part stands by its listing alone. A link's target is not read.
+    - `untracked_sha256`: the names of `ls-files --others --exclude-standard
+      --directory --no-empty-directory`, which are those `git status` gives, each
+      file with the same mark. A name that ends in `/` is a directory untracked as
+      a whole, or a nested repository: it stands by its name alone. `untracked`
+      counts them.
+
+    So a file written again with the same bytes, or edited and then restored, reads
+    as changed: its time or its inode is new, and the host cannot know what stood
+    there in between. Not seen: ignored files, the inside of an untracked directory
+    and of a submodule, a file a sparse checkout keeps off disk, an empty file added
+    with `git add -N` and then added, an edit that keeps size and inode and sets
+    the time back, and under the Git directory everything but the index and what
+    HEAD resolves to.
+
+    Where it reads: as `observe`, the root made real and refused without a `.git`,
+    Git's two directories found from there and every later command told them
+    outright. `start` is the look taken when the shift began: where it gives the
+    two directories, a repository that now resolves to others is refused. Both are
+    part of the marks, so without it a `.git` pointed elsewhere reads as changed.
+
+    `seconds` is one deadline for all of it. Over it, over MARKS_OUTPUT bytes of a
+    listing, MARKS_TRACKED entries or MARKS_UNTRACKED names there are no marks:
+    raises TimeoutError or ValueError with the bound in its words, or OSError.
+    Never a part of the marks."""
+    end = clock() + seconds
+    root = os.path.realpath(repo)
+    if not os.path.lexists(os.path.join(root, ".git")):
+        raise ValueError("no .git at the repository root")
+    place = {}
+
+    def git(*args, fine=(0,)):
+        left = end - clock()
+        if left <= 0:
+            raise TimeoutError("the time ended before git " + args[0])
+        where = ("--git-dir=" + place["git"], "--work-tree=" + root) if place else ("-C", root)
+        out, code, cut = run(["git", *QUIET, *where, *SWITCHED_OFF, *args], root, left, place.get("common"), MARKS_OUTPUT)
+        if cut:
+            if len(out) >= MARKS_OUTPUT:
+                raise ValueError("git " + args[0] + " gave more than " + str(MARKS_OUTPUT) + " bytes")
+            raise TimeoutError("the time ended in git " + args[0])
+        if code not in fine:
+            raise ValueError("git " + args[0] + " did not answer")
+        return out, code
+
+    out, _ = git("rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir")
+    places = out.split(b"\n")
+    if len(places) != 3 or not places[0] or not places[1] or places[2]:
+        raise ValueError("git rev-parse did not answer")
+    found, shared = os.fsdecode(places[0]), os.path.realpath(os.fsdecode(places[1]))
+    held_to = [start.get(name) for name in ("git_dir", "common_dir")] if isinstance(start, dict) else [None, None]
+    if (held_to[0] is not None and held_to[0] != found) or (held_to[1] is not None and held_to[1] != shared):
+        raise ValueError(MOVED)
+    place.update(git=found, common=shared)
+    out, code = git("rev-parse", "--verify", "-q", "HEAD^{commit}", fine=(0, 1))
+    head = out.decode("ascii", "replace").strip() or None
+    if (code == 0) != bool(head) or (head is not None and not (len(head) in (40, 64) and set(head) <= OBJECT)):
+        raise ValueError("git rev-parse HEAD did not answer")
+    index, code = git("ls-files", "--sparse", "-z", "-v", "--stage", fine=(0, 129))
+    if code == 129:  # Git's answer to a flag it does not know
+        index, _ = git("ls-files", "-z", "-v", "--stage")
+    # Each listing is counted before it is split: 64 MiB of short names are millions of entries.
+    if index.count(b"\0") > MARKS_TRACKED:
+        raise ValueError("the index holds more than " + str(MARKS_TRACKED) + " entries")
+    listing = entries(index, False)
+    others, _ = git("ls-files", "-z", "--others", "--exclude-standard", "--directory", "--no-empty-directory")
+    if others.count(b"\0") > MARKS_UNTRACKED:
+        raise ValueError("the repository holds more than " + str(MARKS_UNTRACKED) + " untracked names")
+    names = entries(others, False)
+    walk, looked = Walk(root), [0]
+
+    def mark(name):
+        """What stands at the path, as bytes for a digest. Nothing is opened but directories."""
+        looked[0] += 1
+        if looked[0] % MARKS_EVERY == 1 and clock() >= end:
+            raise TimeoutError("the time ended while the tracked files were looked at" if into is tracked
+                               else "the time ended while the untracked files were looked at")
+        parts = os.fsdecode(name).split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return b"not looked for"
+        try:
+            info = os.lstat(parts[-1], dir_fd=walk.parent(parts))
+        except (FileNotFoundError, NotADirectoryError):
+            return b"gone"
+        except OSError as exc:
+            return b"unreadable %d" % (exc.errno or 0)
+        return b"%d %d %d %d" % (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ino)
+
+    tracked, untracked = hashlib.sha256(), hashlib.sha256()
+    try:
+        into, last = tracked, None
+        for entry in listing:
+            meta, tab, name = entry.partition(b"\t")
+            # A path of a merge has up to three entries, one after the other: looked for once.
+            if not tab or not name or name == last or meta[:1] in (b"S", b"s"):
+                continue
+            last = name
+            tracked.update(name + b"\0" + mark(name) + b"\0")
+        into = untracked
+        for name in names:
+            untracked.update(name + b"\0" + (b"a directory" if name.endswith(b"/") else mark(name)) + b"\0")
+    finally:
+        walk.close()
+    # The walk asks for the time every so many files. Where it looked at none, or at few (every entry kept
+    # off disk, untracked names that are all directories), nothing has asked since the listings.
+    if clock() >= end:
+        raise TimeoutError("the time ended before the marks were whole")
+    return dict(head=head, git_dir=found, common_dir=shared, index_sha256=hashlib.sha256(index).hexdigest(),
+                tracked_sha256=tracked.hexdigest(), untracked_sha256=untracked.hexdigest(), entries=len(listing),
+                untracked=len(names))
 
 
 def remotes(git):
@@ -865,7 +1026,8 @@ def candidate_look(repo, base, commit, seconds, room=None, start=None, clock=tim
         out, _ = git("ls-files", "-z", "--others", "--exclude-standard")
         names = sorted(os.fsdecode(name) for name in entries(out, False))
         head = at()
-        staged, _ = (git("diff-index", "-z", "--cached", "--name-only", "--no-ext-diff", "--no-textconv", head)
+        staged, _ = (git("diff-index", "-z", "--cached", "--name-only", "--no-ext-diff", "--no-textconv", *SUBMODULES,
+                         head)
                      if head else git("ls-files", "-z", "--cached"))
         compared = usable(start) and start.get("truncated") is False
         before = {row["path"] for row in start["changes"] if row["state"] == "untracked"} if compared else set()
@@ -1010,13 +1172,14 @@ def held(repo, start, end, seconds):
     try:
         root = os.path.realpath(repo)
         out, code, cut = run(
-            ["git", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs",
+            ["git", "--no-optional-locks", "--no-replace-objects", "--no-pager", "--literal-pathspecs",
              "--git-dir=" + places[0], "--work-tree=" + root, "-c", "core.fsmonitor=false",
              "-c", "core.hooksPath=" + os.devnull, "-c", "log.showSignature=false", "-c", "log.follow=false",
              # No mailmap is read, in the working tree or wherever `mailmap.file` points; and
              # the first commit's paths are listed whatever `log.showRoot` says.
              "-c", "log.mailmap=false", "-c", "mailmap.file=", "-c", "mailmap.blob=",
              "log", "-z", "-m", "--root", "--full-history", "--no-renames", "--no-ext-diff", "--no-textconv",
+             *SUBMODULES,
              "--no-show-signature", "--no-mailmap", "--diff-filter=AMT", "--name-only", "--format=",
              (first + ".." if first else "") + last, "--", *names], root, seconds, places[1])
     except OSError as exc:

@@ -288,7 +288,9 @@ the reviewer; the host does.
 - **The reviewer**, whichever profile it comes from, is started by the host
   in a directory of its own under the shift's `reviews/`, never in the
   repository. That directory holds `REVIEW.md` with the instructions, the
-  brief, an export of the files (`git archive`, so there is no `.git` in it)
+  brief, an export of the files (written by the host from the commit's
+  objects, with the bytes the commit holds, so there is no `.git` in it and
+  nothing of the repository's is run to make it)
   and, in a repair round, the earlier findings and the builder's answers. For
   the review of a commit the export is of that commit and the task's whole
   patch is beside it, with the plan when the task had one. For the review of
@@ -311,9 +313,13 @@ the reviewer; the host does.
   The reviewer runs as you with your sign-in for that CLI, can read whatever
   your user can read and can use the network as its CLI allows. A profile of
   your own without a read-only form can write. What the host does check: the
-  repository's commit and status and the names, sizes and times of the files
+  repository's commit, its index, the host's own marks of the tracked and
+  untracked files (type, permission bits, size, time and inode, no content
+  read) and the names, sizes and times of the files
   in the shift's `receipts/` are compared before and after each run, and a
-  difference fails that run of the review.
+  difference fails that run of the review. A file edited and then restored
+  counts as a difference
+  ([what is compared](lifecycle.md#what-the-host-writes-and-compares-around-a-review)).
 - All three built-in profiles can take any seat. The built-in `agy` profile as the
   driver and as the builder has been shown on one real shift: two tasks
   accepted on a practice repository, with a key made for the test. A profile

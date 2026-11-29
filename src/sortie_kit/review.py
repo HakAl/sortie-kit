@@ -171,8 +171,38 @@ def unshown(kind, evidence):
                                    break_long_words=False, break_on_hyphens=False)) + "\n"
 
 
-def instructions(kind, target, value, prior=(), evidence="shown", refused=None):
+def tree_words(kind, left_out=0):
+    """The lines on `tree/`: what the host wrote there and how. `left_out` is how many
+    paths of the commit the host did not write because their name was taken, and None
+    for a plan review of a repository that has no commit, whose `tree/` is empty."""
+    if left_out is not None and (type(left_out) is not int or left_out < 0):
+        raise Refused("how many paths the host left out of tree/ is a count")
+    if left_out is None:
+        if kind != "plan":
+            raise Refused("a candidate is a commit and has files")
+        said = "`tree/`: empty. The repository has no commit yet, so there are no files to check the plan against."
+    else:
+        said = ("`tree/`: every file of " + ("the commit the repository is at now, to check the plan against"
+                                             if kind == "plan" else "the candidate commit, to read around the patch")
+                + ", with the bytes the commit holds. The host wrote them from Git's objects and ran and converted "
+                "nothing: a file that a large-file filter keeps is its pointer here, and a submodule is an empty "
+                "directory." + (" Files that are not committed are not there." if kind == "plan" else ""))
+        if left_out:
+            said += (" The host left " + str(left_out) + (" path" if left_out == 1 else " paths") + " of the commit "
+                     "out of `tree/`: on the file system of this machine a name on the way was taken already, as "
+                     "by two names that differ only in case. That is a limit of the host's file system and no "
+                     "fault of the builder's." + (" `change.patch` still shows what the task changed there." if kind == "commit"
+                                                  else "") + " What you could not read for it goes under "
+                     "`not_examined`.")
+    return "\n".join(textwrap.wrap(said, 76, initial_indent="- ", subsequent_indent="  ",
+                                   break_long_words=False, break_on_hyphens=False)) + "\n"
+
+
+def instructions(kind, target, value, prior=(), evidence="shown", refused=None, left_out=0):
     """What the reviewer of one run is told, as one text.
+
+    `left_out` is what `review_dir.export` returned for this run's `tree/` (see
+    `tree_words`).
 
     `evidence` is what the host did with the builder's receipts for this run, one
     of EVIDENCE: where it showed none the text says so and why, and describes no
@@ -234,7 +264,7 @@ def instructions(kind, target, value, prior=(), evidence="shown", refused=None):
     text = files("sortie_kit").joinpath("data", "templates", "review-" + kind + ".md").read_text()
     for name, filled in (("$EVIDENCE\n", SHOWN + (SHOWN_REPOSITORY if kind == "commit" else "") if evidence == "shown"
                           else unshown(kind, evidence)),
-                         ("$ANSWERS\n", answers), ("$RETRY\n", retry), ("$PRIOR", earlier), ("$BEGIN", begin), ("$END", end),
+                         ("$TREE\n", tree_words(kind, left_out)), ("$ANSWERS\n", answers), ("$RETRY\n", retry), ("$PRIOR", earlier), ("$BEGIN", begin), ("$END", end),
                          ("$EXAMPLE", json.dumps(example, indent=2))):
         if text.count(name) != 1:
             raise Refused("packaged review instructions are damaged")

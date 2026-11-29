@@ -707,8 +707,9 @@ write failures; it does not claim transactional crash recovery.
 build receipt, the host begins the review of that plan or candidate itself:
 
 - It makes a directory for this run under the shift's `reviews/`: an export of
-  the files at the commit under review (`git archive`; for a plan review, the
-  commit the repository is at then), `REVIEW.md` with the instructions and a marker
+  the files at the commit under review, which the host writes itself from the
+  commit's objects (see "What the host writes and compares around a review"
+  below; for a plan review, the commit the repository is at then), `REVIEW.md` with the instructions and a marker
   value made for this run, the brief, the plan, `change.patch` with the task's
   whole change from the commit the repository was at when the task was briefed
   to the candidate, and in a repair round `answers.json` with the earlier
@@ -895,7 +896,8 @@ build receipt, the host begins the review of that plan or candidate itself:
   family the receipts and the files they name go to another provider, as
   the files of the repository already do. A log is not in the repository,
   so a builder should not put into a receipt what the reviewer may not see.
-- It notes the repository's commit and status and a listing of `receipts/`,
+- It notes the repository's commit, its index and its own marks of the
+  files (below) and a listing of `receipts/`,
   and starts the signed reviewer argv (`Admission.seat_start("reviewer", ...)`)
   in that directory as an owned process group, with no terminal input, the
   builder's environment rules, and its standard output and error output kept
@@ -925,10 +927,10 @@ a reviewer that ended on its own with status 0, that the host saw ended
 before its limit had passed (one first seen over after the limit is not known
 to have ended within it), whose whole output was kept and is what the logs
 hold, whose closing object keeps the contract for this run's marker and
-target, and after which the repository's commit and status and the listing
-of `receipts/` are what they were before. That last comparison is of the
-commit and of Git's status lines: a file that was already modified before the
-review and is changed again shows the same line, and is not seen. Anything
+target, and after which the repository's commit, its index, the host's marks
+of its files and the listing of `receipts/` are what they were before. What
+that comparison holds and what it does not see is said under "What the host
+writes and compares around a review" below. Anything
 else is a failed attempt with its reasons. The host then writes the review receipt itself (role
 `reviewer`; see [receipts](receipts.md)), has it checked and recorded like
 any receipt, and moves the task:
@@ -1007,6 +1009,105 @@ for a running review as for a turn.
 A review recorded as running by an earlier host process is lost: nothing is
 known of its end and nothing is taken from it. The lifecycle is `blocked`
 with next owner `developer`, as for a lost builder turn.
+
+### What the host writes and compares around a review
+
+Around a review the host runs nothing of the repository's. A filter, a hook
+or a file-system monitor named in the repository's configuration is a
+command a builder can set, and `git status` and `git archive`, which the
+host used for this before, run such commands: the clean filter for a
+comparison, the smudge or process filter for an archive, for which one line
+in `.git/info/attributes` is enough, with nothing committed. The host now
+asks Git for listings, for objects and for the patch between two commits,
+and has Git compare no working file, with the monitor and the hooks
+switched off in every Git command it runs for a review and in the preflight.
+The patch is made with external diffs and text conversion off, and a
+submodule that moved is in it as its two commit IDs, whatever the
+repository's configuration says: Git is told not to start a diff inside the
+submodule, where the submodule's own configuration could name a command, and
+not to leave a submodule out.
+This was probed with Git 2.54.0 on one machine and with no other version.
+"Nothing" is what those probes and the tests show for the settings they
+plant (filters, hooks, a monitor, a pager, a text conversion, an external
+diff, also in a submodule's configuration), and no proof for a setting
+nobody thought of.
+
+**The reviewer's tree.** The host lists the commit's tree and reads its
+objects (`git ls-tree`, one `git cat-file --batch`) and writes the files
+itself, so `tree/` holds every file of the commit with the bytes the commit
+holds, as `change.patch` beside it does. No attribute is read:
+
+- a path the repository marks `export-ignore` is there. Such a file now goes
+  to the reviewer, and so to the reviewer's provider, as every other tracked
+  file of the commit does. A repository that relied on `export-ignore` to
+  keep files from a reviewer finds this new;
+- `export-subst` is not expanded, no line ending is converted, and no smudge
+  filter runs: a file that a large-file filter keeps is its pointer, and a
+  file a filter encrypts stays encrypted;
+- a submodule is an empty directory;
+- a file is written with mode 644, or 755 where the commit marks it
+  executable. A link is written as a link. A commit with a link to an
+  absolute path, or to one that leaves the tree, cannot be exported, and no
+  reviewer is started for it: the attempt fails with the reason. The same
+  holds for a commit with a path that has `.git` as a component, in any case
+  of its letters, or whose files are more than 1 GiB together;
+- a path whose name is taken already on the host's file system (two names of
+  the commit that differ only in case, on a file system that folds case) is
+  left out and counted, and `REVIEW.md` tells the reviewer how many were
+  left out and that this is no fault of the builder's.
+
+**What is compared before and after a run.** In place of Git's status lines
+the host takes its own marks and compares them as a whole:
+
+- the commit the repository is at;
+- the index as Git lists it: for every entry its flags, mode, object, stage
+  and path. Any `git add`, `git rm --cached` or `git reset`, a merge's
+  stages and the skip-worktree and assume-unchanged bits are in it;
+- for each tracked path, without opening the file: its type and permission
+  bits, size, modification time and inode, or that it is gone;
+- the names of the untracked files that are not ignored, each file with the
+  same mark. A directory that is untracked as a whole, or a repository
+  inside this one, is one name, and nothing inside it is looked at;
+- the two Git directories of the repository. They are held to those of the
+  look taken when the shift began: a repository that resolves to others
+  cannot be checked.
+
+No byte of a file is read, so the marks are stricter than Git's status lines
+in some things and blind in others.
+
+- **A file that is edited and then restored counts as changed**, and so does
+  one written again with the same bytes: its time or inode is new, and the
+  host cannot know what stood there in between. A reviewer is told to change
+  nothing. This also fails an attempt for something harmless that happens
+  while a review runs: an editor of the developer's that saves a file
+  unchanged, a tool that rewrites files in place, a program that appends to
+  an untracked log that is not ignored.
+- Seen now and not before: a second edit of a file that was already
+  modified, an edit of an untracked file that was already there, a change of
+  any permission bit, and a file Git was told to assume unchanged.
+- A submodule is one entry, the mark of its directory. What is inside it and
+  its own Git state are not inspected: a new commit there, or a file edited
+  in a directory below, is not seen as such. The directory's own marks are
+  compared like any other, so a change that moves them, a file added or
+  removed directly in it, for one, changes its time and fails the attempt.
+- Not seen: an edit that keeps a file's size and inode and sets its time
+  back, or one of the same size within the resolution of the file system's
+  times; `git add` of an empty file that was added before with `git add -N`,
+  which Git lists the same way; a file a sparse checkout keeps off disk; ignored files; branches,
+  tags, the stash, the configuration, hooks and everything else under `.git`
+  but the index and the commit. Git still reads the repository's
+  configuration and ignore rules for the listings, so a rule written during
+  a review can hide a new untracked file.
+- The marks are taken within 5 seconds and within bounds of size (64 MiB a
+  listing, 500,000 tracked and 100,000 untracked names). Past a bound
+  nothing is compared in part. When the marks cannot be taken before the
+  run, the reviewer is not started and the attempt's reason names the bound.
+  When they cannot be taken after it, the attempt fails with "whether the
+  review changed the repository or receipts/ could not be checked", and
+  `logs/host.log` names the bound.
+
+`unchanged` therefore means that the host saw no difference in what it
+looked at, and nothing more.
 
 ### What a CLI wrote last
 

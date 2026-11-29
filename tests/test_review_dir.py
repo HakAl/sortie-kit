@@ -8,6 +8,7 @@ from unittest import mock
 
 from sortie_kit import receipts, repo_state, review, review_dir
 from sortie_kit.layout import Refused
+from support import LocalTest
 import test_receipts
 
 NONCE = "4f2a9c0d17e84b6a"
@@ -67,6 +68,29 @@ class ReviewDirectoryTests(test_receipts.ReceiptTests):
         # A commit review of a task that had a plan carries the accepted plan too.
         path, _ = self.make("request-2", plan=plan)
         self.assertEqual((self.shift / path / "plan.md").read_text(), "1. Pad.\n")
+
+    def test_the_reviewer_is_told_how_many_paths_the_host_left_out_of_the_tree(self):
+        usual, _ = self.make()
+        self.assertNotIn("The host left", (self.shift / usual / "REVIEW.md").read_text())
+        with mock.patch.object(review_dir, "export", lambda repo, commit, where, seconds: os.mkdir(where) or 2):
+            path, sha = self.make("request-2")
+        told = (self.shift / path / "REVIEW.md").read_text()
+        self.assertIn("The host left 2 paths of the commit out of `tree/`", " ".join(told.split()))
+        self.assertEqual(told, review.instructions("commit", dict(kind="commit", commit=self.candidate), NONCE,
+                                                   evidence="no_time", left_out=2))
+        self.assertEqual(sha, hashlib.sha256(told.encode()).hexdigest())
+        # A plan review of a repository without a commit has an empty tree and is told so.
+        fresh = self.root / "fresh"
+        fresh.mkdir()
+        subprocess.run(["git", "init", "-q", str(fresh)], check=True, capture_output=True, timeout=10)
+        plan = self.artifact("briefs/plan.md", "1. Pad.\n")
+        with receipts.session(self.shift, 30) as view:
+            view.repo = fresh
+            path, _, _ = review_dir.make(view, "request-3", kind="plan", target=dict(kind="plan", artifact=plan), base=None,
+                                         brief=self.artifact("briefs/task.md", "Pad the cell.\n"), plan=None, prior=[],
+                                         findings=[], answers=[], nonce=NONCE, seconds=20)
+        self.assertEqual(os.listdir(self.shift / path / "tree"), [])
+        self.assertIn("- `tree/`: empty. The repository has no commit yet", (self.shift / path / "REVIEW.md").read_text())
 
     def test_a_repair_round_carries_the_earlier_findings_and_the_builders_answers(self):
         prior = [dict(id="F1", severity="major")]
@@ -927,14 +951,37 @@ class ReviewDirectoryTests(test_receipts.ReceiptTests):
         self.assertEqual(review_dir.snapshot(self.target), first)
         (self.target / "source.txt").write_text("edited by a reviewer\n")
         changed = review_dir.snapshot(self.target)
-        self.assertNotEqual(changed["status_sha256"], first["status_sha256"])
-        self.assertEqual(changed["head"], first["head"])
+        self.assertNotEqual(changed["tracked_sha256"], first["tracked_sha256"])
+        self.assertEqual((changed["head"], changed["index_sha256"]), (first["head"], first["index_sha256"]))
+        # Since R54 the host takes marks of its own and no status of Git's, which ran the repository's
+        # filters. A file that was edited and then restored is as Git has it and reads as changed all the
+        # same: its time is new, and the host cannot know what stood there in between. A reviewer is told
+        # to change nothing. Before R54 this test held the first snapshot to come back here.
         subprocess.run(["git", "-C", str(self.target), "checkout", "-q", "--", "source.txt"], check=True, timeout=5)
-        self.assertEqual(review_dir.snapshot(self.target), first)
+        then = os.lstat(self.target / "source.txt").st_mtime_ns + 5 * 10 ** 9
+        os.utime(self.target / "source.txt", ns=(then, then))  # as a write some seconds later leaves it
+        self.assertEqual(subprocess.run(["git", "-C", str(self.target), "status", "--porcelain"], capture_output=True,
+                                        timeout=5).stdout, b"")
+        restored = review_dir.snapshot(self.target)
+        self.assertNotEqual(restored, first)
         (self.target / "new.txt").write_text("left behind\n")
-        self.assertNotEqual(review_dir.snapshot(self.target), first)
+        self.assertNotEqual(review_dir.snapshot(self.target)["untracked_sha256"], restored["untracked_sha256"])
         later = self.commit()
         self.assertEqual(review_dir.snapshot(self.target)["head"], later)
+
+    def test_a_snapshot_that_cannot_be_taken_whole_is_refused_with_the_reason(self):
+        with mock.patch.object(repo_state, "MARKS_TRACKED", 1):
+            with self.assertRaisesRegex(Refused, "more than 1 entries"):
+                review_dir.snapshot(self.target)
+        with self.assertRaisesRegex(Refused, "no time"):
+            review_dir.snapshot(self.target, 0)
+        with self.assertRaisesRegex(Refused, "no .git"):
+            review_dir.snapshot(self.root)
+        # Held to the look taken when the shift began: another Git directory is no snapshot.
+        start = repo_state.observe(self.target, 5)
+        self.assertEqual(review_dir.snapshot(self.target, start=start), review_dir.snapshot(self.target))
+        with self.assertRaisesRegex(Refused, "not the one seen when the shift began"):
+            review_dir.snapshot(self.target, start=dict(start, git_dir=str(self.root / "elsewhere")))
 
     def test_a_repository_without_a_commit_has_no_head_and_an_empty_tree_to_show(self):
         fresh = self.root / "fresh"
@@ -946,7 +993,8 @@ class ReviewDirectoryTests(test_receipts.ReceiptTests):
             review_dir.head(self.root / "not-a-repository")
 
     def test_a_commit_that_holds_no_file_is_exported_as_an_empty_directory(self):
-        # `git archive` of such a commit is a header and nothing else, which tarfile refuses to read.
+        # The listing of such a commit is empty. (`git archive`, which the export was made with before,
+        # gave a header and nothing else for it, which tarfile refuses to read.)
         fresh = self.root / "fresh"
         fresh.mkdir()
         subprocess.run(["git", "init", "-q", str(fresh)], check=True, capture_output=True, timeout=10)
@@ -956,6 +1004,466 @@ class ReviewDirectoryTests(test_receipts.ReceiptTests):
         where = self.root / "export"
         self.assertEqual(review_dir.export(fresh, review_dir.head(fresh), str(where), 20), 0)
         self.assertEqual((list(where.iterdir()), (self.root / "export.tar").exists()), ([], False))
+
+
+class ExportTests(LocalTest):
+    """R54: the reviewer's `tree/` is written by the host itself from the commit's objects, one listing
+    and one `git cat-file --batch`. `git archive`, which it was made with before, runs the repository's
+    smudge or process filter, for which a line under the Git directory is enough, and leaves out what
+    the repository marks `export-ignore`."""
+
+    def setUp(self):
+        super().setUp()
+        self.own_home()
+        self.target = self.repo()
+        (self.root / "out").mkdir()
+        self.where = self.root / "out" / "tree"
+        self.log = self.root / "ran.log"
+        self.log.write_text("")
+
+    def git(self, *args, data=None):
+        return subprocess.run(["git", "-C", str(self.target), "-c", "user.name=Fixture",
+                               "-c", "user.email=fixture@example.invalid", *args], input=data,
+                              check=True, capture_output=True, timeout=20).stdout.decode().strip()
+
+    def commit(self):
+        self.git("add", "-A", ".")
+        self.git("commit", "-q", "--allow-empty", "-m", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def export(self, commit=None, seconds=30, where=None):
+        return review_dir.export(self.target, commit or self.commit(), str(where or self.where), seconds)
+
+    def blob(self, data):
+        return self.git("hash-object", "-w", "--stdin", data=data)
+
+    def tree(self, *rows):
+        """A tree object written as given: rows of (mode, type, object, name)."""
+        return self.git("mktree", "-z", "--missing", data=b"".join(
+            (mode + " " + kind + " " + oid + "\t").encode() + os.fsencode(name) + b"\0" for mode, kind, oid, name in rows))
+
+    def of(self, tree):
+        return self.git("commit-tree", "-m", "made by hand", tree)
+
+    def listed(self, *rows):
+        """The listing of a commit replaced by rows of (mode, type, object, size, path): what a tree made
+        by hand could hold and Git's own commands refuse to make."""
+        run = repo_state.run
+        out = b"".join((mode + " " + kind + " " + oid + " " + str(size).rjust(7) + "\t").encode() + os.fsencode(path) + b"\0"
+                       for mode, kind, oid, size, path in rows)
+        return mock.patch.object(repo_state, "run", lambda argv, *rest: (out, 0, False) if "ls-tree" in argv
+                                 else run(argv, *rest))
+
+    def left(self):
+        """Every name under the directory of the export, with what a link names."""
+        found = {}
+        for folder, folders, files in os.walk(self.root / "out"):
+            for name in folders + files:
+                path = os.path.join(folder, name)
+                found[os.path.relpath(path, self.root / "out")] = os.readlink(path) if os.path.islink(path) else None
+        return found
+
+    def folds(self):
+        (self.root / "folds").write_text("x")
+        return (self.root / "FOLDS").exists()
+
+    def tool(self, name, body="cat"):
+        path = self.root / (name + ".sh")
+        path.write_text("#!/bin/sh\necho " + name + " >> '" + str(self.log) + "'\n" + body + "\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def test_every_kind_of_entry_is_written_with_the_commits_bytes_and_its_mode(self):
+        big = os.urandom(3 * 1024 * 1024)
+        files = {"plain.txt": b"plain\n", "empty": b"", "deep/er/file.txt": b"deep\n", "big.bin": big,
+                 "a name with spaces": b"s\n", "-dash": b"d\n", ".dot": b"h\n", "line\nfeed": b"n\n",
+                 "café.txt": b"e\n", ".gitattributes": b"# none\n", ".gitmodules": b"# none\n",
+                 "same-one": b"same\n", "same-two": b"same\n"}
+        for name, raw in files.items():
+            (self.target / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / name).write_bytes(raw)
+        (self.target / "run.sh").write_text("#!/bin/sh\n")
+        (self.target / "run.sh").chmod(0o755)
+        links = {"to-file": "plain.txt", "to-dir": "deep", "deep/up": "../plain.txt", "dangling": "nowhere/at-all",
+                 "through": "to-dir/er/file.txt", "deep/self": ".", "loop-a": "loop-b", "loop-b": "loop-a"}
+        for name, to in links.items():
+            os.symlink(to, self.target / name)
+        commit = self.commit()
+        for number, mask in enumerate((0, 0o077)):
+            where = self.root / "out" / ("tree-%d" % number)
+            old = os.umask(mask)
+            try:
+                self.assertEqual(self.export(commit, where=where), 0)
+            finally:
+                os.umask(old)
+            for name, raw in files.items():
+                self.assertEqual((where / name).read_bytes(), raw, name)
+                self.assertEqual(os.lstat(where / name).st_mode & 0o7777, 0o644, name)
+            self.assertEqual((where / "direction.md").read_text(), "Implement the selected task.\n")
+            self.assertEqual(os.lstat(where / "run.sh").st_mode & 0o7777, 0o755)
+            self.assertEqual(os.lstat(where / "deep").st_mode & 0o7777, 0o755)
+            for name, to in links.items():
+                self.assertEqual(os.readlink(where / name), to, name)
+            self.assertEqual((where / "through").read_bytes(), b"deep\n")
+            self.assertFalse((where / ".git").exists())
+            # Nothing is left beside the tree: not the file of object names the host fed to Git.
+            self.assertEqual(sorted(os.listdir(self.root / "out")), ["tree-%d" % n for n in range(number + 1)])
+
+    def test_a_path_marked_export_ignore_is_there_and_nothing_is_expanded_or_converted(self):
+        (self.target / ".gitattributes").write_text("hidden.txt export-ignore\ntests export-ignore\n"
+                                                    "subst.txt export-subst\ncrlf.txt text eol=crlf\n")
+        (self.target / "hidden.txt").write_text("kept out of an archive\n")
+        (self.target / "tests").mkdir()
+        (self.target / "tests" / "test_it.py").write_text("assert True\n")
+        (self.target / "subst.txt").write_text("$Format:%H$\n")
+        (self.target / "crlf.txt").write_bytes(b"one\ntwo\n")
+        commit = self.commit()
+        self.assertEqual(self.export(commit), 0)
+        self.assertEqual((self.where / "hidden.txt").read_text(), "kept out of an archive\n")
+        self.assertEqual((self.where / "tests" / "test_it.py").read_text(), "assert True\n")
+        self.assertEqual((self.where / "subst.txt").read_text(), "$Format:%H$\n")
+        self.assertEqual((self.where / "crlf.txt").read_bytes(), b"one\ntwo\n")
+        # The control: an archive of Git's leaves the first two out and rewrites the others.
+        import io
+        import tarfile
+        raw = subprocess.run(["git", "-C", str(self.target), "archive", "--format=tar", commit], check=True,
+                             capture_output=True, timeout=20).stdout
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            names = tar.getnames()
+            self.assertNotIn("hidden.txt", names)
+            self.assertNotIn("tests/test_it.py", names)
+            self.assertEqual(tar.extractfile("subst.txt").read().decode().strip(), commit)
+            self.assertEqual(tar.extractfile("crlf.txt").read(), b"one\r\ntwo\r\n")
+
+    def planted(self, committed, process=False):
+        (self.target / "source.txt").write_text("source\n")
+        if committed:
+            (self.target / ".gitattributes").write_text("* filter=planted\n")
+        commit = self.commit()
+        if not committed:
+            (self.target / ".git/info/attributes").write_text("* filter=planted\n")
+        self.git("config", "filter.planted.smudge", self.tool("smudge"))
+        self.git("config", "filter.planted.clean", self.tool("clean"))
+        if process:
+            self.git("config", "filter.planted.process", self.tool("process", "exit 1"))
+        self.git("config", "core.fsmonitor", self.tool("monitor", "true"))
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        for name in ("post-index-change", "reference-transaction", "post-checkout"):
+            (hooks / name).write_text("#!/bin/sh\necho hook >> '" + str(self.log) + "'\n")
+            (hooks / name).chmod(0o755)
+        self.git("config", "core.hooksPath", str(hooks))
+        self.log.write_text("")
+        return commit
+
+    def test_no_filter_of_the_repositorys_is_run_for_the_export(self):
+        for number, (committed, process) in enumerate(((True, False), (False, False), (True, True), (False, True))):
+            with self.subTest(committed=committed, process=process):
+                self.setUp() if number else None
+                commit = self.planted(committed, process)
+                self.assertEqual(self.export(commit), 0)
+                self.assertEqual((self.where / "source.txt").read_text(), "source\n")
+                self.assertEqual(self.log.read_text(), "")
+                # The control: the fixture does plant what `git archive` runs, nothing committed needed.
+                result = subprocess.run(["git", "-C", str(self.target), "archive", "--format=tar", commit],
+                                        capture_output=True, timeout=20)
+                self.assertIn("process" if process else "smudge", self.log.read_text().split())
+                self.assertEqual(result.returncode, 128 if process else 0)
+
+    def test_a_link_that_leaves_the_tree_refuses_the_whole_export_and_no_such_link_is_left(self):
+        cases = (dict(link="/etc/hosts"), dict(link="../../outside"), dict(deep="../../../outside"),
+                 # Two links that leave the tree only together: `d/l` is the tree itself, so `d/x` is its parent's `y`.
+                 dict(pair=True))
+        for number, case in enumerate(cases):
+            with self.subTest(case=case):
+                self.setUp() if number else None
+                (self.target / "d").mkdir()
+                (self.target / "d" / "file.txt").write_text("x\n")
+                if "link" in case:
+                    os.symlink(case["link"], self.target / "bad")
+                elif "deep" in case:
+                    os.symlink(case["deep"], self.target / "d" / "bad")
+                else:
+                    os.symlink("..", self.target / "d" / "l")
+                    os.symlink("l/../y", self.target / "d" / "x")
+                with self.assertRaisesRegex(Refused, "link"):
+                    self.export()
+                self.assertEqual([name for name, to in self.left().items() if to is not None], [])
+                self.assertNotIn("tree.objects", self.left())
+
+    def test_a_link_too_long_or_with_a_nul_is_refused(self):
+        long = self.of(self.tree(("120000", "blob", self.blob(b"a/" * 2100), "long")))
+        with self.assertRaisesRegex(Refused, "link"):
+            self.export(long)
+        nul = self.of(self.tree(("120000", "blob", self.blob(b"plain\0/etc/hosts"), "nul"),
+                                ("100644", "blob", self.blob(b"x\n"), "plain")))
+        with self.assertRaisesRegex(Refused, "link"):
+            self.export(nul, where=self.root / "out" / "second")
+        self.assertEqual([name for name, to in self.left().items() if to is not None], [])
+
+    def test_an_export_into_a_directory_reached_through_a_link_keeps_its_links(self):
+        (self.target / "plain.txt").write_text("plain\n")
+        os.symlink("plain.txt", self.target / "to-file")
+        (self.root / "real").mkdir()
+        os.symlink(self.root / "real", self.root / "through")
+        where = self.root / "through" / "tree"
+        self.assertEqual(self.export(where=where), 0)
+        self.assertEqual(os.readlink(where / "to-file"), "plain.txt")
+
+    def test_a_submodule_is_an_empty_directory_and_a_commit_without_a_file_an_empty_tree(self):
+        commit = self.of(self.tree(("160000", "commit", "1" * 40, "inner"), ("100644", "blob", self.blob(b"x\n"), "plain")))
+        self.assertEqual(self.export(commit), 0)
+        self.assertEqual(self.left(), {"tree": None, "tree/inner": None, "tree/plain": None})
+        self.assertTrue((self.where / "inner").is_dir())
+        empty = self.of(self.tree())
+        self.assertEqual(self.export(empty, where=self.root / "out" / "empty"), 0)
+        self.assertEqual(os.listdir(self.root / "out" / "empty"), [])
+
+    def test_a_name_the_host_does_not_write_refuses_the_export_before_anything_is_written(self):
+        blob = self.blob(b"x\n")
+        commit = self.commit()
+        for path in ("../outside.txt", "a/../../outside.txt", ".git/config", ".GIT/config", "sub/.git", "sub/.Git/hooks/x",
+                     "/absolute", "a//b", "a/./b", "trailing/", ""):
+            with self.subTest(path=path), self.listed(("100644", "blob", blob, 2, "fine.txt"), ("100644", "blob", blob, 2, path)):
+                with self.assertRaisesRegex(Refused, "name"):
+                    self.export(commit)
+                self.assertEqual(self.left(), {"tree": None})
+                self.where.rmdir()
+        for row in (("100664", "blob", blob, 2, "odd-mode"), ("040000", "tree", blob, "-", "a-tree"),
+                    ("100644", "commit", blob, 2, "odd-type"), ("100644", "blob", "zz", 2, "odd-object"),
+                    ("100644", "blob", blob, "many", "odd-size")):
+            with self.subTest(row=row), self.listed(row):
+                with self.assertRaisesRegex(Refused, "entry"):
+                    self.export(commit)
+                self.assertEqual(self.left(), {"tree": None})
+                self.where.rmdir()
+        self.assertFalse((self.root / "outside.txt").exists())
+
+    def test_a_name_that_is_there_already_is_left_out_and_counted(self):
+        one, two = self.blob(b"one\n"), self.blob(b"two\n")
+        commit = self.commit()
+        for number, (rows, kept) in enumerate((
+                ([("100644", "blob", one, 4, "twice"), ("100644", "blob", two, 4, "twice")], {"twice": b"one\n"}),
+                ([("100644", "blob", one, 4, "a"), ("100644", "blob", two, 4, "a/b")], {"a": b"one\n"}),
+                ([("100644", "blob", two, 4, "a/b"), ("100644", "blob", one, 4, "a")], {"a/b": b"two\n"}),
+                ([("100644", "blob", one, 4, "a"), ("160000", "commit", "1" * 40, "-", "a")], {"a": b"one\n"}),
+                ([("100644", "blob", one, 4, "a"), ("120000", "blob", two, 4, "a")], {"a": b"one\n"}))):
+            where = self.root / "out" / ("tree-%d" % number)
+            with self.subTest(rows=rows), self.listed(*rows):
+                self.assertEqual(self.export(commit, where=where), 1)
+                for name, raw in kept.items():
+                    self.assertEqual((where / name).read_bytes(), raw)
+        # A link that is left out for its name is refused all the same when it would leave the tree.
+        for target in (b"/etc/hosts", b"../../outside"):
+            link = self.blob(target)
+            where = self.root / "out" / ("refused-%d" % len(target))
+            with self.listed(("100644", "blob", one, 4, "a"), ("120000", "blob", link, len(target), "a")):
+                with self.assertRaisesRegex(Refused, "link"):
+                    self.export(commit, where=where)
+
+    def test_a_link_listed_before_a_file_is_made_after_every_file(self):
+        # Links are made last, so a file of the commit takes a name before a link listed ahead of it does,
+        # and a link never stands where a later path needs a directory.
+        one, link = self.blob(b"one\n"), self.blob(b"b")
+        commit = self.commit()
+        first = self.root / "out" / "leaf"
+        with self.listed(("120000", "blob", link, 1, "a"), ("100644", "blob", one, 4, "a")):
+            self.assertEqual(self.export(commit, where=first), 1)
+        self.assertFalse(os.path.islink(first / "a"))
+        self.assertEqual((first / "a").read_bytes(), b"one\n")
+        second = self.root / "out" / "way"
+        with self.listed(("120000", "blob", link, 1, "a"), ("100644", "blob", one, 4, "a/file.txt")):
+            self.assertEqual(self.export(commit, where=second), 1)
+        self.assertFalse(os.path.islink(second / "a"))
+        self.assertEqual((second / "a" / "file.txt").read_bytes(), b"one\n")
+        self.assertEqual(os.listdir(second), ["a"])
+        # A link in a directory of its own still gets that directory, made when the links are.
+        third = self.root / "out" / "alone"
+        with self.listed(("120000", "blob", link, 1, "d/a"), ("100644", "blob", one, 4, "b")):
+            self.assertEqual(self.export(commit, where=third), 0)
+        self.assertEqual(os.readlink(third / "d" / "a"), "b")
+
+    def moved_submodule(self):
+        """A submodule checked out under the repository, moved to a new commit of its own by a
+        commit of the repository. Gives the two commits of the repository, the two of the
+        submodule and where it is checked out."""
+        def inside(where, *args):
+            return subprocess.run(["git", "-C", str(where), "-c", "user.name=Fixture",
+                                   "-c", "user.email=fixture@example.invalid", *args], check=True,
+                                  capture_output=True, timeout=20).stdout.decode().strip()
+        source = self.root / "sub"
+        source.mkdir()
+        subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True, timeout=10)
+        (source / "app.txt").write_text("old\n")
+        inside(source, "add", "-A")
+        inside(source, "commit", "-q", "-m", "old")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "inner")
+        base, inner = self.commit(), self.target / "inner"
+        old = inside(inner, "rev-parse", "HEAD")
+        (inner / "app.txt").write_text("new\n")
+        inside(inner, "add", "-A")
+        inside(inner, "commit", "-q", "-m", "new")
+        new = inside(inner, "rev-parse", "HEAD")
+        return base, self.commit(), old, new, inner
+
+    def test_the_patch_of_a_moved_submodule_starts_nothing_in_the_submodule(self):
+        # With `diff.submodule=diff` Git starts a diff of its own inside the submodule, which
+        # reads the submodule's configuration: an external diff named there runs whatever the
+        # outer command was told. A builder can write both files. The patch names the two
+        # commits of the submodule and looks no further.
+        base, head, old, new, inner = self.moved_submodule()
+        subprocess.run(["git", "-C", str(inner), "config", "diff.external",
+                        self.tool("external", "echo CONFIGURED EXTERNAL DIFF")], check=True, timeout=10)
+        self.git("config", "diff.submodule", "diff")
+        self.assertTrue((self.target / ".git" / "modules" / "inner" / "config").read_text().count("external"))
+        # The control: the fixture does run the helper, for a diff of the same two commits that is
+        # told of external diffs and text conversion what the host tells it, and nothing of submodules.
+        shown = subprocess.run(["git", "-C", str(self.target), "diff", "--no-ext-diff", "--no-textconv", base, head],
+                               check=True, capture_output=True, timeout=20).stdout.decode()
+        self.assertIn("CONFIGURED EXTERNAL DIFF", shown)
+        self.assertEqual(self.log.read_text().split(), ["external"])
+        self.log.write_text("")
+        for start in (base, None):
+            with self.subTest(start=start):
+                patch = review_dir.patch(self.target, start, head, 20).decode()
+                self.assertEqual(self.log.read_text(), "")
+                self.assertNotIn("CONFIGURED EXTERNAL DIFF", patch)
+                self.assertIn("+Subproject commit " + new + "\n", patch)
+                if start:
+                    self.assertIn("-Subproject commit " + old + "\n", patch)
+
+    def test_the_patch_shows_a_moved_submodule_whatever_the_repository_says_of_ignoring_submodules(self):
+        base, head, old, new, _ = self.moved_submodule()
+        for key in ("diff.ignoreSubmodules", "submodule.inner.ignore"):
+            with self.subTest(key=key):
+                self.git("config", key, "all")
+                # The control: a plain diff of the two commits then shows nothing of the submodule.
+                self.assertNotIn("Subproject", self.git("diff", base, head))
+                patch = review_dir.patch(self.target, base, head, 20).decode()
+                self.assertIn("-Subproject commit " + old + "\n+Subproject commit " + new + "\n", patch)
+                self.git("config", "--unset", key)
+
+    def test_names_that_one_file_system_takes_for_one_are_left_out_and_counted_whatever_their_order(self):
+        if not self.folds():
+            self.skipTest("this file system keeps names apart that differ only in case")
+        one, two = self.blob(b"one\n"), self.blob(b"two\n")
+        commit = self.of(self.tree(("100644", "blob", one, "README"), ("100644", "blob", two, "readme")))
+        self.assertEqual(self.export(commit), 1)
+        self.assertEqual(os.listdir(self.where), ["README"])
+        for number, rows in enumerate((
+                [("100644", "blob", one, 4, "FOO"), ("100644", "blob", two, 4, "foo/bar")],
+                [("100644", "blob", two, 4, "foo/bar"), ("100644", "blob", one, 4, "FOO")],
+                [("100644", "blob", one, 4, "café"), ("100644", "blob", two, 4, "café")])):
+            with self.subTest(rows=rows), self.listed(*rows):
+                self.assertEqual(self.export(commit, where=self.root / "out" / ("tree-%d" % number)), 1)
+        link = self.blob(b"/etc/hosts")
+        with self.listed(("100644", "blob", one, 4, "Name"), ("120000", "blob", link, 10, "name")):
+            with self.assertRaisesRegex(Refused, "link"):
+                self.export(commit, where=self.root / "out" / "refused")
+
+    def test_over_a_bound_of_size_entries_or_time_nothing_is_read_and_the_export_is_refused(self):
+        (self.target / "one.txt").write_text("x" * 600)
+        (self.target / "two.txt").write_text("y" * 600)
+        commit = self.commit()
+        with mock.patch.object(review_dir, "batch", side_effect=AssertionError("an object was asked for")):
+            for name, value, words in (("TREE_LIMIT", 1024, "too large"), ("TREE_ENTRIES", 2, "too many"),
+                                       ("TREE_LISTING", 64, "too large")):
+                with self.subTest(bound=name), mock.patch.object(review_dir, name, value):
+                    with self.assertRaisesRegex(Refused, words):
+                        self.export(commit)
+                    self.assertEqual(self.left(), {"tree": None})
+                    self.where.rmdir()
+            with self.assertRaisesRegex(Refused, "time"):
+                self.export(commit, seconds=0)
+        self.where.rmdir()
+        self.assertEqual(self.export(commit), 0)
+
+    def stub(self, answer, status=0, wait=0):
+        """`git cat-file --batch` replaced by a command that answers with these bytes."""
+        script = self.root / "stub.py"
+        script.write_text("import sys, time\nsys.stdout.buffer.write(" + repr(answer) + ")\nsys.stdout.flush()\n"
+                          "time.sleep(" + repr(wait) + ")\nsys.exit(" + repr(status) + ")\n")
+        import sys
+        return mock.patch.object(review_dir, "batch_command", lambda repo: [sys.executable, str(script)])
+
+    def test_an_answer_of_the_batch_command_that_is_not_the_object_asked_for_is_refused(self):
+        (self.target / "direction.md").unlink()
+        (self.target / "a.txt").write_text("hello\n")
+        commit = self.commit()
+        oid = self.git("rev-parse", "HEAD:a.txt").encode()
+        good = oid + b" blob 6\nhello\n\n"
+        with self.stub(good):
+            self.assertEqual(self.export(commit, where=self.root / "out" / "good"), 0)
+        self.assertEqual((self.root / "out" / "good" / "a.txt").read_text(), "hello\n")
+        for number, (answer, status) in enumerate((
+                (oid + b" missing\n", 0), (b"0" * 40 + b" blob 6\nhello\n\n", 0), (oid + b" tree 6\nhello\n\n", 0),
+                (oid + b" blob 5\nhello\n", 0), (oid + b" blob 7\nhello\n\n", 0), (oid + b" blob 6\nhel", 0),
+                (oid + b" blob 6\nhello\nX", 0), (oid + b" blob 6\nhello\n", 0), (good + b"more", 0), (good + good, 0),
+                (b"", 0), (b"x" * 5000, 0), (good, 3))):
+            with self.subTest(answer=answer, status=status), self.stub(answer, status):
+                with self.assertRaisesRegex(Refused, "object|Git"):
+                    self.export(commit, where=self.root / "out" / ("bad-%d" % number))
+                self.assertEqual([name for name in os.listdir(self.root / "out") if name.endswith(".objects")], [])
+
+    def test_a_batch_command_that_does_not_end_in_the_time_is_ended(self):
+        (self.target / "a.txt").write_text("hello\n")
+        commit = self.commit()
+        started, popen = [], subprocess.Popen
+
+        def kept(*args, **given):
+            started.append(popen(*args, **given))
+            return started[-1]
+        with self.stub(b"", wait=60), mock.patch.object(review_dir.subprocess, "Popen", kept):
+            with self.assertRaisesRegex(Refused, "time"):
+                self.export(commit, seconds=1.5)
+        self.assertEqual([child.poll() is not None for child in started if "stub.py" in str(child.args)], [True])
+        self.assertEqual([name for name in os.listdir(self.root / "out") if name.endswith(".objects")], [])
+
+    def test_an_object_gone_from_the_store_is_refused(self):
+        (self.target / "a.txt").write_text("hello\n")
+        commit = self.commit()
+        oid = self.git("rev-parse", "HEAD:a.txt")
+        (self.target / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+        with self.assertRaises(Refused):
+            self.export(commit)
+        # Also when the listing still gave it: the batch command answers that it is missing.
+        with self.listed(("100644", "blob", oid, 6, "a.txt")):
+            with self.assertRaisesRegex(Refused, "object"):
+                self.export(commit, where=self.root / "out" / "second")
+
+    def test_the_two_commands_of_the_export_are_told_to_run_nothing_of_the_repositorys(self):
+        (self.target / "a.txt").write_text("hello\n")
+        commit = self.commit()
+        seen, popen = [], subprocess.Popen
+
+        def kept(argv, **given):
+            seen.append((argv, given))
+            return popen(argv, **given)
+        with mock.patch.dict(os.environ, GIT_DIR="/nowhere", GIT_CONFIG_COUNT="0"), \
+                mock.patch.object(review_dir.subprocess, "Popen", kept):
+            self.assertEqual(self.export(commit), 0)
+        self.assertEqual([[word for word in argv if word in ("ls-tree", "cat-file")] for argv, _ in seen],
+                         [["ls-tree"], ["cat-file"]])
+        for argv, given in seen:
+            for flag in ("--no-optional-locks", "--no-replace-objects", "--no-pager", "core.fsmonitor=false",
+                         "core.hooksPath=" + os.devnull):
+                self.assertIn(flag, argv)
+            self.assertNotIn("GIT_DIR", given["env"])
+            self.assertEqual((given["env"]["GIT_NO_LAZY_FETCH"], given["env"]["GIT_TERMINAL_PROMPT"]), ("1", "0"))
+            self.assertEqual(given["stderr"], subprocess.DEVNULL)
+        self.assertNotIn("--filters", seen[1][0])
+        self.assertNotIn("--textconv", seen[1][0])
+
+    def test_a_root_without_git_data_inside_another_repository_is_refused(self):
+        (self.target / "docs").mkdir()
+        (self.target / "docs" / "page.md").write_text("page\n")
+        commit = self.commit()
+        inside = self.target / "docs"
+        for work in (lambda: review_dir.head(inside), lambda: review_dir.patch(inside, None, commit, 5),
+                     lambda: review_dir.export(inside, commit, str(self.where), 5)):
+            with self.assertRaisesRegex(Refused, "no .git"):
+                work()
+        self.assertEqual(review_dir.head(self.target), commit)
 
 
 # Inherit the fixture, not the receipt suite a second time.

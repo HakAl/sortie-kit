@@ -225,9 +225,11 @@ class Evidence:
         self.guard()
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
-        result = subprocess.run(["git", "--no-optional-locks", "--no-replace-objects",
-                                 "-C", str(self.repo), "-c", "core.fsmonitor=false", *args],
-                                env=env, capture_output=True,
+        # No hook, monitor or pager of the repository's, and nothing read from the input.
+        result = subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", "--no-pager",
+                                 "-C", str(self.repo), "-c", "core.fsmonitor=false",
+                                 "-c", "core.hooksPath=" + os.devnull, *args],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=min(5, self.budget.remaining()))
         self.guard()
         if result.returncode:

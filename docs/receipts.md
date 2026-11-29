@@ -182,9 +182,11 @@ review is open, `invalid` when none is). Its `data`:
   `stderr` as artifacts of the kept output, `output_dropped_bytes`, `status`
   (`complete` or `failed`), `verdict`, `reasons`, `record` (the reviewer's
   object as parsed) and `repository` (`unchanged`, `changed` or `not
-  checked`). `unchanged` means the commit, Git's status lines and the
-  listing of `receipts/` were the same before and after the run; it does not
-  say that no byte of an already modified file changed. An attempt may also
+  checked`). `unchanged` means the commit, the index, the host's
+  marks of the tracked and untracked files and the
+  listing of `receipts/` were the same before and after the run; no content
+  is read for it, and what it does not see is listed under
+  [what the host compares](lifecycle.md#what-the-host-writes-and-compares-around-a-review). An attempt may also
   have `evidence`, what the host did with the builder's receipts for that
   run: `shown` (under `evidence/` of the directory, with the host's
   statement), `no_time`, `late` or `failed` (see

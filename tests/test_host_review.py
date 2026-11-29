@@ -486,6 +486,95 @@ class HostReviewTests(ReviewFixture):
         self.assertEqual([item["repository"] for item in self.review_receipt(state)["data"]["attempts"]],
                          ["changed", "changed"])
 
+    # ---- R54: the host runs nothing of the repository's around a review ----
+
+    def planted(self, process=False):
+        """What a builder can write under `.git` with nothing committed: a filter in the
+        repository's configuration with one line of attributes, hooks and a file-system
+        monitor, each of which says in a log that it ran. And a tracked file touched, so that
+        a `git status` would read its content through the filter."""
+        log, tools = self.root / "ran.log", {}
+        log.write_text("")
+        for name, body in (("clean", "cat"), ("smudge", "cat"), ("process", "exit 1"), ("monitor", "true"), ("hook", "true")):
+            tools[name] = self.root / (name + ".sh")
+            tools[name].write_text("#!/bin/sh\necho " + name + " >> '" + str(log) + "'\n" + body + "\n")
+            tools[name].chmod(0o755)
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        for name in ("post-index-change", "reference-transaction", "post-checkout", "pre-auto-gc"):
+            os.symlink(tools["hook"], hooks / name)
+        for key, value in (("filter.planted.clean", tools["clean"]), ("filter.planted.smudge", tools["smudge"]),
+                           ("core.fsmonitor", tools["monitor"]), ("core.hooksPath", hooks),
+                           *([("filter.planted.process", tools["process"])] if process else [])):
+            subprocess.run(["git", "-C", str(self.target), "config", key, str(value)], check=True, timeout=10)
+        (self.target / ".git" / "info" / "attributes").write_text("* filter=planted\n")
+        then = os.lstat(self.target / "source.txt").st_mtime_ns + 5 * 10 ** 9
+        os.utime(self.target / "source.txt", ns=(then, then))
+        log.write_text("")
+        return log
+
+    def test_whole_review_attempts_run_no_filter_hook_or_monitor_of_the_repositorys_and_end_as_without_them(self):
+        for process in (False, True):
+            with self.subTest(process=process):
+                if process:
+                    self.setUp()
+                log = self.planted(process)
+                self.reach_review()  # the directory with the export, and the look before the reviewer
+                tree = self.directory() / "tree"
+                self.assertEqual((tree / "source.txt").read_text(), "after\n")
+                state = self.end_review()  # the look after it
+                self.assertEqual(log.read_text(), "")
+                attempt, = self.review_receipt(state)["data"]["attempts"]
+                self.assertEqual((attempt["status"], attempt["repository"], state["last_review"]["outcome"]),
+                                 ("complete", "unchanged", "ACCEPT"))
+                # The control: what Git ran for the host's two questions before, an archive and a status.
+                archive = subprocess.run(["git", "-C", str(self.target), "archive", "--format=tar", "HEAD"],
+                                         capture_output=True, timeout=20)
+                status = subprocess.run(["git", "--no-optional-locks", "-C", str(self.target), "-c", "core.fsmonitor=false",
+                                         "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+                                        capture_output=True, timeout=20)
+                self.assertEqual(sorted(set(log.read_text().split())), ["process"] if process else ["clean", "smudge"])
+                self.assertEqual((archive.returncode, status.returncode), (128, 128) if process else (0, 0))
+
+    def test_a_reviewer_that_edits_a_file_and_restores_it_has_changed_the_repository(self):
+        """A reviewer is told to change nothing, and the host cannot know what stood there in between."""
+        self.reach_review()
+        (self.target / "source.txt").write_text("the reviewer tried something here\n")
+        subprocess.run(["git", "-C", str(self.target), "checkout", "--", "source.txt"], check=True, timeout=10)
+        then = os.lstat(self.target / "source.txt").st_mtime_ns + 5 * 10 ** 9
+        os.utime(self.target / "source.txt", ns=(then, then))  # as a write some seconds later leaves it
+        self.assertEqual(subprocess.run(["git", "-C", str(self.target), "status", "--porcelain"], capture_output=True,
+                                        timeout=10).stdout, b"")
+        state = self.end_review()
+        first, = state["review"]["attempts"]
+        self.assertEqual((first["status"], first["repository"]), ("failed", "changed"))
+        self.assertIn("changed while the review ran", " ".join(first["reasons"]))
+
+    def test_both_looks_are_held_to_the_git_directories_of_the_shifts_start_and_a_refusal_is_in_the_hosts_log(self):
+        from sortie_kit import repo_state
+        real, given = review_dir.snapshot, []
+
+        def snapshot(*args, **named):
+            given.append(named.get("start"))
+            # The look after the reviewer cannot be taken whole: more entries than the bound.
+            with mock.patch.object(repo_state, "MARKS_TRACKED", 1 if len(given) == 2 else repo_state.MARKS_TRACKED):
+                return real(*args, **named)
+        start = self.driver.repo["start"] = repo_state.observe(self.target, 5)  # as the host takes it at its start
+        with mock.patch.object(review_dir, "snapshot", snapshot):
+            self.reach_review()
+            self.assertEqual(start["git_dir"], os.path.realpath(self.target / ".git"))
+            self.assertEqual(given, [start])
+            state = self.end_review()  # the attempt fails as it did before, and the log says which bound
+        # Before the reviewer, after it, and before the second attempt that the failed first one is followed by.
+        self.assertEqual(given, [start, start, start])
+        first, = state["review"]["attempts"]
+        self.assertEqual((first["status"], first["repository"]), ("failed", "not checked"))
+        self.assertEqual([reason for reason in first["reasons"] if "repository" in reason],
+                         ["whether the review changed the repository or receipts/ could not be checked"])
+        log = (self.shift / "logs" / "host.log").read_text()
+        self.assertIn("the repository could not be looked at after the reviewer ended", log)
+        self.assertIn("the index holds more than 1 entries", log)
+
     def test_the_patch_of_a_task_with_two_commits_holds_both(self):
         self.begin("defect")
         self.assertEqual(self.task_state()["base"], self.candidate)  # where the repository was at the brief

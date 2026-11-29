@@ -24,8 +24,7 @@ and report only.
   from. They are not shown to you, and that they are not here is no limit of
   your review and nothing to list under `not_examined`.
 - `plan.md`: the plan under review. This is what you review.
-- `tree/`: the files of the repository as they are now, to check the plan
-  against.
+$TREE
 $EVIDENCE
 $ANSWERS
 ## How to review

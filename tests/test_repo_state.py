@@ -910,3 +910,593 @@ class CandidateLookTests(LocalTest):
             seen = self.look()
         self.assertEqual(seen["message"], dict(left_out=repo_state.SILENT))
         self.assertEqual(seen["unstaged"], self.CLEAN)
+
+
+class MarksTests(LocalTest):
+    """R54: what the host compares before and after a run of a reviewer, its own marks of the
+    repository. Git is asked for listings only, and no file is opened. Where a test edits a file it
+    changes the file's size or sets its time: two quick writes of one length can share a time."""
+
+    def setUp(self):
+        super().setUp()
+        self.own_home()
+        self.target = self.repo()
+        (self.target / ".git/info/exclude").write_text("/.sortie/\n/ignored.txt\n")
+        (self.target / "source.txt").write_text("before\n")
+        (self.target / "docs").mkdir()
+        (self.target / "docs" / "page.md").write_text("page\n")
+        os.symlink("source.txt", self.target / "link")
+        self.head = self.commit()
+        self.log = self.root / "ran.log"
+        self.log.write_text("")
+
+    def git(self, *args, repo=None):
+        return subprocess.run(["git", "-C", str(repo or self.target), "-c", "user.name=Fixture",
+                               "-c", "user.email=fixture@example.invalid", "-c", "protocol.file.allow=always", *args],
+                              check=True, capture_output=True, timeout=20).stdout.decode()
+
+    def commit(self, message="fixture", repo=None):
+        self.git("add", ".", repo=repo)
+        self.git("commit", "-q", "--allow-empty", "-m", message, repo=repo)
+        return self.git("rev-parse", "HEAD", repo=repo).strip()
+
+    def marks(self, repo=None, seconds=20, **given):
+        return repo_state.marks(repo or self.target, seconds, **given)
+
+    def later(self, path, seconds=5):
+        """The file's time set forward, as a write some seconds later leaves it."""
+        then = os.lstat(path).st_mtime_ns + seconds * 10 ** 9
+        os.utime(path, ns=(then, then), follow_symlinks=False)
+
+    def differs(self, before, what):
+        after = self.marks()
+        self.assertNotEqual(after, before, what)
+        return after
+
+    def tool(self, name, body="cat"):
+        """A command that says in the log that it ran."""
+        path = self.root / (name + ".sh")
+        path.write_text("#!/bin/sh\necho " + name + " >> '" + str(self.log) + "'\n" + body + "\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def ran(self):
+        return sorted(set(self.log.read_text().split()))
+
+    def test_two_looks_with_nothing_between_are_equal_also_after_a_read_only_status(self):
+        self.later(self.target / "source.txt")
+        first = self.marks()
+        self.assertEqual(sorted(first), ["common_dir", "entries", "git_dir", "head", "index_sha256", "tracked_sha256",
+                                         "untracked", "untracked_sha256"])
+        self.assertEqual((first["head"], first["entries"], first["untracked"]), (self.head, 4, 0))
+        self.assertEqual(first["git_dir"], os.path.realpath(self.target / ".git"))
+        self.assertEqual(first["common_dir"], first["git_dir"])
+        self.assertEqual(self.marks(), first)
+        # A reviewer's own `git status` refreshes the index file, whose cached times are no part of the listing.
+        index = (self.target / ".git/index").read_bytes()
+        self.git("status")
+        self.assertNotEqual((self.target / ".git/index").read_bytes(), index)
+        self.assertEqual(self.marks(), first)
+
+    def test_the_time_a_file_was_read_or_its_inode_changed_is_no_part_of_the_marks(self):
+        # Ruling D1: the marks hold no change time, which a hard link or a backup tool moves, and no time of reading.
+        path = self.target / "source.txt"
+        (self.target / "loose.txt").write_text("loose\n")
+        loose = self.target / "loose.txt"
+        first, was = self.marks(), {name: os.lstat(name) for name in (path, loose)}
+        for name in (path, loose):
+            for _ in range(200):  # until the clock of the file system has moved on
+                os.link(name, self.root / "another-name")
+                os.unlink(self.root / "another-name")
+                os.utime(name, ns=(was[name].st_atime_ns + 5 * 10 ** 9, was[name].st_mtime_ns))
+                if os.lstat(name).st_ctime_ns != was[name].st_ctime_ns:
+                    break
+                time.sleep(0.01)
+            now = os.lstat(name)
+            self.assertNotEqual(now.st_ctime_ns, was[name].st_ctime_ns)
+            self.assertNotEqual(now.st_atime_ns, was[name].st_atime_ns)
+            self.assertEqual((now.st_mode, now.st_size, now.st_mtime_ns, now.st_ino),
+                             (was[name].st_mode, was[name].st_size, was[name].st_mtime_ns, was[name].st_ino))
+        self.assertEqual(self.marks(), first)
+
+    def test_a_repository_without_a_commit_has_marks_and_no_head(self):
+        fresh = self.root / "fresh"
+        fresh.mkdir()
+        subprocess.run(["git", "init", "-q", str(fresh)], check=True, capture_output=True, timeout=10)
+        (fresh / "left.txt").write_text("x\n")
+        seen = self.marks(fresh)
+        self.assertEqual((seen["head"], seen["entries"], seen["untracked"]), (None, 0, 1))
+
+    def test_whatever_is_done_to_a_tracked_file_differs(self):
+        source, page, link = self.target / "source.txt", self.target / "docs" / "page.md", self.target / "link"
+        seen = self.marks()
+        source.write_text("edited by a reviewer\n")
+        seen = self.differs(seen, "an edit of a clean file")
+        source.write_text("edited by a reviewer, a second time\n")
+        seen = self.differs(seen, "a second edit of a file that was modified already")
+        source.write_text("edited by a reviewer, a second time\n")
+        self.later(source)
+        seen = self.differs(seen, "the same bytes written again")
+        source.chmod(0o600)
+        seen = self.differs(seen, "a permission bit")
+        source.unlink()
+        seen = self.differs(seen, "a deletion")
+        os.unlink(link)
+        os.symlink("direction.md", link)
+        seen = self.differs(seen, "a tracked link pointed elsewhere")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "page.md").write_text("page\n")
+        page.unlink()
+        os.symlink(outside / "page.md", page)
+        seen = self.differs(seen, "a file replaced by a link")
+        page.unlink()
+        (self.target / "docs").rmdir()
+        os.symlink(outside, self.target / "docs")
+        seen = self.differs(seen, "a directory replaced by a link")
+        # Nothing behind a link is looked at: what the link names can change and the marks stay.
+        (outside / "page.md").write_text("another page, longer\n")
+        self.assertEqual(self.marks(), seen)
+
+    def test_a_file_edited_and_then_restored_differs(self):
+        """The host cannot know what stood there in between: a reviewer is told to change nothing."""
+        seen = self.marks()
+        (self.target / "source.txt").write_text("edited by a reviewer\n")
+        self.git("checkout", "-q", "--", "source.txt")
+        self.later(self.target / "source.txt")
+        self.assertEqual((self.target / "source.txt").read_text(), "before\n")
+        self.differs(seen, "an edit that was taken back")
+
+    def test_whatever_is_done_to_the_index_or_the_commit_differs(self):
+        source = self.target / "source.txt"
+        source.write_text("edited before the review\n")
+        (self.target / "new.txt").write_text("new\n")
+        seen = self.marks()
+        self.git("add", "source.txt")
+        seen = self.differs(seen, "git add")
+        self.git("add", "-N", "new.txt")
+        seen = self.differs(seen, "git add -N")
+        self.git("reset", "-q")
+        seen = self.differs(seen, "git reset")
+        self.git("rm", "-q", "--cached", "docs/page.md")
+        seen = self.differs(seen, "git rm --cached")
+        self.git("update-index", "--skip-worktree", "direction.md")
+        seen = self.differs(seen, "a skip-worktree bit")
+        self.git("update-index", "--assume-unchanged", "source.txt")
+        seen = self.differs(seen, "an assume-unchanged bit")
+        source.write_text("edited under the bit, which Git does not look at\n")
+        seen = self.differs(seen, "an edit of a file Git was told to assume unchanged")
+        self.git("update-index", "--no-assume-unchanged", "source.txt")
+        self.git("update-index", "--no-skip-worktree", "direction.md")
+        seen = self.marks()
+        later = self.commit("by a reviewer")
+        self.assertEqual(self.differs(seen, "a commit")["head"], later)
+
+    def test_an_untracked_file_is_marked_and_a_directory_untracked_as_a_whole_is_one_name(self):
+        seen = self.marks()
+        left = self.target / "left.txt"
+        left.write_text("left behind\n")
+        seen = self.differs(seen, "a new untracked file")
+        self.assertEqual(seen["untracked"], 1)
+        left.write_text("left behind and edited\n")
+        seen = self.differs(seen, "an edit of an untracked file")
+        left.unlink()
+        seen = self.differs(seen, "an untracked file removed")
+        (self.target / "build").mkdir()
+        (self.target / "build" / "one.o").write_text("one\n")
+        seen = self.differs(seen, "a new untracked directory")
+        self.assertEqual(seen["untracked"], 1)
+        # The stated limit: one name for the directory, as `git status` gave it, and nothing inside is looked at.
+        (self.target / "build" / "two.o").write_text("two\n")
+        (self.target / "build" / "one.o").write_text("one, edited\n")
+        self.assertEqual(self.marks(), seen)
+        nested = self.target / "nested"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", str(nested)], check=True, capture_output=True, timeout=10)
+        (nested / "inner.txt").write_text("x\n")
+        seen = self.differs(seen, "a new nested repository")
+        self.assertEqual(seen["untracked"], 2)
+
+    def test_an_ignored_file_and_the_shift_are_not_looked_at(self):
+        (self.target / "ignored.txt").write_text("one\n")
+        seen = self.marks()
+        (self.target / "ignored.txt").write_text("one and more\n")
+        (self.target / ".sortie" / "shifts" / "one" / "logs").mkdir(parents=True)
+        (self.target / ".sortie" / "shifts" / "one" / "logs" / "host.log").write_text("the host's log\n")
+        self.assertEqual(self.marks(), seen)
+
+    def test_a_path_in_a_merge_is_looked_for_once_and_resolving_it_differs(self):
+        self.git("checkout", "-q", "-b", "side")
+        (self.target / "source.txt").write_text("side\n")
+        self.commit("side")
+        self.git("checkout", "-q", "-")
+        (self.target / "source.txt").write_text("main\n")
+        self.commit("main")
+        subprocess.run(["git", "-C", str(self.target), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "merge", "-q", "side"], capture_output=True, timeout=20)
+        self.assertIn("U", self.git("status", "--porcelain").split()[0])
+        looked, real = [], os.lstat
+
+        def lstat(path, *args, **given):
+            looked.append(path)
+            return real(path, *args, **given)
+        with patch.object(os, "lstat", lstat):
+            seen = self.marks()
+        self.assertEqual(seen["entries"], 6)  # three stages of the one path, and the three others
+        self.assertEqual(looked.count("source.txt"), 1)
+        (self.target / "source.txt").write_text("resolved\n")
+        seen = self.differs(seen, "the file of a conflict edited")
+        self.git("add", "source.txt")
+        self.differs(seen, "a conflict resolved")
+
+    def test_in_a_sparse_checkout_an_entry_kept_off_disk_is_not_looked_for(self):
+        (self.target / "docs" / "deep").mkdir()
+        for number in range(3):
+            (self.target / "docs" / "deep" / ("d%d.md" % number)).write_text("d\n")
+        (self.target / "src").mkdir()
+        (self.target / "src" / "main.py").write_text("pass\n")
+        self.commit("more")
+        self.git("sparse-checkout", "init", "--cone", "--sparse-index")
+        self.git("sparse-checkout", "set", "src")
+        self.assertFalse((self.target / "docs").exists())
+        looked, real = [], os.lstat
+
+        def lstat(path, *args, **given):
+            looked.append(path)
+            return real(path, *args, **given)
+        with patch.object(os, "lstat", lstat):
+            seen = self.marks()
+        # `docs/` is one entry of a sparse index, where the whole listing has four.
+        self.assertEqual(seen["entries"], 5)
+        self.assertEqual([name for name in looked if name in ("page.md", "d0.md", "docs")], [])
+        self.assertEqual(self.marks(), seen)
+        (self.target / "src" / "main.py").write_text("pass  # edited\n")
+        self.differs(seen, "an edit of a file that is on disk")
+
+    def test_where_git_does_not_know_the_short_listing_of_a_sparse_index_the_whole_one_is_asked_for(self):
+        run, asked = repo_state.run, []
+
+        def older(argv, *rest):
+            asked.append(argv)
+            return (b"", 129, False) if "--sparse" in argv else run(argv, *rest)
+        usual = self.marks()
+        with patch.object(repo_state, "run", older):
+            self.assertEqual(self.marks(), usual)
+        self.assertEqual([("--sparse" in argv) for argv in asked if "--stage" in argv], [True, False])
+
+    def test_a_linked_working_tree_has_marks_of_its_own_and_both_git_directories_are_held(self):
+        linked = self.root / "linked"
+        self.git("worktree", "add", "-q", str(linked))
+        seen, main = self.marks(linked), self.marks()
+        self.assertEqual(seen["common_dir"], main["common_dir"])
+        self.assertEqual(seen["git_dir"], os.path.join(main["git_dir"], "worktrees", "linked"))
+        (linked / "source.txt").write_text("edited in the linked tree\n")
+        self.assertNotEqual(self.marks(linked), seen)
+        self.assertEqual(self.marks(), main)
+        # Wherever the host itself stands, the directories are the same.
+        here = os.getcwd()
+        os.chdir(self.root)
+        try:
+            self.assertEqual(self.marks(linked)["git_dir"], seen["git_dir"])
+            self.assertEqual(self.marks(os.path.relpath(self.target))["git_dir"], main["git_dir"])
+        finally:
+            os.chdir(here)
+        # `commondir` rewritten between two looks: the marks differ, and held to the first look they are refused.
+        other = self.root / "other"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], check=True, capture_output=True, timeout=10)
+        (self.target / ".git/worktrees/linked/commondir").write_text(str(other / ".git") + "\n")
+        try:
+            self.assertNotEqual(self.marks(linked), seen)
+        except (OSError, ValueError):
+            pass  # refused is as good: no snapshot of another store
+        with self.assertRaises((OSError, ValueError)):
+            self.marks(linked, start=seen)
+
+    def test_a_submodule_is_one_entry_and_nothing_inside_it_is_looked_at(self):
+        inner = self.submodule()
+        seen = self.marks()
+        self.assertEqual(seen["entries"], 6)  # with `.gitmodules` and the one entry of the submodule
+        (inner / "s.txt").write_text("edited inside the submodule\n")
+        self.assertEqual(self.marks(), seen)  # the stated limit
+        self.commit("inside", repo=inner)
+        self.git("add", "inner")
+        self.differs(seen, "a new commit staged for the submodule")
+
+    def submodule(self):
+        sub = self.root / "sub"
+        sub.mkdir()
+        subprocess.run(["git", "init", "-q", str(sub)], check=True, capture_output=True, timeout=10)
+        (sub / "s.txt").write_text("s\n")
+        self.commit(repo=sub)
+        self.git("submodule", "add", "-q", str(sub), "inner")
+        self.commit("with a submodule")
+        return self.target / "inner"
+
+    def test_an_empty_file_added_with_intent_and_then_added_reads_the_same(self):
+        """The stated limit: the listing of the index has one line for both."""
+        (self.target / "empty.txt").write_text("")
+        self.git("add", "-N", "empty.txt")
+        seen = self.marks()
+        self.git("add", "empty.txt")
+        self.assertEqual(self.marks(), seen)
+
+    # ---- nothing of the repository's is run ----
+
+    def planted(self, repo=None, attributes="info", process=False):
+        """A filter, hooks and a file-system monitor in the repository's configuration, each of
+        which says in the log that it ran, and a tracked file touched so that its times are not
+        the index's and its size is: Git then reads its content to compare, through the filter."""
+        repo = repo or self.target
+        self.git("config", "filter.planted.clean", self.tool("clean"), repo=repo)
+        self.git("config", "filter.planted.smudge", self.tool("smudge"), repo=repo)
+        if process:
+            self.git("config", "filter.planted.process", self.tool("process", "exit 1"), repo=repo)
+        self.git("config", "core.fsmonitor", self.tool("monitor", "true"), repo=repo)
+        hooks = self.root / "hooks"
+        hooks.mkdir(exist_ok=True)
+        for name in ("post-index-change", "reference-transaction", "post-checkout", "pre-commit"):
+            (hooks / name).write_text("#!/bin/sh\necho hook >> '" + str(self.log) + "'\n")
+            (hooks / name).chmod(0o755)
+        self.git("config", "core.hooksPath", str(hooks), repo=repo)
+        if attributes == "info":
+            where = self.git("rev-parse", "--path-format=absolute", "--git-path", "info/attributes", repo=repo).strip()
+            os.makedirs(os.path.dirname(where), exist_ok=True)
+            with open(where, "w") as stream:
+                stream.write("* filter=planted\n")
+        else:
+            (repo / ".gitattributes").write_text("*.txt filter=planted\n")
+        name = "s.txt" if repo != self.target else "source.txt"
+        self.later(repo / name)
+        self.log.write_text("")
+
+    def status_as_the_snapshot_ran_it(self):
+        """What `review_dir.snapshot` ran before it took marks of its own."""
+        return subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", "-C", str(self.target),
+                               "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z",
+                               "--untracked-files=normal"], capture_output=True, timeout=20)
+
+    def nothing_ran(self, control):
+        from sortie_kit import review_dir
+        first = review_dir.snapshot(self.target)
+        self.assertEqual(review_dir.snapshot(self.target), first)
+        self.assertEqual(self.ran(), [])
+        # The control: the fixture does plant what Git runs for the same question.
+        result = self.status_as_the_snapshot_ran_it()
+        self.assertIn(control, self.ran())
+        return result
+
+    def test_no_clean_filter_is_run_with_the_attribute_in_the_working_tree(self):
+        self.planted(attributes="tree")
+        self.nothing_ran("clean")
+
+    def test_no_clean_filter_is_run_with_the_attribute_under_the_git_directory_alone(self):
+        self.planted()
+        self.nothing_ran("clean")
+        # The monitor, which the snapshot's `status` had switched off, runs for a plain one.
+        self.log.write_text("")
+        self.git("status")
+        self.assertIn("monitor", self.ran())
+
+    def test_no_process_filter_is_run_which_ends_a_status_of_gits(self):
+        self.planted(process=True)
+        self.assertEqual(self.nothing_ran("process").returncode, 128)
+
+    def test_no_filter_of_a_submodules_own_configuration_is_run(self):
+        inner = self.submodule()
+        self.planted(repo=inner)
+        (inner / "s.txt").write_text("t\n")  # the same size, edited
+        self.later(inner / "s.txt")
+        self.log.write_text("")
+        self.nothing_ran("clean")
+
+    # ---- bounds: over one there is no snapshot, and the refusal names it ----
+
+    def test_more_entries_or_more_output_than_the_bounds_is_refused_and_named(self):
+        (self.target / "left.txt").write_text("x\n")
+        with patch.object(repo_state, "MARKS_TRACKED", 3):
+            with self.assertRaisesRegex(ValueError, "more than 3 entries"):
+                self.marks()
+        with patch.object(repo_state, "MARKS_UNTRACKED", 0):
+            with self.assertRaisesRegex(ValueError, "more than 0 untracked"):
+                self.marks()
+        with patch.object(repo_state, "MARKS_OUTPUT", 64):
+            with self.assertRaisesRegex(ValueError, "more than 64 bytes"):
+                self.marks()
+        self.assertEqual(self.marks()["untracked"], 1)
+
+    def test_when_the_time_ends_in_a_command_or_in_the_walk_there_is_no_snapshot(self):
+        with self.assertRaisesRegex(TimeoutError, "time"):
+            self.marks(seconds=0)
+        now, run = [0.0], repo_state.run
+
+        def slow(argv, *rest):
+            found = run(argv, *rest)
+            if "--others" in argv:
+                now[0] += 100  # the listings came, and then the time was over
+            return found
+        with patch.object(repo_state, "run", slow):
+            with self.assertRaisesRegex(TimeoutError, "tracked files"):
+                self.marks(clock=lambda: now[0])
+        # A command that is ended at the time is no answer either.
+        with patch.object(repo_state, "run", lambda argv, *rest: (b"", None, True)):
+            with self.assertRaisesRegex(TimeoutError, "time"):
+                self.marks()
+
+    def test_when_the_time_ends_after_the_listings_and_no_file_is_to_be_looked_at_there_is_no_snapshot(self):
+        # The walk asks for the time; where nothing is walked, something else has to.
+        for name in ("source.txt", "docs/page.md", "link", "direction.md"):
+            self.git("update-index", "--skip-worktree", name)
+        now, run = [0.0], repo_state.run
+
+        def slow(argv, *rest):
+            found = run(argv, *rest)
+            if "--others" in argv:
+                now[0] += 100  # the listings came, and then the time was over
+            return found
+        for case in ("every entry is kept off disk", "and the one untracked name is a directory"):
+            with self.subTest(case=case), patch.object(repo_state, "run", slow):
+                now[0] = 0.0
+                with self.assertRaisesRegex(TimeoutError, "before the marks were whole"):
+                    self.marks(seconds=5, clock=lambda: now[0])
+            (self.target / "loose").mkdir(exist_ok=True)
+            (self.target / "loose" / "file.txt").write_text("loose\n")
+        seen = self.marks()  # the control: with time, the same repository has marks, and nothing was walked
+        self.assertEqual((seen["entries"], seen["untracked"]), (4, 1))
+
+    def test_a_commit_that_moves_a_submodule_is_seen_whatever_the_repository_says_of_ignoring_submodules(self):
+        # `held` asks which of the start's paths a commit since then changed. `diff.ignoreSubmodules`
+        # of the repository's configuration would take a submodule out of that answer.
+        inner = self.submodule()
+        first = repo_state.observe(self.target, since=time.time() - 60)
+        (inner / "s.txt").write_text("moved on\n")
+        self.commit("inside", repo=inner)
+        self.git("add", "inner")
+        self.commit("the submodule moved")
+        last = repo_state.observe(self.target, since=time.time() - 60)
+        start = dict(first, changes=[dict(path="inner", state="changed")], truncated=False)
+        self.assertEqual(repo_state.held(self.target, start, last, 10), dict(paths=["inner"], complete=True))
+        self.git("config", "diff.ignoreSubmodules", "all")
+        self.git("config", "diff.submodule", "diff")
+        self.assertEqual(self.git("log", "--name-only", "--format=", first["head"] + ".." + last["head"]).strip(), "")
+        self.assertEqual(repo_state.held(self.target, start, last, 10), dict(paths=["inner"], complete=True))
+
+    def test_a_path_that_leaves_the_tree_or_is_no_text_stands_by_its_listing_alone(self):
+        run, looked, real = repo_state.run, [], os.lstat
+        blob = self.git("rev-parse", "HEAD:source.txt").strip().encode()
+
+        def odd(argv, *rest):
+            out, code, cut = run(argv, *rest)
+            if "--stage" in argv:
+                out += b"H 100644 " + blob + b" 0\tup/../../outside.txt\0H 100644 " + blob + b" 0\tcaf\xe9.txt\0"
+            return out, code, cut
+
+        def lstat(path, *args, **given):
+            looked.append(path)
+            return real(path, *args, **given)
+        with patch.object(repo_state, "run", odd), patch.object(os, "lstat", lstat):
+            seen = self.marks()
+        self.assertEqual(seen["entries"], 6)
+        self.assertNotIn("outside.txt", looked)
+        self.assertNotEqual(seen["index_sha256"], self.marks()["index_sha256"])
+
+    # ---- where it reads ----
+
+    def test_a_root_without_git_data_inside_another_repository_is_refused(self):
+        inside = self.target / "docs"
+        with self.assertRaisesRegex(ValueError, "no .git"):
+            self.marks(inside)
+
+    def test_a_git_directory_pointed_elsewhere_between_two_looks_differs_or_is_refused(self):
+        (self.target / "left.txt").write_text("x\n")
+        first = self.marks()
+        other = self.root / "other"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], check=True, capture_output=True, timeout=10)
+        (other / "elsewhere.txt").write_text("x\n")
+        # `core.worktree` written into the configuration: the look is told its working tree outright.
+        self.git("config", "core.worktree", str(other))
+        self.assertEqual(self.marks(), first)
+        self.assertEqual(self.marks(start=first), first)
+        self.git("config", "--unset", "core.worktree")
+        os.rename(self.target / ".git", self.root / "real.git")
+        (self.target / ".git").write_text("gitdir: " + str(other / ".git") + "\n")
+        self.assertNotEqual(self.marks(), first)
+        with self.assertRaisesRegex(ValueError, "not the one seen when the shift began"):
+            self.marks(start=first)
+        # A start look that held no directories (it failed) holds the marks to none.
+        self.assertEqual(self.marks(start=dict(error="no look")), self.marks())
+
+    def test_the_commands_are_pinned_and_switch_off_what_the_repository_configures(self):
+        run, asked = repo_state.run, []
+
+        def seen(argv, cwd, seconds, common=None, limit=None):
+            asked.append((argv, common))
+            return run(argv, cwd, seconds, common, limit)
+        with patch.object(repo_state, "run", seen):
+            marks = self.marks()
+        self.assertEqual(len(asked), 4)
+        for number, (argv, common) in enumerate(asked):
+            for flag in ("--no-optional-locks", "--no-replace-objects", "--no-pager", "core.fsmonitor=false",
+                         "core.hooksPath=" + os.devnull):
+                self.assertIn(flag, argv)
+            if number:
+                self.assertIn("--git-dir=" + marks["git_dir"], argv)
+                self.assertIn("--work-tree=" + os.path.realpath(self.target), argv)
+                self.assertEqual(common, marks["common_dir"])
+            for word in ("status", "diff", "diff-files", "diff-index"):
+                self.assertNotIn(word, argv)
+
+
+class RunnerTests(MarksTests):
+    """R54: every place where the host runs Git around a review, and the two of the preflight, called as
+    the real function in a repository whose configuration names a monitor, hooks, filters and a pager."""
+
+    def test_every_runner_of_git_switches_off_what_the_repository_configures_and_runs_none_of_it(self):
+        import types
+        from sortie_kit import builder_verification, layout, receipts, review_dir
+        (self.target / "source.txt").write_text("after\n")
+        candidate = self.commit()
+        self.planted()
+        self.git("config", "core.pager", self.tool("pager"))
+        self.git("config", "diff.external", self.tool("external", "true"))
+        (self.target / ".sortie").mkdir()
+        shift = self.root / "shift"
+        (shift / "scratch" / "empty-hooks").mkdir(parents=True)
+        view = types.SimpleNamespace(guard=lambda: None, repo=self.target,
+                                     budget=types.SimpleNamespace(remaining=lambda: 5))
+        host = types.SimpleNamespace(guard=lambda: "", shift=shift, driver=types.SimpleNamespace(active_seconds=lambda: 5),
+                                     admission=types.SimpleNamespace(trust=types.SimpleNamespace(repo=self.target)))
+        looks = {}
+        work = dict([
+            ("layout.git", lambda: layout.git(self.target, "ls-files", "-z", "--", ".sortie")),
+            ("layout.ignored", lambda: layout.ignored(self.target)),
+            ("review_dir.head", lambda: review_dir.head(self.target)),
+            ("review_dir.patch", lambda: review_dir.patch(self.target, self.head, candidate, 10)),
+            ("review_dir.snapshot", lambda: review_dir.snapshot(self.target)),
+            ("review_dir.export", lambda: review_dir.export(self.target, candidate, str(self.root / "tree"), 20)),
+            ("receipts.Evidence.git", lambda: receipts.Evidence.git(view, "cat-file", "-t", candidate)),
+            ("BuilderHost.git", lambda: builder_verification.BuilderHost.git(host, ["rev-parse", "HEAD"], 5)),
+            ("repo_state.observe", lambda: looks.update(first=repo_state.observe(self.target, since=time.time() - 60))),
+            ("repo_state.candidate_look", lambda: repo_state.candidate_look(self.target, self.head, candidate, 3)),
+            ("repo_state.held", lambda: repo_state.held(
+                self.target, dict(looks["first"], head=self.head, changes=[dict(path="source.txt", state="changed")],
+                                  truncated=False), looks["first"], 3)),
+            ("repo_state.marks", lambda: repo_state.marks(self.target, 10))])
+        popen = subprocess.Popen
+        for name, call in work.items():
+            seen = []
+
+            def kept(argv, *args, **given):
+                seen.append((argv, given))
+                return popen(argv, *args, **given)
+            with self.subTest(runner=name):
+                with patch.dict(os.environ, GIT_DIR="/nowhere"), patch.object(subprocess, "Popen", kept):
+                    call()
+                self.assertTrue(seen)
+                for argv, given in seen:
+                    self.assertEqual(argv[0], "git")
+                    for flag in ("--no-optional-locks", "--no-replace-objects", "--no-pager", "core.fsmonitor=false"):
+                        self.assertIn(flag, argv, name)
+                    hooks = [word for word in argv if word.startswith("core.hooksPath=")]
+                    self.assertEqual(hooks, ["core.hooksPath=" + (str(shift / "scratch" / "empty-hooks")
+                                                                 if name == "BuilderHost.git" else os.devnull)], name)
+                    env = given["env"]
+                    self.assertEqual([key for key in env if key.startswith("GIT_") and key not in (
+                        "GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_COMMON_DIR")], [], name)
+                    self.assertEqual((env["GIT_NO_LAZY_FETCH"], env["GIT_TERMINAL_PROMPT"]), ("1", "0"), name)
+                    self.assertNotIn(given.get("stdin"), (None, subprocess.PIPE), name)
+                self.assertEqual(self.ran(), [], name)
+        # The control: what the fixture plants does run for a command of Git's that is not told otherwise.
+        self.git("status")
+        self.assertIn("monitor", self.ran())
+        self.git("ls-files", "-z", "--", ".sortie")
+        self.log.write_text("")
+        subprocess.run(["git", "--no-optional-locks", "-C", str(self.target), "ls-files", "-z", "--", ".sortie"],
+                       capture_output=True, timeout=10)
+        self.assertEqual(self.ran(), ["monitor"])  # the preflight as it ran this command before
+
+
+for _name in tuple(vars(MarksTests)):
+    if _name.startswith("test_"):
+        setattr(RunnerTests, _name, None)  # the fixture, and not its tests a second time

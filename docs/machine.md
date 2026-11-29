@@ -205,7 +205,9 @@ What the reviewer can reach, in plain words:
   repair round, the earlier findings with the builder's answers. For the
   review of a commit the copy is of that commit, with the task's whole patch
   and its plan when it had one; for the review of a plan it is of the commit
-  the repository is at, with the plan.
+  the repository is at, with the plan. The copy holds every tracked file of
+  that commit, also one the repository marks `export-ignore`, and so every
+  such file goes to the reviewer's provider.
 - The built-in profiles start it in the CLI's own mode for reading: `claude
   --print --permission-mode plan`, `codex exec --sandbox read-only`, `agy
   --print PROMPT --mode plan --sandbox`. You see that command in the summary
@@ -213,8 +215,10 @@ What the reviewer can reach, in plain words:
 - sortie-kit does not confine it. It can read whatever your user can read and
   use the network as its CLI allows. A profile of your own without such a mode
   can write.
-- If the repository's commit or status, or the shift's `receipts/`, differ
-  after a run from what they were before it, that run is a failed review.
+- If the repository's commit, index or files, or the shift's `receipts/`, differ
+  after a run from what they were before it, that run is a failed review. A
+  file edited and restored counts as different
+  ([what is compared](lifecycle.md#what-the-host-writes-and-compares-around-a-review)).
 
 ## Your hooks
 
