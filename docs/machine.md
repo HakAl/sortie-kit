@@ -210,7 +210,8 @@ What the reviewer can reach, in plain words:
   such file goes to the reviewer's provider.
 - The built-in profiles start it in the CLI's own mode for reading: `claude
   --print --permission-mode plan`, `codex exec --sandbox read-only`, `agy
-  --print PROMPT --mode plan --sandbox`. You see that command in the summary
+  --print PROMPT --mode plan --sandbox`, each with the option that selects
+  the form its output is read in. You see that command in the summary
   and sign it. sortie-kit has not checked what each mode stops.
 - sortie-kit does not confine it. It can read whatever your user can read and
   use the network as its CLI allows. A profile of your own without such a mode

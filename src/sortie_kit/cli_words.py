@@ -274,6 +274,48 @@ def review_said(ended_by, code, failed, out, err):
     return []
 
 
+FORM_WORDS = 600  # characters of a form's own error words that are read (as usage.WORDS)
+
+
+def form_said(role, ended_by, code, flag, *, err, words, answer):
+    """What is quoted of one run of a seat that is signed to print in a form: the one place
+    the host and the report both ask. `role` is `builder` or `reviewer`; `flag` is, for a
+    builder turn, whether receipts/ changed (None where that was not seen) and, for a run
+    of the reviewer, whether nothing was taken from it. `err` is the end of its error
+    output as bytes; `words` what the form itself says of a run that failed, or None;
+    `answer` the seat's own final text, or None.
+
+    Never a line of the CLI's stream: that holds what the seat read and what hooks of the
+    user's printed. Nothing of a run the host ended or that did not start, and nothing
+    of a review that was taken. Otherwise, in this order:
+    the form's own error words, whatever the status, since a CLI can say that a run
+    failed and end with status 0; of a run that ended not well, the end of its error
+    output, else of its answer; of a builder turn that ended with status 0 and left
+    receipts/ as it was, the end of its answer, else of its error output; of a review
+    that ended with status 0 and was not taken, its error output only, since its answer
+    is then whatever stood in place of the review. "Else" is where `last` gives no line."""
+    first = how(ended_by)
+    if first not in ("exit", LATE, "signal") or (role == "reviewer" and not flag):
+        return []
+    def end(text):
+        # As the end of a pipe is read: of an answer of TAIL bytes or more the first line may be cut.
+        return last(text.encode("utf-8", "replace")[-TAIL:]) if isinstance(text, str) else []
+
+    if isinstance(words, str):
+        # At most four bytes a character: fewer than TAIL, so `last` never takes them for a cut end.
+        stated = last(words[:FORM_WORDS].encode("utf-8", "replace"))
+        if stated:
+            return stated
+    if own_failure(ended_by, code):
+        return last(err) or end(answer)
+    if first in ("exit", LATE) and code == 0:
+        if role == "reviewer":
+            return last(err)
+        if flag is False:
+            return end(answer) or last(err)
+    return []
+
+
 def builtin(name):
     """The profile of that name that is built into sortie-kit, or None."""
     if not isinstance(name, str) or not NAME.fullmatch(name):
@@ -304,7 +346,11 @@ def knobs(role, seat, inert=str):
     form = FORMS[role]
     if role == "builder":
         argv = seat.get("argv") if isinstance(seat, dict) else None
-        if profile is not None and argv is not None and argv == profile.get("headless_network_argv"):
+        # A kept seat of grant format 4 has the arguments the built-in profile had then.
+        from .agents import CODEX_NETWORK_HEADLESS_4
+        if profile is not None and argv is not None and (
+                argv == profile.get("headless_network_argv")
+                or (seat.get("agent") == "codex" and argv == list(CODEX_NETWORK_HEADLESS_4))):
             form = "headless_network_argv"
         elif profile is None:
             form = "headless_argv (headless_network_argv in a shift started with --builder-network)"

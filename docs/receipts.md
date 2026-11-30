@@ -255,7 +255,37 @@ no-follow descriptors and refuse detected changes during a read. Kernel filesyst
 calls still depend on a functioning local filesystem. A later file mutation or
 forged host evidence is not ruled out by a successful validation.
 
-Every receipt of a new shift is version 3, and validation takes no other.
+### Version 4: a review by a seat in a form
+
+A review by a reviewer whose seat is signed to print in a form
+([agent profiles](agents.md#the-forms-a-seat-can-print-in)) has a receipt of
+version 4, and its expected context is version 4 too. Packaged
+`receipt-v4.schema.json` and `expected-v4.schema.json` are version 3's with
+these differences, and with `phase` `review` and `role` `reviewer` as the
+only values, so that no builder receipt can be version 4:
+
+- every attempt has `output`, the form's name, also an attempt that failed
+  or did not start;
+- the expected context has `output`, the signed reviewer's form, and an
+  attempt that names another is refused;
+- `stdout` of an attempt names the CLI's whole stream as the host read it
+  from the pipe, up to 16 MiB, and no longer the reviewer's words alone.
+
+When such a receipt is checked, the kept stream of a complete attempt is
+taken apart again by the form (`usage.unwrap`) and the verdict and the
+record must be those the answer gives. A kept stream that gives no answer
+is refused. What a version 4 receipt keeps is therefore larger: one report
+reads at most 64 MiB in all (above), and a review's stream counts against
+that once, from the log the receipt names. Where that name no longer
+holds those bytes the report reads the host's copy under `receipts/.kept/`,
+and a log that is still there with other bytes was read and counted too.
+A shift whose reviews together pass the bound gets a report
+that names the receipts it could not read as a problem of the evidence and
+calls no task accepted on bytes it did not read. Four attempts of 16 MiB
+reach it.
+
+Every other receipt of a new shift is version 3, and validation takes no
+version but these two.
 Version 1 receipts (fixed three-name family list, driver-supplied fallback) and
 version 2 receipts (the review made by the builder through a review script,
 with its invocations and reproductions recorded by the builder) are no longer

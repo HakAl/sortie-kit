@@ -129,7 +129,7 @@ is that time, and `wind_down` is true once it is zero. A wait that began
 before wind-down returns when wind-down begins, with a turn still running if
 one was (`status` `waiting`): read the fields and wait again. The field `note`
 (the wait's own, not your `note` command) says receipts/ looked the same after the last turn as before it, so it probably
-wrote no receipt: read the turn log it names
+wrote no receipt: read the file or files it names
 before you do anything else. It is also there when the builder's CLI ended the
 turn by itself with a status other than 0 or by a signal. `last_turn.said`
 then holds the last lines that CLI wrote, and `last_review.said` holds those
@@ -243,8 +243,10 @@ blocks the task for the next owner you name, and the next task can be briefed. P
 waive a missing or failed review.
 
 A started turn is not acknowledgment. A turn that ended with status 0 is not
-progress. If turns keep ending without a receipt, read the turn log named in
-`last_turn` (under logs/ in the shift) before spending another turn; a builder
+progress. If turns keep ending without a receipt, read what the note names
+(the builder's last answer and its error output where the builder's seat
+prints in a form, else the turn log named in `last_turn`, all under logs/ in
+the shift) before spending another turn; a builder
 that cannot get a permission it needs stops short, and only the developer can
 change that configuration. Leave such a task with `set-aside` rather than
 repeating the same turn, and name the person who must act as `developer`.

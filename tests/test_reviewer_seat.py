@@ -8,9 +8,10 @@ from sortie_kit.layout import Refused
 from support import LocalTest
 
 READ_ONLY = {
-    "claude": ["--print", "--permission-mode", "plan", "--model", "{model}", "{prompt}"],
-    "codex": ["exec", "--sandbox", "read-only", "--model", "{model}", "--cd", "{cwd}", "{prompt}"],
-    "agy": ["--print", "{prompt}", "--mode", "plan", "--sandbox", "--model", "{model}"],
+    "claude": ["--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan",
+               "--model", "{model}", "{prompt}"],
+    "codex": ["exec", "--json", "--sandbox", "read-only", "--model", "{model}", "--cd", "{cwd}", "{prompt}"],
+    "agy": ["--print", "{prompt}", "--mode", "plan", "--sandbox", "--output-format", "json", "--model", "{model}"],
 }
 FAMILIES = {"claude": "claude", "codex": "gpt", "agy": "gemini"}
 

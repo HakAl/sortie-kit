@@ -42,6 +42,15 @@ FINDING = {"id", "severity", "location", "claim", "evidence", "recommendation"}
 # for it; asked for and not begun, since preparing the directory used the time up; begun and not
 # written in full. An attempt in a receipt carries one of these, or nothing where it is not known.
 EVIDENCE = ("shown", "no_time", "late", "failed")
+FORM_LIMIT = 16 * 1024 * 1024  # bytes of stdout the host keeps of a review by a seat signed with a form
+TOO_LARGE = "the reviewer printed more than the 16 MiB the host keeps of a review in a form"
+
+
+def not_in_form(named, why):
+    """The reason of a review attempt whose output gave no answer in the form its seat is
+    signed to print. `why` is a key of `usage.WHYS`."""
+    from .usage import WHYS
+    return "the reviewer's output is not in the form its seat is signed to print (" + named + "): " + WHYS[why]
 UNSEEN = "no time was left for it before this review had to start"
 NOT_SHOWN = dict(no_time=UNSEEN, late=UNSEEN,
                  failed="the directory evidence/ could not be written in full; what lies there has no "

@@ -23,7 +23,7 @@ from .layout import Refused, safe_child
 
 NAMESPACE = "sortie-kit-grant-v1"
 ACTIONS = {"local-work", "spawn-driver", "spawn-builder", "spawn-reviewer"}
-FORMAT = 4  # the one format that is written and admitted; 1 to 3 are still read to check a signature
+FORMAT = 5  # the one format that is written and admitted; 1 to 4 are still read to check a signature
 # What earlier formats signed, kept so that the grant of an old shift still verifies under its own rules.
 ACTIONS_3 = {"local-work", "spawn-driver", "spawn-builder"}
 LEGACY_ACTIONS = {"inventory", "read", "prompt", "local-work"}  # formats 1 and 2, signature checks only
@@ -38,6 +38,12 @@ POLICY = {"builder_model", "builder_family", "review_model", "review_family", "s
           "review_choice"}
 POLICY_3 = {"builder_model", "builder_family", "review_tool", "review_model", "review_family",
             "same_family_review"}  # formats 2 and 3: the review went through the agy-review script
+DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+# Why a grant of an earlier format with three seats is not admitted, after "format-N grant".
+EARLIER = {3: "has no reviewer seat: this version of sortie-kit runs the review itself, with a reviewer you sign; "
+              "sign the shift again",
+           4: "was signed by an earlier version of sortie-kit, which did not sign how a seat's output is read; "
+              "sign the shift again"}
 KEY_TYPES = {"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256",
              "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"}
 
@@ -122,14 +128,24 @@ def moment(value):
 def seats_checked(seats, policy, version=FORMAT):
     """Each seat is a pinned agent start; the builder is the signed builder model and,
     from format 4 on, the reviewer seat is the signed review model. Format 3 has
-    no reviewer seat."""
-    from .agents import seat_checked
+    no reviewer seat. From format 5 on a builder and a reviewer may be signed with the
+    form their output is read in, and the driver is signed with `session_log`, which
+    this version checks in its shape and admits only as null: it reads no log of a
+    driver's session. A seat of an earlier format has neither key."""
+    from .agents import SEAT, seat_checked
     roles = ROLES if version >= 4 else ROLES_3
     if not isinstance(seats, dict) or set(seats) != set(roles):
         raise Refused("grant must name exactly a driver, a builder and a reviewer seat" if version >= 4
                       else "grant must name exactly a driver and a builder seat")
     for role in roles:
         seat_checked(role, seats[role])
+        if version < 5 and set(seats[role]) != SEAT:
+            raise Refused("invalid seat scope")
+    if version >= 5:
+        if "session_log" not in seats["driver"]:
+            raise Refused("invalid seat scope")
+        if seats["driver"]["session_log"] is not None:
+            raise Refused("this version of sortie-kit does not read a driver's session log")
     builder = seats["builder"]
     if (builder["model"], builder["family"]) != (policy["builder_model"], policy["builder_family"]):
         raise Refused("builder seat model differs from the signed review policy")
@@ -212,6 +228,17 @@ def policy_checked(policy, version=FORMAT):
     if policy["same_family_review"] and not same:
         raise Refused("same-family review was allowed, but the builder and reviewer families differ")
     return policy
+
+
+def prices_checked(value):
+    """The grant's `prices_sha256`: null, or the digest of a prices file. The field is in the
+    format so that the format need not change again; this version reads no prices file and
+    admits it only as null."""
+    if value is None:
+        return value
+    if not isinstance(value, str) or not DIGEST.fullmatch(value):
+        raise Refused("unsupported grant format")
+    raise Refused("this version of sortie-kit reads no prices file")
 
 
 def review_limit(seconds):
@@ -316,7 +343,7 @@ def make_grant(shift, trust, seats, seconds, *, policy, review_seconds=REVIEW_LI
         "shift_id": Path(shift).name, "nonce": uuid.uuid4().hex, "repo": str(repo),
         "direction_sha256": read_file(Path(shift) / "direction.md")[1][2],
         "seats": seats_checked(seats, policy_checked(policy)), "review_policy": policy,
-        "review_limit_seconds": review_limit(review_seconds), "start": now.isoformat(),
+        "review_limit_seconds": review_limit(review_seconds), "prices_sha256": None, "start": now.isoformat(),
         "until": (now + dt.timedelta(seconds=seconds)).isoformat(),
         "admit_before": (now + dt.timedelta(seconds=min(120, seconds))).isoformat(),
         "allowed_actions": sorted(ACTIONS), "finalization_seconds": 10,
@@ -324,10 +351,11 @@ def make_grant(shift, trust, seats, seconds, *, policy, review_seconds=REVIEW_LI
 
 
 def scope(raw, shift, trust, *, now=None, expected_seats=None, legacy=False, current=True):
-    """Format 4 is the only admissible grant. legacy=True lets a signature check
-    (never an admission) still read format 1 (no models), format 2 (pane seats)
-    and format 3 (two seats, the review through the agy-review script), each
-    under the rules it was signed with. current=False, for a signature check
+    """Format 5 is the only admissible grant. legacy=True lets a signature check
+    (never an admission) still read format 1 (no models), format 2 (pane seats),
+    format 3 (two seats, the review through the agy-review script) and format 4
+    (three seats, none signed with how its output is read, and no prices field),
+    each under the rules it was signed with. current=False, for a signature check
     only, leaves out whether the window is open now and whether the shift was
     withdrawn; `window` says those apart."""
     value = decoded(raw)
@@ -335,19 +363,21 @@ def scope(raw, shift, trust, *, now=None, expected_seats=None, legacy=False, cur
               "nonce", "repo", "direction_sha256", "seats", "start", "until",
               "admit_before", "allowed_actions", "finalization_seconds"}
     version = value.get("version") if isinstance(value, dict) else None
-    if type(version) is not int or version not in (1, 2, 3, 4):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5):
         raise Refused("unsupported grant format")
     if version != FORMAT and not legacy:
-        raise Refused("format-3 grant has no reviewer seat: this version of sortie-kit runs the review itself, "
-                      "with a reviewer you sign; sign the shift again" if version == 3 else
+        raise Refused("format-" + str(version) + " grant " + EARLIER[version] if version in EARLIER else
                       "format-" + str(version) + " grant does not pin agent seats; sign a fresh shift")
     if set(value) != fields | {1: set(), 2: {"review_policy"}, 3: {"review_policy"},
-                               4: {"review_policy", "review_limit_seconds"}}[version]:
+                               4: {"review_policy", "review_limit_seconds"},
+                               5: {"review_policy", "review_limit_seconds", "prices_sha256"}}[version]:
         raise Refused("unsupported grant format")
     if version != 1:
         policy_checked(value["review_policy"], version)
     if version >= 4:
         review_limit(value["review_limit_seconds"])
+    if version >= 5:
+        prices_checked(value["prices_sha256"])
     if (value["namespace"] != NAMESPACE or value["identity"] != trust.identity
             or value["key_sha256"] != trust.fingerprint or value["presence"] != "terminal-passphrase"):
         raise Refused("grant identity or namespace mismatch")
@@ -364,7 +394,7 @@ def scope(raw, shift, trust, *, now=None, expected_seats=None, legacy=False, cur
         legacy_seats_checked(value["seats"])
     if expected_seats is not None and value["seats"] != expected_seats:
         raise Refused("signed seats differ from the requested agents")
-    actions, known = value["allowed_actions"], {4: ACTIONS, 3: ACTIONS_3}.get(version, LEGACY_ACTIONS)
+    actions, known = value["allowed_actions"], {5: ACTIONS, 4: ACTIONS, 3: ACTIONS_3}.get(version, LEGACY_ACTIONS)
     if (not isinstance(actions, list) or any(not isinstance(a, str) or a not in known for a in actions)
             or len(set(actions)) != len(actions)):
         raise Refused("unsupported grant actions")

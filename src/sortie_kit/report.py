@@ -204,6 +204,9 @@ def review_kept(data):
         item = {k: attempt.get(k) for k in ('attempt', 'status', 'verdict', 'ended_by', 'exit_status', 'started', 'ended',
                                              'elapsed_seconds', 'repository', 'directory', 'stdout', 'stderr',
                                              'output_dropped_bytes', 'marker')}
+        if isinstance(attempt.get('output'), str) and attempt['output'] in usage.NAMED:
+            # A receipt of version 4: the form the kept stdout is in, which is the CLI's whole stream.
+            item['output'] = attempt['output']
         if isinstance(attempt.get('evidence'), str) and attempt['evidence'] in SHOWING:
             # Only where the receipt says it: a receipt from before the host said it has no such key, and
             # what the report keeps of it is what it kept before.
@@ -264,9 +267,18 @@ def review_quotes(reader, data, kept):
         if (attempt.get('output_dropped_bytes') != 0
                 or any(isinstance(reason, str) and reason.startswith(cli_words.ALTERED) for reason in reasons)):
             continue
-        said = cli_words.review_said(attempt.get('ended_by'), attempt.get('exit_status'), True,
-                                     checked_bytes(reader, attempt.get('stdout')),
-                                     checked_bytes(reader, attempt.get('stderr')))
+        if 'output' in attempt:
+            # A seat with a form: the answer and the form's own words are taken out of the kept stream
+            # where the host takes them out, and no line of the stream itself is ever quoted.
+            printed = checked_bytes(reader, attempt.get('stdout'))
+            taken = usage.unwrap(attempt['output'], printed) if printed is not None else None
+            said = cli_words.form_said('reviewer', attempt.get('ended_by'), attempt.get('exit_status'), True,
+                                       err=checked_bytes(reader, attempt.get('stderr')),
+                                       words=taken.words if taken else None, answer=taken.answer if taken else None)
+        else:
+            said = cli_words.review_said(attempt.get('ended_by'), attempt.get('exit_status'), True,
+                                         checked_bytes(reader, attempt.get('stdout')),
+                                         checked_bytes(reader, attempt.get('stderr')))
         if said:
             item['said'] = said
     return kept
@@ -312,8 +324,9 @@ def turn_again(reader, form, identity, turn):
     """What the kept log of one builder turn states, for a shift recorded without usage:
     only of a turn recorded as ended on its own with status 0 and nothing dropped, from
     the log at the name the host gives the log of that turn."""
-    if form is None:
-        return usage.none('no_form')
+    if form != usage.CODEX_TEXT:
+        # A seat with a named form is run by a host that records usage: nothing of it is read again.
+        return usage.none('not_recorded', form) if form in usage.NAMED else usage.none('no_form')
     if turn.get('outcome') != 'exit' or type(turn.get('exit')) is not int or turn['exit'] != 0:
         return usage.none('not_ended', form)
     if type(turn.get('output_dropped_bytes')) is not int or turn['output_dropped_bytes'] != 0:
@@ -331,8 +344,8 @@ def attempt_again(reader, form, review, attempt):
     `Reader.references` read and checked them, of an attempt that the receipt says
     ended on its own with status 0, dropped nothing and whose log is what the
     reviewer printed, read to the end of both pipes."""
-    if form is None:
-        return usage.none('no_form')
+    if form != usage.CODEX_TEXT:
+        return usage.none('not_recorded', form) if form in usage.NAMED else usage.none('no_form')
     try:
         # A number in both places: true equals 1 and names no attempt.
         raw = checked_bytes(reader, review.get('receipt')) if type(attempt.get('attempt')) is int else None
@@ -400,10 +413,12 @@ def usage_summary(reader, state, grant):
         runs.append(run)
     by_seat = {row['seat']: row for row in usage.summed(runs, 'seat')}
     short = lambda value: value[:200] if isinstance(value, str) else None
+    nothing = lambda: dict(total=None, counted=0, runs=0, kinds={})  # a seat with no run
     found = dict(runs=runs[:USAGE_RUNS], by_task=usage.summed(runs, 'task', 'seat'),
                  by_seat=[dict(seat=role, agent=short(get(seats, role, 'agent')), model=short(get(seats, role, 'model')),
-                               **{key: by_seat.get(role, dict(total=None, counted=0, runs=0))[key]
-                                  for key in ('total', 'counted', 'runs')}) for role in ('builder', 'reviewer')],
+                               **{key: value for key, value in by_seat.get(role, nothing()).items()
+                                  if key in ('total', 'counted', 'runs', 'kinds', 'stated_cost')})
+                          for role in ('builder', 'reviewer')],
                  driver='not counted', replayed=replayed)
     if len(runs) > USAGE_RUNS:
         found['more'] = len(runs) - USAGE_RUNS
@@ -426,9 +441,10 @@ def receipt_summary(reader, ref, task, shift_id, ledger):
         if receipts.digest(raw) != ref['sha256']:
             raise Refused('receipt hash differs from driver record')
         value = decode(raw)
-        validate_shape(value, 'receipt', versions=(1, 2, 3))
-        # From version 3 on a review is the host's own receipt, written as the reviewer's.
-        hosted = value['version'] == 3 and value['phase'] == 'review'
+        validate_shape(value, 'receipt', versions=(1, 2, 3, 4))
+        # From version 3 on a review is the host's own receipt, written as the reviewer's. Version 4
+        # is such a receipt and nothing else: its shape admits no other phase and no other role.
+        hosted = value['version'] in (3, 4) and value['phase'] == 'review'
         if (value['shift_id'] != shift_id or value['task_id'] != task['id']
                 or value['role'] != ('reviewer' if hosted else 'builder')
                 or value['brief'] != task['brief'] or value['round'] != ref.get('round')):
@@ -445,8 +461,8 @@ def receipt_summary(reader, ref, task, shift_id, ledger):
                              else value['data'], ref['path'])
         out.update(phase=phase, round=value['round'], request_id=value['request_id'],
                    data=data, consumed=consumed, integrity='matched' if good and data is not None else 'damaged')
-        if value['version'] == 3:
-            out.update(version=3, role=value['role'])
+        if value['version'] in (3, 4):
+            out.update(version=value['version'], role=value['role'])
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         reader.issue(ref['path'], exc)
     return out
@@ -683,6 +699,8 @@ def extract(view, *, previous=None, reader=None):
                                                                'review_policy', 'allowed_actions')})
             if 'review_limit_seconds' in grant:  # a grant with a reviewer seat
                 result['grant']['review_limit_seconds'] = grant['review_limit_seconds']
+            if 'prices_sha256' in grant:  # a grant of format 5: null until a version reads a prices file
+                result['grant']['prices_sha256'] = grant['prices_sha256']
         asked = reader.read('direction.md', optional=True)
         if asked is not None:
             text = asked.decode('utf-8', 'replace')
@@ -1921,6 +1939,11 @@ def turn_words(turn):
     # A turn that did not start is no process, so there is none to confirm stopped.
     if turn.get('reaped') is False and not str(turn.get('outcome')).startswith('not started'):
         line += '; **its process was not confirmed stopped**'
+    if isinstance(turn.get('error_log'), str):
+        # A turn of a seat that prints in a form: the log is its CLI's stream, with all the builder read in it.
+        return (line + '. ' + ('Answer: ' + plain(turn['answer']) if isinstance(turn.get('answer'), str)
+                               else 'No answer was kept') + '. Error output: ' + plain(turn['error_log'])
+                + ". The CLI's own stream, kept for the developer: " + plain(turn.get('log')))
     return line + '. Log: ' + plain(turn.get('log'))
 
 
@@ -2080,13 +2103,85 @@ def seat_words(role, seat, repo):
     return lines
 
 
+KIND_WORDS = dict(input='input', cached_input='cached input', cache_read='cache read', cache_write='cache write',
+                  output='output', thinking='thinking', reasoning='reasoning', total='total')
+
+
+def dollars(micro):
+    """Whole micro-dollars as dollars with all six places: nothing is rounded for the eye."""
+    return '${:,}.{:06d}'.format(micro // 1_000_000, micro % 1_000_000)
+
+
+def of_runs(counted, runs):
+    return 'from ' + str(counted) + ' of ' + str(runs) + (' run' if runs == 1 else ' runs')
+
+
 def tokens_words(row):
-    """A total with the number of runs it is from; never 0 for a figure that is not there."""
+    """The sums of a seat or of a seat in a task, each with the number of runs it is from;
+    never 0 for a figure that is not there, and no sum across kinds. Where the CLI states
+    one total and no kinds, that total as before. Then the cost the CLI itself stated,
+    where any run stated one."""
     total, counted, runs = get(row, 'total'), get(row, 'counted'), get(row, 'runs')
     if type(runs) is not int or type(counted) is not int or runs < 1:
         return 'no run'
-    return (('{:,}'.format(total) + ' tokens' if type(total) is int and counted > 0 else 'not reported')
-            + ', from ' + str(counted) + ' of ' + str(runs) + (' run' if runs == 1 else ' runs'))
+    held = get(row, 'kinds') if isinstance(get(row, 'kinds'), dict) else {}
+    kinds = [(kind, held[kind]['sum'], held[kind]['counted']) for kind in usage.ORDER
+             if isinstance(held.get(kind), dict) and type(held[kind].get('sum')) is int
+             and type(held[kind].get('counted')) is int and held[kind]['counted'] > 0]
+    if [kind for kind, _, _ in kinds] in ([], ['total']):
+        words = (('{:,}'.format(total) + ' tokens' if type(total) is int and counted > 0 else 'not reported')
+                 + ', ' + of_runs(counted, runs))
+    elif len({number for _, _, number in kinds}) == 1:
+        words = ('; '.join(KIND_WORDS[kind] + ' ' + '{:,}'.format(amount) for kind, amount, _ in kinds)
+                 + ' tokens, each ' + of_runs(kinds[0][2], runs))
+    else:
+        words = '; '.join(KIND_WORDS[kind] + ' ' + '{:,}'.format(amount) + ' (' + of_runs(number, runs) + ')'
+                          for kind, amount, number in kinds) + ' tokens'
+    cost = summed_cost(row)
+    if cost:
+        words += '; cost the CLI stated ' + dollars(cost['micro_usd']) + ', ' + of_runs(cost['counted'], runs)
+    return words
+
+
+def summed_cost(row):
+    """The sum of the costs stated in a row by seat or by task, where it is one the host
+    writes: of a row that counts its runs, an amount from at least one of them and from
+    no more than there were, within what that many runs can state (the bound of a cost
+    is of one run). Anything else is no cost, never an amount of 0."""
+    cost, runs = get(row, 'stated_cost'), get(row, 'runs')
+    if (isinstance(cost, dict) and type(runs) is int and type(get(row, 'counted')) is int
+            and type(cost.get('counted')) is int and 1 <= cost['counted'] <= runs
+            and type(cost.get('micro_usd')) is int and 0 <= cost['micro_usd'] <= cost['counted'] * usage.COST_BOUND):
+        return cost
+    return None
+
+
+def basis_word(value):
+    """A basis as a CLI may name one, a short word, or None: also for a value of any other shape."""
+    return value if isinstance(value, str) and usage.BASIS.match(value) else None
+
+
+def cost_words(runs, seats, whole):
+    """The sentence on cost for the section "Usage": what a stated cost is and on which
+    basis its CLI gave it, or why none is given. `whole`: the list of runs holds every
+    run. A row by seat is of every run and has a basis only where all its runs with a
+    cost gave the same, so a basis is said only where every row and run at hand gives
+    that one, and "it did not state" only where every run is at hand, none gave one, and
+    the runs at hand are as many as the rows by seat count."""
+    records = [usage.checked({key: run[key] for key in usage.RECORD_KEYS if key in run}) for run in runs]
+    records = [record for record in records if record is not None and 'stated_cost_micro_usd' in record]
+    sums = [cost for cost in map(summed_cost, seats) if cost]
+    if not records and not sums:
+        return 'No cost is given: no CLI of this shift stated one, and the host has no prices.'
+    bases = {basis_word(record.get('cost_basis')) for record in records} | {basis_word(cost.get('basis')) for cost in sums}
+    one = next(iter(bases)) if len(bases) == 1 else None
+    if one and (sums or whole):
+        how = 'at its list price' if one == 'list' else 'on the basis it called "' + one + '"'
+    elif bases == {None} and whole and len(records) >= sum(cost['counted'] for cost in sums):
+        how = 'on a basis it did not state'
+    else:
+        how = 'with no one basis that every run with a cost stated'
+    return 'A cost is what the claude CLI itself stated for the run, ' + how + ': no invoice, and nothing of a subscription.'
 
 
 def usage_words(found):
@@ -2102,8 +2197,8 @@ def usage_words(found):
                       'has what the host recorded of each builder turn and review attempt.', '']
     out += ['Tokens of each builder turn and review attempt, as its CLI reported it at the end of the run. The host did '
             "not count them and cannot check them: a figure is what a process printed on a pipe that the seat's own "
-            'work also reaches. A run that did not end on its own with status 0 has none. No cost is given: one total '
-            'has no price.', '']
+            'work also reaches. A run that did not end on its own with status 0 has none. The kinds are each '
+            "CLI's own and are not summed: one counts cached input inside input, another beside it.", '']
     if found.get('replayed'):
         out += ['**The host that ran this shift recorded no usage.** Every figure here was read again from the kept '
                 "logs when this report was made: a review's from the error output its receipt names by hash, and a "
@@ -2114,6 +2209,8 @@ def usage_words(found):
                    + tokens_words(row) + '.')
     out += ['- Driver: not counted. It ran in your terminal and the host read none of its output.',
             '- No number is given across seats: the CLIs do not count alike.']
+    out.append('- ' + cost_words(listed(found.get('runs')), seats,
+                               isinstance(found.get('runs'), list) and not found.get('more')))
     runs = found.get('runs')
     if runs is None:
         return out + ['', 'The list of runs was left out of this report at its own size limit; driver-state.json has '
@@ -2128,17 +2225,29 @@ def usage_words(found):
     out += ['- Task ' + plain(name, 100) + ': ' + '; '.join(parts) + '.' for name, parts in list(tasks.items())[:USAGE_TASKS]]
     if len(tasks) > USAGE_TASKS:
         out.append('- ' + str(len(tasks) - USAGE_TASKS) + ' more tasks are in report.json.')
-    out += ['', '| Task | Seat | Run | Tokens |', '|---|---|---|---|']
-    for run in runs[:USAGE_SHOWN]:
+    # A column for each kind that a run of the table states, and one for the cost where a run states one.
+    shown = [(run, usage.checked({key: run[key] for key in usage.RECORD_KEYS if key in run})) for run in runs[:USAGE_SHOWN]]
+    stated = [record['stated'] for _, record in shown if record is not None and 'stated' in record]
+    kinds = [kind for kind in usage.ORDER if any(kind in row for row in stated)] or ['total']
+    costed = any(record is not None and 'stated_cost_micro_usd' in record for _, record in shown)
+    heads = (['Tokens'] if kinds == ['total'] else [KIND_WORDS[kind].capitalize() for kind in kinds]) \
+        + (['Cost the CLI stated'] if costed else [])
+    out += ['', '| Task | Seat | Run | ' + ' | '.join(heads) + ' |', '|---|---|---|' + '---|' * len(heads)]
+    for run, record in shown:
         which = ('turn ' + plain(run.get('turn'), 20) if run.get('seat') == 'builder'
                  else 'review ' + plain(run.get('review'), 20) + ', attempt ' + plain(run.get('attempt'), 20))
-        count = usage.total({key: run[key] for key in ('form', 'stated', 'not_reported') if key in run})
-        why = run.get('not_reported')
-        figure = ('{:,}'.format(count) if count is not None
-                  else 'not reported: ' + (usage.REASONS[why] if isinstance(why, str) and why in usage.REASONS
-                                           else usage.REASONS['malformed']))
+        if record is not None and 'stated' in record:
+            cells = ['{:,}'.format(record['stated'][kind]) if kind in record['stated'] else '' for kind in kinds]
+        else:
+            # Why there is no figure, once, where the first figure would stand.
+            why = run.get('not_reported')
+            cells = ['not reported: ' + (usage.REASONS[why] if isinstance(why, str) and why in usage.REASONS
+                                         else usage.REASONS['malformed'])] + [''] * (len(kinds) - 1)
+        if costed:
+            cells.append(dollars(record['stated_cost_micro_usd'])
+                         if record is not None and 'stated_cost_micro_usd' in record else '')
         out.append('| ' + plain(run.get('task'), 100) + ' | ' + plain(run.get('seat'), 20) + ' | ' + which + ' | '
-                   + figure + ' |')
+                   + ' | '.join(cells) + ' |')
     more = len(runs) - min(len(runs), USAGE_SHOWN) + (found['more'] if type(found.get('more')) is int else 0)
     if more > 0:
         out += ['', str(more) + ' more runs are not in this table; report.json and driver-state.json have them.']

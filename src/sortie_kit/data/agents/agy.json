@@ -11,6 +11,8 @@
   "headless_argv": [
     "--print",
     "{prompt}",
+    "--output-format",
+    "json",
     "--model",
     "{model}"
   ],
@@ -34,8 +36,12 @@
     "--mode",
     "plan",
     "--sandbox",
+    "--output-format",
+    "json",
     "--model",
     "{model}"
   ],
-  "review_model": "gemini-4-hydrogen-high"
+  "review_model": "gemini-4-hydrogen-high",
+  "headless_output": "agy-json",
+  "review_output": "agy-json"
 }

@@ -641,9 +641,9 @@ class LauncherTests(LocalTest):
         off, _ = launcher.all_seats(self.target, choices, same_family=False, home=home, search=str(tools))
         on, _ = launcher.all_seats(self.target, choices, builder_network=True, home=home, search=str(tools))
         rest = ["--model", "{model}", "--cd", "{cwd}", "{prompt}"]
-        self.assertEqual(off["builder"]["argv"], ["exec", "--sandbox", "workspace-write", "--add-dir", ".git"] + rest)
+        self.assertEqual(off["builder"]["argv"], ["exec", "--json", "--sandbox", "workspace-write", "--add-dir", ".git"] + rest)
         self.assertEqual(on["builder"]["argv"],
-                         ["exec", "--sandbox", "workspace-write", "--add-dir", ".git", "-c", option] + rest)
+                         ["exec", "--json", "--sandbox", "workspace-write", "--add-dir", ".git", "-c", option] + rest)
         self.assertEqual((on["driver"], on["reviewer"]), (off["driver"], off["reviewer"]))
         for role in ("driver", "reviewer"):
             self.assertNotIn(option, on[role]["argv"])

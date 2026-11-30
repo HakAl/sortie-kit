@@ -371,7 +371,7 @@ def reviewed(view, data, expected, reasons):
     the output. Each attempt's kept output is read again here and must give what
     the receipt says it gave, so the verdict rests on the raw output and on
     nothing a seat wrote."""
-    from . import review
+    from . import review, usage
     if data["target"] != expected["target"]:
         raise Refused("review target differs from expected candidate or plan")
     if data["implementer_family"] != expected["implementer_family"]:
@@ -390,6 +390,10 @@ def reviewed(view, data, expected, reasons):
     for index, attempt in enumerate(attempts):
         if attempt["attempt"] != index + 1:
             raise Refused("review attempts are numbered in order")
+        # Version 4: every attempt, also one that failed or never started, names the form the
+        # signed reviewer prints in. A version 3 attempt has no such key, by its schema.
+        if "output" in attempt and attempt["output"] != expected["output"]:
+            raise Refused("a review attempt names another form than the signed reviewer's")
         kept = {name: view.artifact(attempt[name]) for name in ("stdout", "stderr") if attempt[name] is not None}
         if attempt["status"] == "complete":
             if index != len(attempts) - 1:
@@ -402,8 +406,15 @@ def reviewed(view, data, expected, reasons):
                               "its command recorded and no reason for failure")
             # No schema is named: the kept object's own decides. A commit review kept by an earlier build has
             # no requirement list and is still what the host took then; one with the list keeps its contract.
-            again = review.check(kept["stdout"].decode("utf-8", "replace"), attempt["marker"], data["target"], prior,
-                                 schema=None)
+            if "output" in attempt:
+                # The kept bytes are the CLI's whole stream: the answer is what its one closing line gives.
+                said = usage.unwrap(attempt["output"], kept["stdout"]).answer
+                if said is None:
+                    raise Refused("the kept output of a complete review attempt gives no answer in the form "
+                                  + attempt["output"])
+            else:
+                said = kept["stdout"].decode("utf-8", "replace")
+            again = review.check(said, attempt["marker"], data["target"], prior, schema=None)
             if (again["status"], again["verdict"], again["record"]) != ("complete", attempt["verdict"], attempt["record"]):
                 raise Refused("the kept review output does not give the verdict and record the receipt states")
         elif attempt["verdict"] is not None or attempt["record"] is not None or not attempt["reasons"]:

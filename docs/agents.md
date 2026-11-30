@@ -1,6 +1,6 @@
 # Agent profiles
 
-`sortie start` signs these values into a format 4 grant (see
+`sortie start` signs these values into a format 5 grant (see
 [grants](grants.md)). From them the host starts the driver interactively, the
 builder headless, and the reviewer headless in its review form (see
 [the lifecycle](lifecycle.md)).
@@ -23,10 +23,13 @@ read-only or plan mode (see [what the built-in seats can reach](#what-the-built-
   "name": "claude",
   "executable": "claude",
   "interactive_argv": ["--model", "{model}", "{prompt}"],
-  "headless_argv": ["--print", "--model", "{model}", "{prompt}"],
+  "headless_argv": ["--print", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"],
+  "headless_output": "claude-stream",
   "models": {"claude-sonnet-5-5": "claude"},
   "default_model": null,
-  "review_argv": ["--print", "--permission-mode", "plan", "--model", "{model}", "{prompt}"],
+  "review_argv": ["--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan",
+                  "--model", "{model}", "{prompt}"],
+  "review_output": "claude-stream",
   "review_model": "claude-sonnet-5-5"
 }
 ```
@@ -52,6 +55,14 @@ read-only or plan mode (see [what the built-in seats can reach](#what-the-built-
   `review_model` is the model a reviewer runs with when it was picked or named
   without a model; it must be listed in `models` or be covered by
   `unlisted_family`. A profile without them cannot be the reviewer.
+- `headless_output` and `review_output` are optional: how the host reads
+  what the seat prints when it is started with `headless_argv` (and with
+  `headless_network_argv`) or with `review_argv`. Each is `text`, which is
+  the same as leaving it out, or the name of one of three forms the host
+  can take apart: `claude-stream`, `codex-jsonl`, `agy-json` (see
+  [the forms](#the-forms-a-seat-can-print-in)). A named form beside a
+  start the profile does not have is refused. The name is signed on the
+  seat (`output`), so how a seat's output is read is part of what you sign.
 - Placeholders are whole arguments: `{prompt}` and `{model}` exactly once,
   `{cwd}` at most once. For the reviewer `{cwd}` is the directory the host
   made for that run of the review, not the repository. `--model={model}` is refused, so a filled value can
@@ -71,7 +82,50 @@ read-only or plan mode (see [what the built-in seats can reach](#what-the-built-
   ID needs no profile change. Leave it out when the CLI runs models of several
   families.
 
-Built-in profiles ship for `claude`, `codex` and `agy`. Add your own as
+### The forms a seat can print in
+
+A seat whose profile names no form prints text: the host takes a reviewer's
+answer from all it printed, keeps a builder's two streams in one log, and
+reads no usage from it. A seat with a named form prints what its CLI offers
+for programs, and the host takes that apart in one place (`usage.py`): the
+seat's own final answer, what the CLI stated of the tokens it used by kind,
+and, for a run that failed, the CLI's own words for the failure.
+
+| Form | The CLI is run with | The answer is | Usage is |
+|---|---|---|---|
+| `claude-stream` | `claude --print --output-format stream-json --verbose` | `result` of the one closing line of type `result`, which must say `subtype` `success` and `is_error` false | `usage` of that line by kind, and the cost the CLI states (`total_cost_usd`, `modelUsage`) |
+| `codex-jsonl` | `codex exec --json` | the text of the `agent_message` right before the one closing line `turn.completed` | `usage` of that line by kind |
+| `agy-json` | `agy --print --output-format json` | `response` of the one object, which must say `status` `SUCCESS` | `usage` of the object by kind |
+
+What holds for all three:
+
+- An answer is taken only when all the seat printed is in the form: every
+  line that is not blank is one JSON object in strict UTF-8, nested at
+  most 64 levels, with no key twice. There is exactly one closing line
+  and it is the last. A second closing line, which a process the seat
+  started could print, makes two, and so no answer.
+- Nothing else of the stream is ever taken for the answer: not a message
+  before the last, not the output of a command, not a file the seat read.
+- With `codex-jsonl` any line of type `error` or `turn.failed` means no
+  answer, also an error the CLI recovered from.
+- Answer and usage are apart: a sound closing line gives its answer when
+  its usage is missing or malformed, and states its tokens also for a run
+  that did not succeed.
+- `agy-json` is written from one call of one word; no agy run of real
+  size was read this way.
+
+The stream of the `claude` form holds more than the seat's answer: the
+files and command outputs the seat read, what hooks of your own Claude
+settings printed at the start of the session, the session's working
+directory, its tools and a socket path. The `codex` form holds each
+command with its output. All of that is in the kept log of the turn or the
+review, on your machine under the shift, and for a review it is kept a
+second time under `receipts/.kept/`. The host shows none of it to another
+seat and quotes none of it: see
+[what is kept of a seat in a form](lifecycle.md#what-is-kept-of-a-seat-in-a-form).
+
+Built-in profiles ship for `claude`, `codex` and `agy`, each with its form
+named for the builder and for the reviewer. Add your own as
 `~/.config/sortie-kit/agents/NAME.json`. That file must be yours, a regular file
 reached through no symlink, outside the target repo, and not group or world
 writable. A custom file cannot reuse a built-in name.
@@ -198,7 +252,7 @@ the reviewer; the host does.
 - **`codex` as builder** is started as
 
   ```text
-  codex exec --sandbox workspace-write --add-dir .git
+  codex exec --json --sandbox workspace-write --add-dir .git
     --model MODEL --cd REPO PROMPT
   ```
 
@@ -264,7 +318,8 @@ the reviewer; the host does.
   model and a prompt and nothing that selects permissions. The interactive
   driver asks you in the terminal when it needs approval.
 - **`agy` as driver** runs `agy --prompt-interactive PROMPT --model MODEL`,
-  and **`agy` as builder** runs `agy --print PROMPT --model MODEL`. Both were
+  and **`agy` as builder** runs
+  `agy --print PROMPT --output-format json --model MODEL`. Both were
   written from `agy --help`, which says of `--prompt-interactive` "Run an
   initial prompt interactively and continue the session" and of `--print`
   "Run a single prompt non-interactively and print the response". Neither
@@ -273,10 +328,12 @@ the reviewer; the host does.
   The summary you sign says so, of exactly that form. sortie-kit has not tried what `agy --print`
   does when its configuration would have it ask. `--builder-network` is
   refused for an `agy` builder, since the profile has no form with the
-  network on. With `agy` a builder's or a reviewer's log holds its final
-  message only: that is what the real shifts with `agy` in those seats
-  kept.
-- **`claude` as builder** runs `claude --print`. Nobody can answer a
+  network on. With `agy` a builder's or a reviewer's log holds the one
+  JSON object its CLI prints, with its final message in it and nothing of
+  what it ran; the real shifts with `agy` in those seats ran it in its
+  text form, where the log held that message alone.
+- **`claude` as builder** runs
+  `claude --print --output-format stream-json --verbose`. Nobody can answer a
   permission prompt there, so anything your Claude settings do not already
   allow without asking is denied, including file edits and shell commands
   under default settings. The built-in profile adds no permission option; a
@@ -299,10 +356,14 @@ the reviewer; the host does.
   command line is a few lines that point at those files. The built-in forms:
 
   ```text
-  claude --print --permission-mode plan --model MODEL PROMPT
-  codex exec --sandbox read-only --model MODEL --cd REVIEW PROMPT
-  agy --print PROMPT --mode plan --sandbox --model MODEL
+  claude --print --output-format stream-json --verbose --permission-mode plan --model MODEL PROMPT
+  codex exec --json --sandbox read-only --model MODEL --cd REVIEW PROMPT
+  agy --print PROMPT --mode plan --sandbox --output-format json --model MODEL
   ```
+
+  Since each now prints in its form, the real shifts named below ran these
+  commands without the options that select the form (`--output-format ...`,
+  `--json`); no real shift has run them as they stand here.
 
   Each asks its CLI for the mode that CLI offers for reading. These forms were
   written from each CLI's own help output. Real shifts ran each of the three

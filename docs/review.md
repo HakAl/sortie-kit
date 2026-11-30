@@ -255,3 +255,16 @@ kept by an earlier build, without. The command
 prints the result as JSON and exits 0 for `complete`, 1 for `failed` (an
 output that is too long included) and 2 when a file could not be read or
 `EXPECTED.json` is not as described. It starts nothing and writes nothing.
+
+For the kept output of a reviewer that is signed to print in a form, name
+the form:
+
+```sh
+sortie review check logs/review-TASK-1-1.out --expected EXPECTED.json --output claude-stream
+```
+
+`--output` takes `claude-stream`, `codex-jsonl` or `agy-json`. The file is
+then read as bytes, at most 16 MiB, taken apart as the host does it, and
+the reviewer's answer inside is checked. A file above 16 MiB, or one that
+gives no answer in that form, answers `failed` with the reason and exit 1.
+Without `--output` the file is read as the reviewer's words, as before.

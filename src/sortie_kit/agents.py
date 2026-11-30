@@ -4,7 +4,9 @@ A profile says how one agent CLI is started: its executable, argument templates
 for an interactive run, a headless run and, where the CLI can review, a
 read-only headless run, and which model belongs to which family. A profile may
 also have a second headless form, with the network on, which a builder is
-started with only when the start asks for it.
+started with only when the start asks for it. It may say in which form each of its
+headless starts prints (`headless_output`, `review_output`): the builder and the
+reviewer are then signed with that form, and the host reads their output by it.
 The signed grant binds what these functions return, so a seat is later started
 only from signed values. A seat runs under the developer's own configuration of
 that CLI; the toolkit supplies, fills and pins no permission file.
@@ -21,18 +23,28 @@ import stat
 
 from .grants import MODEL, FAMILY, decoded, family as canonical_family
 from .layout import Refused
+from .usage import NAMED
 
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 FIELDS = {"version", "name", "executable", "interactive_argv", "headless_argv", "models", "default_model",
-          "unlisted_family", "review_argv", "review_model", "headless_network_argv"}
-OPTIONAL = {"default_model", "unlisted_family", "review_argv", "review_model", "headless_network_argv"}
+          "unlisted_family", "review_argv", "review_model", "headless_network_argv", "headless_output",
+          "review_output"}
+OPTIONAL = {"default_model", "unlisted_family", "review_argv", "review_model", "headless_network_argv",
+            "headless_output", "review_output"}
 PLACEHOLDERS = ("{prompt}", "{model}", "{cwd}")
 MODES = {"driver": "interactive", "builder": "headless", "reviewer": "review"}
 REVIEW_ORDER = ("claude", "codex", "agy")  # the built-in profiles, in the order a reviewer is picked from them
 PROFILE_LIMIT = 64 * 1024
 EXECUTABLE_LIMIT = 1024 * 1024 * 1024
 SEAT = {"agent", "profile_sha256", "argv", "model", "family", "mode", "executable"}
+TEXT = "text"  # what a profile says of a start whose output is the answer itself; a seat is signed with no word for it
+# The key a seat may have beside the seven, by role: the form a builder's or a reviewer's output is
+# read in, and where the driver's own CLI keeps the log of its session.
+SEAT_OPTIONAL = {"driver": "session_log", "builder": "output", "reviewer": "output"}
+OUTPUT_OF = {"headless": "headless_output", "review": "review_output"}  # the profile's field for a seat's mode
+SESSION_FORMS = ("claude-transcript",)
+SESSION = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 
 def user_directory(home=None):
@@ -100,6 +112,14 @@ def profile_checked(value, name=None):
     if chosen is not None and (not isinstance(chosen, str) or not MODEL.fullmatch(chosen)
                                or (chosen not in models and other is None)):
         raise Refused("profile review_model must be a model ID that the profile lists or that unlisted_family covers")
+    # Optional; absent, null and `text` all mean that the start prints its answer and nothing is
+    # unwrapped. A named form belongs to a start: `headless_output` to both headless templates.
+    for key, start in (("headless_output", "headless_argv"), ("review_output", "review_argv")):
+        said = value.get(key)
+        if said is not None and (not isinstance(said, str) or said not in (TEXT,) + NAMED):
+            raise Refused("profile " + key + " must be text or one of " + ", ".join(NAMED))
+        if said in NAMED and value.get(start) is None:
+            raise Refused("profile " + key + " names a form, but the profile has no " + start)
     return value
 
 
@@ -315,7 +335,10 @@ def network_argv(profile, model=None, cwd=None):
 def seat(role, profile, model, family, executable, *, network=False):
     """The signed description of one seat. `network` asks for the builder's headless
     form with the network on; the seat's fields are the same either way, and the
-    signed argv is what shows which it is."""
+    signed argv is what shows which it is. A builder or a reviewer whose profile names
+    the form its start prints in is signed with it as `output`; one that prints text is
+    signed with no such key. The driver is signed with `session_log`, which is null:
+    this version reads no log of a driver's session."""
     mode = MODES[role]
     argv = profile["value"].get(mode + "_argv")
     if argv is None:
@@ -325,14 +348,38 @@ def seat(role, profile, model, family, executable, *, network=False):
         if role != "builder":
             raise Refused("only the builder has a form with the network on, not the " + role)
         argv = network_argv(profile, model)
+    said = profile["value"].get(OUTPUT_OF.get(mode))
+    more = {"session_log": None} if role == "driver" else {"output": said} if said in NAMED else {}
     return seat_checked(role, {
         "agent": profile["value"]["name"], "profile_sha256": profile["sha256"], "argv": list(argv),
-        "model": model, "family": family, "mode": mode, "executable": executable})
+        "model": model, "family": family, "mode": mode, "executable": executable, **more})
+
+
+def session_log_checked(value):
+    """The shape of a driver's `session_log`: null, or the form of the log and the session's
+    id. It holds no path, no root and no directory: where a CLI keeps its logs is the host's
+    to know for each form, and a grant cannot point the host anywhere."""
+    if value is None:
+        return value
+    if (not isinstance(value, dict) or set(value) != {"form", "session"}
+            or not isinstance(value["form"], str) or value["form"] not in SESSION_FORMS
+            or not isinstance(value["session"], str) or not SESSION.fullmatch(value["session"])):
+        raise Refused("invalid seat scope")
+    return value
 
 
 def seat_checked(role, value):
-    if role not in MODES or not isinstance(value, dict) or set(value) != SEAT:
+    """The shape of one seat, with no grant format in hand: the report reads the seats of
+    kept grants through this too. The seven keys, and the one a role may have beside
+    them. Which of those a format holds, and that this version reads no session log, is
+    `grants.seats_checked`."""
+    if (role not in MODES or not isinstance(value, dict)
+            or set(value) not in (SEAT, SEAT | {SEAT_OPTIONAL[role]})):
         raise Refused("invalid seat scope")
+    if "output" in value and (not isinstance(value["output"], str) or value["output"] not in NAMED):
+        raise Refused("invalid seat scope")  # a text seat has no key: null, `text` and the derived form are no seat
+    if "session_log" in value:
+        session_log_checked(value["session_log"])
     program = value["executable"]
     if (not isinstance(value["agent"], str) or not NAME.fullmatch(value["agent"])
             or not isinstance(value["profile_sha256"], str) or not SHA.fullmatch(value["profile_sha256"])
@@ -383,7 +430,13 @@ CODEX_NETWORK_OFF = ("no network option is passed: unless your own codex configu
                      "That is how the CLI runs this sandbox; sortie-kit does not enforce it")
 
 
-AGY_HEADLESS = ("--print", "{prompt}", "--model", "{model}")  # the built-in agy builder's form
+# The built-in agy builder's form, and what it was in a grant of format 4, before a seat was signed
+# with the form its output is read in.
+AGY_HEADLESS = (("--print", "{prompt}", "--output-format", "json", "--model", "{model}"),
+                ("--print", "{prompt}", "--model", "{model}"))
+# The built-in codex builder's form with the network on as a grant of format 4 has it.
+CODEX_NETWORK_HEADLESS_4 = ("exec", "--sandbox", "workspace-write", "--add-dir", ".git", *CODEX_NETWORK,
+                            "--model", "{model}", "--cd", "{cwd}", "{prompt}")
 
 
 REVIEW_REACH = {
@@ -447,12 +500,13 @@ def reach(role, value):
     elif value["mode"] == "headless" and name == "claude":
         lines.append("no permission option is passed: it can do only what your Claude settings allow without asking")
     elif value["mode"] == "headless" and name == "agy":
-        # The built-in profile's headless form is --print, the prompt and the model: it names
-        # no mode and no sandbox, so what the builder may do unasked is agy's own configuration's
-        # to say. That is said of this form alone; of any other arguments under the name, as a
-        # later version's profile might sign, nothing is known here.
+        # The built-in profile's headless form is --print, the prompt, the form it prints in
+        # (from grant format 5 on) and the model: it names no mode and no sandbox, so what the
+        # builder may do unasked is agy's own configuration's to say. That is said of these
+        # forms alone; of any other arguments under the name, as a later version's profile
+        # might sign, nothing is known here.
         lines.append("no permission, mode or sandbox option is passed: it can do whatever your own agy "
-                     "configuration allows without asking" if argv == list(AGY_HEADLESS) else
+                     "configuration allows without asking" if tuple(argv) in AGY_HEADLESS else
                      "sortie-kit has not inspected what these arguments allow")
     elif value["mode"] == "headless" and codex and os.path.basename(value["executable"]["path"]) == "codex":
         lines += codex

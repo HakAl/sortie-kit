@@ -115,8 +115,9 @@ class AgentTests(LocalTest):
         # --prompt-interactive: run an initial prompt interactively and continue the session.
         self.assertEqual(agy["interactive_argv"], ["--prompt-interactive", "{prompt}", "--model", "{model}"])
         # --print: run a single prompt non-interactively and print the response.
-        self.assertEqual(agy["headless_argv"], ["--print", "{prompt}", "--model", "{model}"])
-        self.assertEqual(agy["review_argv"], ["--print", "{prompt}", "--mode", "plan", "--sandbox", "--model", "{model}"])
+        self.assertEqual(agy["headless_argv"], ["--print", "{prompt}", "--output-format", "json", "--model", "{model}"])
+        self.assertEqual(agy["review_argv"], ["--print", "{prompt}", "--mode", "plan", "--sandbox",
+                                              "--output-format", "json", "--model", "{model}"])
         self.assertEqual(agy["review_model"], "gemini-4-hydrogen-high")
         # The builder's form asks for no mode and no sandbox, and nothing that turns asking off.
         for key in ("interactive_argv", "headless_argv"):
@@ -149,11 +150,11 @@ class AgentTests(LocalTest):
         # shift's receipts, edit and commit (.git). The host runs the reviews, so the
         # builder is given no network unless the start asks for the second form.
         self.assertEqual(codex["headless_argv"], [
-            "exec", "--sandbox", "workspace-write", "--add-dir", ".git",
+            "exec", "--json", "--sandbox", "workspace-write", "--add-dir", ".git",
             "--model", "{model}", "--cd", "{cwd}", "{prompt}"])
-        # The form with the network on is what the one headless form was before, element for element.
+        # The form with the network on is the headless form with the one option more.
         self.assertEqual(codex["headless_network_argv"], [
-            "exec", "--sandbox", "workspace-write", "--add-dir", ".git",
+            "exec", "--json", "--sandbox", "workspace-write", "--add-dir", ".git",
             "-c", "sandbox_workspace_write.network_access=true",
             "--model", "{model}", "--cd", "{cwd}", "{prompt}"])
         for name in ("claude", "agy"):
@@ -465,11 +466,13 @@ class ReadableScopeTests(LocalTest):
                 "Driver:     claude, model model-driver (family family-driver), in this terminal\n"
                 "              /opt/tools/claude --model model-driver PROMPT\n",
                 "Builder:    codex, model model-builder (family family-builder), headless, one turn at a time\n"
-                "              /opt/tools/codex exec --sandbox workspace-write --add-dir .git "
+                "              /opt/tools/codex exec --json --sandbox workspace-write --add-dir .git "
                 "--model model-builder --cd '/work/target repo' PROMPT\n",
                 "Reviewer:   agy, model model-reviewer (family gemini), headless, started by the host for each review\n"
                 "              picked: the first installed agent of another family than the builder\n"
-                "              /opt/tools/agy --print PROMPT --mode plan --sandbox --model model-reviewer\n"
+                "              /opt/tools/agy --print PROMPT --mode plan --sandbox --output-format json "
+                "--model model-reviewer\n"
+                "              Output: read as agy-json.\n"
                 "              REVIEW stands for the directory the host makes for each run of a review.\n"
                 "              One run may take at most 10m; a run that gives nothing usable is\n"
                 "              made once more, and a second failure blocks that task.\n",
@@ -497,7 +500,7 @@ class ReadableScopeTests(LocalTest):
     def test_summary_of_a_start_with_the_builder_network_shows_the_option_and_says_it_in_plain_words(self):
         from sortie_kit import signing
         text = signing.summary(self.value(network=True))
-        self.assertIn("              /opt/tools/codex exec --sandbox workspace-write --add-dir .git -c "
+        self.assertIn("              /opt/tools/codex exec --json --sandbox workspace-write --add-dir .git -c "
                       "sandbox_workspace_write.network_access=true --model model-builder --cd '/work/target repo' PROMPT\n",
                       text)
         self.assertIn("    - " + NETWORK + "\n", text)
@@ -514,7 +517,7 @@ class ReadableScopeTests(LocalTest):
                       "              picked: no agent of another family is installed\n"
                       "              same-family review: the reviewer is of the builder's own family (family-builder), "
                       "because no agent of another family is installed\n"
-                      "              /opt/tools/codex exec --sandbox read-only --model model-reviewer --cd "
+                      "              /opt/tools/codex exec --json --sandbox read-only --model model-reviewer --cd "
                       "'/work/target repo/.sortie/shifts/20300101T000000Z-abc/reviews/REVIEW' PROMPT\n", text)
         self.assertIn("    - --sandbox read-only: commands it runs cannot write files.", text)
         # Named by flag, of the builder's family.
@@ -522,7 +525,8 @@ class ReadableScopeTests(LocalTest):
         self.assertIn("              given with --agent reviewer=\n"
                       "              same-family review: the reviewer is of the builder's own family (family-builder), "
                       "as you named it with --agent reviewer=\n"
-                      "              /opt/tools/claude --print --permission-mode plan --model model-reviewer PROMPT\n", text)
+                      "              /opt/tools/claude --print --output-format stream-json --verbose --permission-mode plan "
+                      "--model model-reviewer PROMPT\n", text)
         # Named by flag, of another family: said as given, and not as same-family.
         text = signing.summary(self.value(reviewer="claude", family="claude", choice="given"))
         self.assertIn("              given with --agent reviewer=\n              /opt/tools/claude ", text)
@@ -598,7 +602,7 @@ class ReadableScopeTests(LocalTest):
                 "Driver:     agy, model gemini-4-neon-high (family gemini), in this terminal\n"
                 "              /opt/tools/agy --prompt-interactive PROMPT --model gemini-4-neon-high\n",
                 "Builder:    agy, model claude-sonnet-5-5-high (family claude), headless, one turn at a time\n"
-                "              /opt/tools/agy --print PROMPT --model claude-sonnet-5-5-high\n",
+                "              /opt/tools/agy --print PROMPT --output-format json --model claude-sonnet-5-5-high\n",
                 "  What the builder may do:\n"
                 "    - no permission, mode or sandbox option is passed: it can do whatever your own agy configuration "
                 "allows without asking\n"

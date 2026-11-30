@@ -605,7 +605,7 @@ class ReportTests(LocalTest):
         (self.shift/'grant.json').write_bytes(raw); self.state['grant_sha256']=receipts.digest(raw); self.store()
         text=self.text()
         self.assertIn('## What the kept grant says about the seats',text)
-        self.assertIn('  - Command in the grant: /opt/tools/codex exec --sandbox workspace-write --add-dir .git '
+        self.assertIn('  - Command in the grant: /opt/tools/codex exec --json --sandbox workspace-write --add-dir .git '
                       '--model m --cd /signed/repo PROMPT',text)
         self.assertIn('  - no network option is passed: unless your own codex configuration turns it on, the builder '
                       'cannot use the network in the commands it runs (codex itself still reaches its model). That is '
@@ -617,7 +617,7 @@ class ReportTests(LocalTest):
         self.grant.update(seats=seats); raw=receipts.encoded(self.grant)
         (self.shift/'grant.json').write_bytes(raw); self.state['grant_sha256']=receipts.digest(raw); self.store()
         wide=self.text()
-        self.assertIn('  - Command in the grant: /opt/tools/codex exec --sandbox workspace-write --add-dir .git -c '
+        self.assertIn('  - Command in the grant: /opt/tools/codex exec --json --sandbox workspace-write --add-dir .git -c '
                       'sandbox_workspace_write.network_access=true --model m --cd /signed/repo PROMPT',wide)
         self.assertIn('  - \\-c sandbox_workspace_write.network_access=true: the builder can use the network in the '
                       'commands it runs. That is what the option asks of the CLI; sortie-kit has not checked it\n',wide)
@@ -629,6 +629,15 @@ class ReportTests(LocalTest):
         self.assertIn("did not check the grant's signature again",text)
         for word in ('Signed command','Signed window','Signed review','was signed'):
             self.assertNotIn(word,text)
+
+    def test_the_grant_copy_has_the_prices_digest_only_where_the_grant_has_the_field(self):
+        self.assertNotIn('prices_sha256',self.generate()['grant'])  # a grant of an earlier format
+        for said in (None,'a'*64):
+            self.grant.update(prices_sha256=said); raw=receipts.encoded(self.grant)
+            (self.shift/'grant.json').write_bytes(raw); self.state['grant_sha256']=receipts.digest(raw); self.store()
+            copy=self.generate()['grant']
+            self.assertIn('prices_sha256',copy)
+            self.assertEqual(copy['prices_sha256'],said)
 
     def test_a_kept_grant_without_a_signature_file_is_never_called_signed(self):
         # The signer writes grant.json before it asks for the passphrase; a failed signing leaves it behind.

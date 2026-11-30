@@ -10,6 +10,7 @@ from . import __version__
 from .bounds import duration
 from .launcher import report_read, start
 from .layout import Request
+from .usage import NAMED
 
 
 def finite(value):
@@ -199,6 +200,10 @@ def main(argv=None):
     judged.add_argument("output", type=Path, help="the reviewer's saved output")
     judged.add_argument("--expected", type=Path, required=True,
                         help='JSON with "marker", "target" and "prior", as the host held them for that run')
+    judged.add_argument("--output", dest="form", choices=NAMED, default=None,
+                        help="the form the reviewer's CLI printed in, as its seat was signed: the saved output is "
+                             "then that CLI's whole stream and the answer is taken out of it; without it the "
+                             "saved output is the reviewer's own text")
     args = parser.parse_args(argv)
     if args.command == "doctor":
         for name in args.agent:
@@ -237,12 +242,27 @@ def main(argv=None):
                 raise Refused('the expected file holds exactly "marker", "target" and "prior"')
             review.markers(expected["marker"])
             review.asked(expected["target"], expected["prior"])
-            # One character past the limit is enough to know it is too long; the rest is never read.
-            with args.output.open(encoding="utf-8", errors="replace", newline="") as stream:
-                text = stream.read(review.OUTPUT_LIMIT + 1)
+            why = None
+            if args.form is None:
+                # One character past the limit is enough to know it is too long; the rest is never read.
+                with args.output.open(encoding="utf-8", errors="replace", newline="") as stream:
+                    text = stream.read(review.OUTPUT_LIMIT + 1)
+            else:
+                # The CLI's stream, as bytes: one byte past what the host keeps of it says it is too large.
+                from . import usage
+                with args.output.open("rb") as stream:
+                    raw = stream.read(review.FORM_LIMIT + 1)
+                if len(raw) > review.FORM_LIMIT:
+                    why = review.TOO_LARGE
+                else:
+                    got = usage.unwrap(args.form, raw)
+                    text, why = got.answer, None if got.answer is not None else review.not_in_form(args.form, got.why)
         except (OSError, ValueError, RecursionError, Refused) as exc:
             print(json.dumps({"status": "unusable", "detail": "expected context or output not usable: " + safe(str(exc))}))
             return 2
+        if why is not None:  # no answer to judge: failed as the host fails such an attempt
+            print(json.dumps(dict(status="failed", verdict=None, reasons=[why], record=None), sort_keys=True))
+            return 1
         # A saved output may be from before the requirement list: the object's own schema decides.
         result = review.check(text, expected["marker"], expected["target"], expected["prior"], schema=None)
         print(json.dumps(result, sort_keys=True))
@@ -356,6 +376,10 @@ def main(argv=None):
                 if version == 3:
                     print("This is a format-3 grant. It has no reviewer seat and this version "
                           "of sortie-kit cannot admit it; sign the shift again.")
+                elif version == 4:
+                    print("This is a format-4 grant. It was signed by an earlier version of sortie-kit, which did "
+                          "not sign how a seat's output is read, and this version cannot admit it; sign the shift "
+                          "again.")
                 elif version != grants.FORMAT:
                     print("This is a format-" + str(version) + " grant. It does not pin "
                           "agent seats and cannot be admitted; sign a fresh shift.")

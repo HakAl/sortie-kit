@@ -89,8 +89,11 @@ Everything a shift keeps (briefs, receipts, logs, the report) is
 under `.sortie/` in the repository, which Git is told to ignore through the
 repository's own `.git/info/exclude`. Your `.gitignore` is not touched. The
 builder commits its work in the repository itself. The toolkit never pushes.
-A seat's log holds what that seat's CLI printed, which for some CLIs, `agy`
-among them, is only its final message. sortie-kit does not record what a seat ran.
+A seat's log holds what that seat's CLI printed. For the built-in seats that
+is the CLI's own stream for programs, with what the seat read in it for
+`claude` and `codex` and the final message alone for `agy`; a builder's
+answer and its error output have files of their own beside it. sortie-kit
+does not record what a seat ran beyond that.
 
 For its checks the builder may add Git working trees under the shift's
 `scratch/` folder. They are evidence and the host removes none, so `git

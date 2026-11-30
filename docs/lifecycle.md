@@ -287,8 +287,13 @@ The builder is headless and runs in turns. Each turn is one owned process
 group started from the signed builder argv in the repository, with no terminal
 input, its output captured to `logs/builder-turn-TASK-N.log` (first 4 MiB kept,
 the rest counted as dropped), and a time limit. That log holds what the
-builder's CLI printed, which for some CLIs, `agy` among them, is only its
-final message; the same goes for a reviewer's logs. sortie-kit does not record what a seat ran. Its environment is the
+builder's CLI printed. For a seat that prints text that is both of its
+streams in one file, which for some CLIs is only the final message. For a
+seat that is signed to print in a form, as every built-in builder is, the
+log is the CLI's own stream alone and two more files stand beside it: see
+[what is kept of a seat in a form](#what-is-kept-of-a-seat-in-a-form). The
+same goes for a reviewer's logs. sortie-kit does not record what a seat ran
+beyond what its CLI printed. Its environment is the
 developer's with `GIT_*`, SSH agent and askpass variables removed,
 `GIT_TERMINAL_PROMPT=0`, and `TMPDIR`, `TMP` and `TEMP` set to
 [the directory the host made for the shift](#the-temporary-directory-of-builder-turns-and-reviews),
@@ -331,7 +336,10 @@ recorded by a host process that no longer exists; whether its process still
 runs is unknown). None of these is acknowledgment, progress or acceptance.
 
 The host creates each turn log itself and writes through that one open file;
-whatever a builder later puts at the log's path is never opened. It reads a
+whatever a builder later puts at the log's path is never opened. The error
+log and the answer file of a turn in a form are made and held the same way,
+and a turn for which one of the three names is taken already does not
+start. It reads a
 bounded amount of builder output per pass, and signals the group before the
 last drain, so output cannot hold up a deadline or a stop.
 
@@ -417,7 +425,8 @@ returns once wind-down has begun, whatever its status, so a driver blocked on
 a running turn learns of it then; it notices at its next reading, which can be
 up to its polling interval and one reading late. When no turn runs and the task's last turn has
 `receipts_changed` false, it also carries a `note` saying so in plain words,
-with the turn log to read. It carries a `note` too, whatever `receipts_changed`
+with what to read: the turn log, or for a builder that prints in a form its
+answer file and its error log, and never the CLI's stream. It carries a `note` too, whatever `receipts_changed`
 says, when the builder's CLI ended that turn by itself with a status other
 than 0 or by a signal: see "What a CLI wrote last" below. Exit status is 0 for any such line and 3 with
 `{"status": "refused"}` when the directory is not a signed shift.
@@ -901,7 +910,9 @@ build receipt, the host begins the review of that plan or candidate itself:
   and starts the signed reviewer argv (`Admission.seat_start("reviewer", ...)`)
   in that directory as an owned process group, with no terminal input, the
   builder's environment rules, and its standard output and error output kept
-  apart in `logs/review-TASK-N-ATTEMPT.out` and `.err` (4 MiB each). The
+  apart in `logs/review-TASK-N-ATTEMPT.out` and `.err` (4 MiB each; of a
+  reviewer that is signed to print in a form, 16 MiB of standard output,
+  which is then its CLI's whole stream). The
   prompt is a few lines that point at `REVIEW.md`.
 - One run may take the signed review limit (`--review-limit`, ten minutes by
   default) and never more than the working time left. The host supervises it
@@ -1132,6 +1143,17 @@ keeps that end of each pipe in memory while the process runs,
 so the quote is the end of what was printed also when the log is full at
 4 MiB, and what a seat wrote into a file under `logs/` is not quoted.
 
+Of a seat that is signed to print in a form no line of the CLI's stream is
+ever quoted, since the stream holds what the seat read. What is quoted is,
+in this order: the form's own words for a run that failed, at most 600
+characters of them, whatever the exit status (a CLI can say that a run
+failed and end with status 0); of a run that ended not well, the end of its
+error output, and where that gives no line the end of its answer; of a
+builder turn that ended with status 0 and left `receipts/` as it was, the
+end of its answer, and where that gives no line the end of its error
+output; of a review that ended with status 0 and was not taken, its error
+output only. The same masks read every one of them.
+
 The report is written from the files of the shift and has no pipe. A builder
 turn's lines are in the state, where the host put them. For a run of the
 reviewer the report makes them again, by the same rule, from the two logs the
@@ -1301,36 +1323,122 @@ memory and takes nothing up; for it the review is lost. Before this, the
 second try found the slot taken, or its own receipt file in `receipts/`, and
 blocked a task the reviewer had accepted.
 
+### What is kept of a seat in a form
+
+A seat whose signed seat object has `output` prints in one of the three
+forms of [agent profiles](agents.md#the-forms-a-seat-can-print-in), and the
+host takes its answer and its usage out of that in one place (`usage.py`).
+
+**A builder turn** is started with its error output apart from its standard
+output, and has three files under `logs/`, each made by the host and
+written through the descriptor it holds:
+
+- `builder-turn-TASK-N.log`: the CLI's own stream, first 4 MiB. It is kept
+  for the developer. It is no file for a seat: the driver is sent to the
+  other two, and the report calls it "the CLI's own stream".
+- `builder-turn-TASK-N.err`: the error output, first 4 MiB.
+- `builder-turn-TASK-N.answer.txt`: the builder's final answer as the form
+  gives it, at most 256 KiB, cut at a character. It is empty when the
+  stream gave no answer: the turn was stopped, the CLI said it failed, or
+  the stream passed 4 MiB, of which the host holds no more and unwraps
+  nothing.
+
+The row of a running turn in `driver-state.json` has the keys it always
+had, and the two further names follow from `log`. The row of an ended turn
+gains `error_log` and, where an answer was written, `answer`.
+`output_dropped_bytes` counts what both pipes gave beyond 4 MiB each.
+
+**A review** keeps its two outputs apart as ever. Of a reviewer in a form
+the host keeps 16 MiB of standard output and not 4, because the stream is
+about twice what the reviewer read (184 KB of stream for 91 KB read, in
+the one capture this was sized on). A reviewer that reads more than about
+8 MiB in one run passes the bound: that attempt fails with the reason "the
+reviewer printed more than the 16 MiB the host keeps of a review in a
+form", nothing of it is unwrapped, and a second attempt that does the same
+blocks the task. The verdict is looked for in the answer alone. A stream
+that gives no answer is a failed attempt with the reason "the reviewer's
+output is not in the form its seat is signed to print (FORM): WHY", and the
+second run is told nothing of it: a form the CLI broke is nothing the
+reviewer can answer otherwise. An answer that breaks the contract is told
+to the second run as for any seat. The review's receipt is then
+[version 4](receipts.md#version-4-a-review-by-a-seat-in-a-form).
+
+**Where the stream goes and does not go.** With the `claude` form the
+stream holds the files and command outputs the seat read, what hooks of
+your own Claude settings printed at the start of the session, and names of
+your machine (the working directory, a socket path). It stays in the log
+under the shift, and a review's is kept once more under `receipts/.kept/`
+with the receipt that names it. The host puts none of it into a note to
+the driver, a quote, the `evidence/` of a later review, `report.md` or
+`report.json`; tests plant a line in a hook's output and look for it in
+each of those. One way around this is the builder's own doing: a build
+receipt may name any file of the shift as a check's output, its own turn
+log among them, and the next review's `evidence/` then holds that file.
+That is not prevented: the builder can read all of it itself.
+
 ### What a CLI stated of its usage
 
 Some CLIs end a run by stating how many tokens it used. The host records
 that statement for the report (`usage.py`) and decides nothing from it. It
 does not count tokens and cannot check the figure.
 
-- **Which seats.** One form is read: `codex exec` in its text form, which
+- **Which seats.** A seat that is signed to print in a form (`output`) is
+  read by that form: the closing line of the `claude` and the `codex`
+  stream and the one object of `agy` state the run's tokens by kind, and
+  the `claude` form its own cost as well. The kinds are each CLI's own and
+  are kept under the host's names: `claude-stream` states `input`,
+  `cache_read`, `cache_write`, `output`, `thinking`; `codex-jsonl` states
+  `input`, `cached_input`, `cache_write`, `output`, `reasoning`; `agy-json`
+  states `input`, `cache_read`, `output`, `thinking`, `total`. They do not
+  count alike (`codex` counts cached input inside input, `claude` beside
+  it), so nothing is summed across kinds or seats. A count is taken only
+  from digits, at most 10^12, and a part above its whole (thinking above
+  output) makes the record malformed. The cost is what the CLI wrote, kept
+  in whole micro-dollars with the basis the CLI names for it (`list` for
+  its list price) and its rows by model; the host has no prices.
+  A seat with no `output` is read as before this: one form, `codex exec` in
+  its text form, which
   ends its transcript with a line `tokens used` and a line with one number.
   Whether a seat has that form is taken from the signed seat alone: the agent
-  is `codex`, its arguments begin with `exec` and hold no `--json`. Every
-  other seat is recorded as not reported; in the form the built-in `claude`
-  and `agy` seats are run in, their CLIs state no usage.
+  is `codex`, its arguments begin with `exec` and hold no `--json`. Only a
+  grant kept from an earlier version has such a seat. Every
+  other seat is recorded as not reported, with the reason that the host has
+  no reader of usage for the form the seat runs its CLI in.
+- **A stream past what the host holds.** Of a builder's stream beyond 4 MiB
+  the host keeps a rolling end of 1 MiB and reads the usage from its last
+  line where that is the form's closing line; no answer is ever taken from
+  an end, and `agy`, which prints one object, then states nothing
+  (`too_large`). A review's stream beyond 16 MiB states nothing either.
 - **From what.** From the bytes the host itself read from the pipe, never
-  from a file under `logs/`. Beside the 8 KiB it keeps for the last lines,
-  the host keeps the last 64 KiB of each pipe, also after the log is full.
-  For a builder turn that is the one pipe that carries both of its streams,
-  where the final answer is printed once more after the figure; for a
-  review it is the error output.
+  from a file under `logs/`. Of a seat with a form that is its standard
+  output, held as "A stream past what the host holds" above says. Of a
+  seat with no `output`
+  the host keeps, beside the 8 KiB for the last lines, the last 64 KiB of
+  each pipe, also after the log is full: for a builder turn that is the one
+  pipe that carries both of its streams, where the final answer is printed
+  once more after the figure; for a review it is the error output.
 - **When.** Only of a process the host saw end on its own with status 0 and
   whose pipe gave its end. A run that was stopped at its limit, failed, was
   lost, or left its pipe held open by something it started is not reported,
   whatever stands in its output: the figure is printed last, so a run that
   did not finish has none of its own.
-- **The rule.** The last line that is exactly `tokens used` decides. The
+- **The rule of a seat with a form.** The one closing line of the stream
+  (the one object of `agy-json`), as
+  [agent profiles](agents.md#the-forms-a-seat-can-print-in) say for each
+  form. A stream that the host holds whole and that has no closing line,
+  two of them, or a line after it states nothing; of a builder's stream
+  past 4 MiB only the last line of the kept end is read, so an earlier
+  closing line in it is not seen.
+- **The rule of a seat with no `output`.** The last line that is exactly `tokens used` decides. The
   line after it must be a number, `12,345` or `12345`, of at most 17
   characters and at most 10^12. Otherwise nothing is reported: an earlier
   pair, which a transcript can hold from a file the run read, is never taken
   in its place. An answer longer than 64 KiB after the figure loses it.
 - **Where it is kept.** The row of an ended builder turn in
-  `driver-state.json` has `usage`: `{form, stated: {total}}`, or
+  `driver-state.json` has `usage`: `{form, stated}`, where `stated` has the
+  kinds the CLI gave (`{total}` alone for the text form of `codex`), and
+  for `claude-stream` also `stated_cost_micro_usd`, `cost_basis` and
+  `models` where the CLI gave them; or
   `{not_reported: REASON}` with the form where the seat has one. A turn
   that did not start has no such key. For a review the record is on what
   the task keeps of each attempt (`reviews[].attempts[].usage`) and not in

@@ -295,7 +295,7 @@ class LiveStartTests(test_grants.GrantTests):
         self.assertIn("picked: the first installed agent of another family than the builder", signed)
         value = grants.decoded(grants.verify(shift, self.trust)[0])
         self.assertEqual((value["version"], value["review_policy"]["review_choice"], value["seats"]["reviewer"]["agent"]),
-                         (4, "picked-other-family", "fixture"))
+                         (5, "picked-other-family", "fixture"))
         tail = text.split("\nShift ended: ")[1]
         self.assertIn("Tasks: 2 accepted locally of 2 briefed", tail)
         self.assertIn("Shutdown: confirmed.\n", tail)

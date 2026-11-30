@@ -322,33 +322,69 @@ clickable. If the readable part cannot be built from what was kept, a short
     one word for the reason, and `form` where the seat has one. A figure
     that is missing, malformed or out of bounds is not reported; it is never
     0. At most 4096 rows; `more` counts the rest, which the totals include.
-  - One form is known, `codex-text`: `codex exec` without `--json` ends its
+  - Four forms are known. Three are those a seat is signed to print in
+    (`output` on the seat in the kept grant), and `stated` then holds the
+    kinds that CLI states, under the host's names: `claude-stream` has
+    `input`, `cache_read`, `cache_write`, `output`, `thinking`;
+    `codex-jsonl` has `input`, `cached_input`, `cache_write`, `output`,
+    `reasoning`; `agy-json` has `input`, `cache_read`, `output`,
+    `thinking`, `total`. Each key is there only when the CLI stated it.
+    The fourth, `codex-text`, is what a grant kept from an earlier version
+    gives a `codex` seat: `codex exec` without `--json` ends its
     transcript with a line `tokens used` and a line with one number, and
-    `stated` is `{total: N}`. It is one total: no split into input, output,
-    cached or reasoning tokens, and so no cost. Every other seat is not
-    reported with `no_form`, the built-in `claude` and `agy` seats among
-    them: in the form they are run in, their CLIs state no usage.
-  - The reasons: `no_form` (above); `not_ended`, the process did not end on
+    `stated` is `{total: N}`. Every other seat is not reported with
+    `no_form`: the host has no reader of usage for the form the seat runs
+    its CLI in.
+  - A `claude-stream` row may also have `stated_cost_micro_usd`, the cost
+    the CLI itself stated for the run in whole micro-dollars;
+    `cost_basis`, the one word every row by model gives for it (`list` is
+    its list price), absent where they give none or differ; and `models`,
+    at most 8 rows `{model, stated, stated_cost_micro_usd, cost_basis}`.
+    This is the CLI's statement and no invoice, and it says nothing of a
+    subscription. The host has no prices and works out no cost.
+  - The reasons: `no_form` (above); `no_answer_form`, what the seat printed
+    is not in the form it is signed to print; `too_large`, it printed more
+    than the host holds, so the closing line was not read; `not_ended`, the process did not end on
     its own with status 0, whatever it printed; `no_end`, the end of what it
     printed was not seen, because something still held the pipe open or more
-    was printed than the host read at the end; `no_figure`, no such pair of
-    lines in the last 64 KiB; `malformed`, the last line `tokens used` is not
+    was printed than the host read at the end; `no_figure`, no pair of lines
+    `tokens used` and a number in the last 64 KiB of a seat with no
+    `output`, or a closing line of a form that states no count; `malformed`,
+    the last line `tokens used` is not
     followed by a number of the form `12,345` or `12345` of at most 10^12,
+    a count in a form's closing line is no whole number of at most 10^12 or
+    a part of it is above its whole,
     or the record in the state is not one the host writes; `not_recorded`,
     the run was recorded by a host process that kept none; `no_log`, only in
     a report read again from kept logs, see below.
   - `by_task`: for each task and seat, `total`, `counted` and `runs`: the sum
     of the totals stated, of how many runs it is, and how many runs there
-    were. `total` is `null` when no run stated one. `by_seat`: the same for
+    were. `total` is `null` when no run stated one. `kinds` has, for each
+    kind any run stated, `{sum, counted}`: the sum and of how many runs it
+    is. `stated_cost`, where a run stated a cost, has `micro_usd`,
+    `counted` and, when every one of those runs gave the same, `basis`.
+    `by_seat`: the same for
     the builder and the reviewer over the shift, with the seat's `agent` and
-    `model` from the kept grant. There is no number across seats: the CLIs do
-    not count alike.
+    `model` from the kept grant. There is no number across seats and none
+    across kinds, in tokens or in money: the CLIs do not count alike.
+  - In `report.md` the table of runs has a column for each kind that a run
+    of the table states and, where a run states one, a column "Cost the CLI
+    stated". A run with no figure says why in the first of them. The line
+    of a seat gives each kind's sum with "from k of n runs". One line says
+    on which basis the CLI gave its cost: its list price or the word it
+    called the basis where every run with a cost gave that one; "a basis it
+    did not state" where every run is in the list and none gave one; and
+    otherwise that the runs with a cost stated no one basis, which is also
+    what it says where runs are missing from the list and the sums by seat
+    name no basis.
   - `driver` is `"not counted"`: the driver's CLI has the terminal, and the
     host reads none of its output.
   - `replayed`: `true` when the driver's record has no usage for any run,
     which is a shift run by a build from before the host recorded it. For
     such a shift, and no other, the report reads the figures again from the
-    kept logs, and each row then has `read_again: true`. A review attempt is
+    kept logs, and each row then has `read_again: true`. Only the
+    `codex-text` form is read again; a seat with a named form reads
+    `not_recorded` there. A review attempt is
     read from the error output that its review receipt names by hash (the
     log, or the host's kept copy), and only where the receipt says the
     attempt ended on its own with status 0, dropped nothing, was read to

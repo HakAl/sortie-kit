@@ -20,6 +20,8 @@ from test_setup import BLOB, envelope
 
 CLAUDE_HELP = """Usage: claude [options] [prompt]
   -p, --print                 Print the response and exit
+  --output-format <format>    Output format (only works with --print)
+  --verbose                   Override verbose mode setting from config
   --model <model>             Model for the session
   --permission-mode <mode>    Permission mode to use
 """
@@ -32,6 +34,7 @@ Options:
 """
 CODEX_EXEC_HELP = """Usage: codex exec [OPTIONS]
   -c, --config <key=value>
+      --json
   -m, --model <MODEL>
   -s, --sandbox <SANDBOX_MODE>
   -C, --cd <DIR>
@@ -40,6 +43,7 @@ CODEX_EXEC_HELP = """Usage: codex exec [OPTIONS]
 AGY_HELP = """Usage of agy:
   --mode                 Set the agent execution mode
   --model                Model for the session
+  --output-format        Output format for print mode
   --print                Run a single prompt
   --prompt-interactive   Run an initial prompt interactively
   --sandbox              Run in a sandbox
@@ -153,13 +157,15 @@ class FlagTests(DoctorFixture):
         lines, code = self.doctor()
         self.assertEqual(code, 0, self.text)
         self.assertIn("driver form (interactive): --model listed", self.block("claude"))
-        self.assertIn("reviewer form (review): --print listed, --permission-mode listed, --model listed",
+        self.assertIn("reviewer form (review): --print listed, --output-format listed, --verbose listed, --permission-mode listed, "
+                      "--model listed",
                       self.block("claude"))
-        self.assertIn("builder form (headless): subcommand exec listed, --sandbox listed, --add-dir listed, "
+        self.assertIn("builder form (headless): subcommand exec listed, --json listed, --sandbox listed, --add-dir listed, "
                       "--model listed, --cd listed", self.block("codex"))
-        self.assertIn("builder form with the network on: subcommand exec listed, --sandbox listed, --add-dir listed, "
+        self.assertIn("builder form with the network on: subcommand exec listed, --json listed, --sandbox listed, --add-dir listed, "
                       "-c listed, --model listed, --cd listed", self.block("codex"))
-        self.assertIn("reviewer form (review): --print listed, --mode listed, --sandbox listed, --model listed",
+        self.assertIn("reviewer form (review): --print listed, --mode listed, --sandbox listed, --output-format listed, "
+                      "--model listed",
                       self.block("agy"))
         self.assertIn("Version it prints: made-up 1.0", self.block("claude"))
         self.assertIn("Nothing found to do. This does not show that a shift will run", self.text)
@@ -924,9 +930,9 @@ class OwnedGroupTests(DoctorFixture):
                      + '; head -c 3000000 /dev/zero | tr "\\0" "x"; exit 0; fi')
         lines, code = self.doctor()
         self.assertEqual(code, 1)
-        self.assertIn("reviewer form (review): --print listed, --permission-mode not known (the help is longer than "
+        self.assertIn("reviewer form (review): --print listed, --output-format listed, --verbose listed, --permission-mode not known (the help is longer than "
                       "the 256 KiB that were read, and it is not in that part), --model listed", self.block("claude"))
-        self.assertIn("builder form (headless): --print listed, --model listed", self.block("claude"))
+        self.assertIn("builder form (headless): --print listed, --output-format listed, --verbose listed, --model listed", self.block("claude"))
 
 
 class AfterReviewCommandTests(CommandTests):

@@ -11,6 +11,7 @@
   ],
   "headless_argv": [
     "exec",
+    "--json",
     "--sandbox",
     "workspace-write",
     "--add-dir",
@@ -23,6 +24,7 @@
   ],
   "headless_network_argv": [
     "exec",
+    "--json",
     "--sandbox",
     "workspace-write",
     "--add-dir",
@@ -40,6 +42,7 @@
   "unlisted_family": "gpt",
   "review_argv": [
     "exec",
+    "--json",
     "--sandbox",
     "read-only",
     "--model",
@@ -48,5 +51,7 @@
     "{cwd}",
     "{prompt}"
   ],
-  "review_model": "gpt-6.1-sol"
+  "review_model": "gpt-6.1-sol",
+  "headless_output": "codex-jsonl",
+  "review_output": "codex-jsonl"
 }

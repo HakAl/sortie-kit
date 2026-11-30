@@ -4,7 +4,7 @@ A grant binds exact signed JSON bytes to a canonical repository, shift ID,
 random nonce, direction digest, the pinned agent start for each seat, the builder and review
 models with their families, the limit of one run of the reviewer, allowed local actions,
 start/expiry, a two-minute maximum admission window, and a ten-second maximum
-report-only finalization bound. It does not authorize publishing. A format 4
+report-only finalization bound. It does not authorize publishing. A format 5
 grant names exactly three seats: a driver, a builder and a reviewer. There is
 no pane. Existing signed grants are never rewritten.
 
@@ -190,10 +190,32 @@ is needed.
 `--builder-model`, `--builder-family`, `--review-model` and `--review-family`
 flags are refused with a pointer to these.
 
-A format 4 grant signs, for each seat: the agent name and profile digest, the
+A format 5 grant signs, for each seat: the agent name and profile digest, the
 argument template, model, family, mode (`interactive` for the driver,
 `headless` for the builder, `review` for the reviewer), and the executable pin
 `{path, sha256, bytes}`. It also signs `review_limit_seconds`.
+
+Format 5 adds three things to format 4:
+
+- `output` on the builder's and the reviewer's seat, where the profile names
+  a form for that start: one of `claude-stream`, `codex-jsonl`, `agy-json`
+  (see [the forms a seat can print in](agents.md#the-forms-a-seat-can-print-in)).
+  A seat that prints text has no such key. The summary you sign says of each
+  of the two seats "Output: read as FORM" or that it is read as text. The
+  host reads a seat's output by this key alone, so a profile cannot be
+  changed after signing to have a reviewer's answer read otherwise.
+- `prices_sha256`, which is `null`. It waits for a prices file that a later
+  version may read; a grant that names one is refused by this version
+  ("this version of sortie-kit reads no prices file"). The summary says
+  "Prices: none signed."
+- `session_log` on the driver's seat, which is `null`. It waits for a later
+  version that reads the driver's own session log to count its tokens. Its
+  shape is fixed now, `{"form": "claude-transcript", "session": UUID}`, with
+  no path in it: where a CLI keeps its log is the host's to know, and a
+  grant cannot point the host at a file. A grant that names one is refused
+  by this version ("this version of sortie-kit does not read a driver's
+  session log"). The summary says that none is signed and that the
+  driver's tokens are not counted.
 It signs no permission or settings file: each seat runs under your own
 configuration of its CLI, and the grant makes no statement about what that
 configuration allows.
@@ -203,7 +225,7 @@ text selects permissions: the built-in reviewers are started in their CLI's
 read-only or plan mode (see
 [what the built-in seats can reach](agents.md#what-the-built-in-seats-can-reach)),
 and the built-in `codex` builder's arguments are
-`exec --sandbox workspace-write --add-dir .git --model MODEL --cd REPO PROMPT`,
+`exec --json --sandbox workspace-write --add-dir .git --model MODEL --cd REPO PROMPT`,
 shown in the scope before you type your passphrase. Started with
 `--builder-network` they also carry
 `-c sandbox_workspace_write.network_access=true` after `--add-dir .git`,
@@ -251,11 +273,14 @@ builder's family that you named while another family was installed needs
 `--allow-same-family-review`. Receipts are later checked against these signed
 values.
 
-Allowed actions in format 4 are `local-work`, `spawn-driver`, `spawn-builder`
-and `spawn-reviewer`. Format 1 (no models), format 2 (pane seats) and format 3
-(two seats, with the review made by the builder through a review script)
-grants keep valid signatures: `sortie verify` still checks them under the
-rules they were signed with and says they cannot be admitted. Sign a fresh
+Allowed actions in format 5 are `local-work`, `spawn-driver`, `spawn-builder`
+and `spawn-reviewer`, as in format 4. Format 1 (no models), format 2 (pane
+seats), format 3 (two seats, with the review made by the builder through a
+review script) and format 4 (three seats, with nothing signed of how a seat's
+output is read) grants keep valid signatures: `sortie verify` still checks
+them under the rules they were signed with and says they cannot be admitted.
+Of a format 4 grant it says that it was signed by an earlier version of
+sortie-kit, which did not sign how a seat's output is read. Sign a fresh
 shift.
 
 Signing shows a plain-words summary of the grant (repository, window and working time, each seat's agent, model and full command, how the reviewer was chosen and the limit of one run, what the builder may do, what the reviewer can reach), then lines marked as not part of what is signed (for a start that runs the shift, whether the host keeps the machine awake, and where, as things are at signing, it would make [the temporary directory of builder turns and reviews](lifecycle.md#the-temporary-directory-of-builder-turns-and-reviews); for that and for `--sign-only`, one line for each seat's pinned file that is a script, see [the executable pin](agents.md#executable-pin), and one line when the repository is a linked working tree, naming the Git directory it shares), then the exact bytes being signed, and invokes `ssh-keygen -Y sign` in the developer's

@@ -138,12 +138,13 @@ class RuleTests(unittest.TestCase):
         runs = [dict(seat="builder", task="a", **stated(5)), dict(seat="builder", task="a", **missing("no_end")),
                 dict(seat="builder", task="b", **stated(7)), dict(seat="reviewer", task="a", **missing("no_form", None)),
                 dict(seat="reviewer", task="a", form=FORM, stated=dict(total="9"))]
-        self.assertEqual(usage.summed(runs, "seat"), [dict(seat="builder", total=12, counted=2, runs=3),
-                                                     dict(seat="reviewer", total=None, counted=0, runs=2)])
+        of = lambda total, counted: dict(total=dict(sum=total, counted=counted))  # the same sum, by kind
+        self.assertEqual(usage.summed(runs, "seat"), [dict(seat="builder", total=12, counted=2, runs=3, kinds=of(12, 2)),
+                                                     dict(seat="reviewer", total=None, counted=0, runs=2, kinds={})])
         self.assertEqual(usage.summed(runs, "task", "seat"), [
-            dict(task="a", seat="builder", total=5, counted=1, runs=2),
-            dict(task="b", seat="builder", total=7, counted=1, runs=1),
-            dict(task="a", seat="reviewer", total=None, counted=0, runs=2)])
+            dict(task="a", seat="builder", total=5, counted=1, runs=2, kinds=of(5, 1)),
+            dict(task="b", seat="builder", total=7, counted=1, runs=1, kinds=of(7, 1)),
+            dict(task="a", seat="reviewer", total=None, counted=0, runs=2, kinds={})])
         self.assertEqual(usage.summed([], "seat"), [])
 
 
@@ -465,11 +466,15 @@ class ReportTests(CodexSeats):
             dict(seat="builder", task="task", turn=1, **stated(29528)),
             dict(seat="reviewer", task="task", review=1, attempt=1, **stated(47966)),
             dict(seat="reviewer", task="task", review=2, attempt=1, **missing("no_figure"))])
-        self.assertEqual(got["by_task"], [dict(task="task", seat="builder", total=29528, counted=1, runs=1),
-                                          dict(task="task", seat="reviewer", total=47966, counted=1, runs=2)])
+        kinds = lambda total: dict(kinds=dict(total=dict(sum=total, counted=1)))
+        self.assertEqual(got["by_task"], [
+            dict(task="task", seat="builder", total=29528, counted=1, runs=1, **kinds(29528)),
+            dict(task="task", seat="reviewer", total=47966, counted=1, runs=2, **kinds(47966))])
         self.assertEqual(got["by_seat"], [
-            dict(seat="builder", agent="codex", model="example-builder-model", total=29528, counted=1, runs=1),
-            dict(seat="reviewer", agent="codex", model="example-reviewer-model", total=47966, counted=1, runs=2)])
+            dict(seat="builder", agent="codex", model="example-builder-model", total=29528, counted=1, runs=1,
+                 **kinds(29528)),
+            dict(seat="reviewer", agent="codex", model="example-reviewer-model", total=47966, counted=1, runs=2,
+                 **kinds(47966))])
         self.assertEqual(doc["schema"], "sortie-kit.report.v2")
         part = self.section(text)
         for line in ("- Builder (codex, example-builder-model): 29,528 tokens, from 1 of 1 run.",
@@ -494,11 +499,11 @@ class ReportTests(CodexSeats):
         self.end_turn()
         text, doc = self.reported()
         self.assertEqual(doc["usage"]["by_seat"], [
-            dict(seat="builder", agent="fixture", model="example-builder-model", total=None, counted=0, runs=1),
-            dict(seat="reviewer", agent="codex", model="example-reviewer-model", total=None, counted=0, runs=0)])
+            dict(seat="builder", agent="fixture", model="example-builder-model", total=None, counted=0, runs=1, kinds={}),
+            dict(seat="reviewer", agent="codex", model="example-reviewer-model", total=None, counted=0, runs=0, kinds={})])
         part = self.section(text)
         self.assertIn("- Builder (fixture, example-builder-model): not reported, from 0 of 1 run.\n", part)
-        self.assertIn("| task | builder | turn 1 | not reported: its CLI states no usage in the form the seat runs it in |\n",
+        self.assertIn("| task | builder | turn 1 | not reported: the host has no reader of usage for the form the seat runs its CLI in |\n",
                       part)
         self.assertIn("- Reviewer (codex, example-reviewer-model): no run.\n", part)
         for zero in (" 0 tokens", "| 0 |", ": 0,", ": 0 "):

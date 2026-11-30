@@ -28,6 +28,7 @@ SEVERITY = {"blocker": 0, "major": 1, "minor": 2}
 TURN_DEFAULT, TURN_MAX, TURN_CAP = 1800, 7200, 32
 TURN_LOG_LIMIT = 4 * 1024 * 1024
 BUILDER_LOG = "logs/builder-turn-{task}-{turn}.log"  # the log of one builder turn; the report knows it by this name
+ANSWER_LIMIT = 256 * 1024  # bytes of a builder's answer that the host writes beside the log of a turn in a form
 PUMP_READS = 64  # at most 4 MiB read per host loop pass
 LAST_PUMPS = 16  # passes of that size at a review's close, to come to the end of both pipes
 WRITE_RESERVE = 0.5  # seconds kept for writing a turn's end before any optional listing
@@ -154,6 +155,14 @@ def receipt_marks(view, seconds=0.25, clock=time.monotonic):
         return None
 
 
+def turn_files(log):
+    """Beside the log of a turn of a builder that is signed to print in a form, which then
+    holds the CLI's own stream: the file with its error output and the file with its
+    answer, by name. A turn's row names its log, and these two follow from that."""
+    stem = log[:-len(".log")] if log.endswith(".log") else log
+    return stem + ".err", stem + ".answer.txt"
+
+
 def spawn_builder(argv, *, cwd, env):
     """One owned headless process group: no terminal input, output on a pipe the host bounds."""
     from .tick_supervise import OwnedChild
@@ -162,8 +171,9 @@ def spawn_builder(argv, *, cwd, env):
 
 
 def spawn_reviewer(argv, *, cwd, env):
-    """One owned headless process group for a review: no terminal input, and what it
-    prints kept apart from its error output, each on a pipe the host bounds."""
+    """One owned headless process group for a review, and for a builder turn of a seat
+    that is signed to print in a form: no terminal input, and what it prints kept apart
+    from its error output, each on a pipe the host bounds."""
     from .tick_supervise import OwnedChild
     return OwnedChild(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                       cwd=cwd, env=env, process_group=0)
@@ -211,7 +221,7 @@ def asked():
 
 class Driver:
     def __init__(self, admission, spawn=None, *, seconds, wind_down=None, sources=None, spawn_review=None):
-        self.admission, self.spawn = admission, spawn or spawn_builder
+        self.admission = admission
         # A stand-in given for the builder start serves the reviewer start too, unless one is named.
         self.spawn_review = spawn_review or (spawn_reviewer if spawn is None else spawn)
         self.child, self.turn_end, self.turn_fd = None, 0.0, None
@@ -231,6 +241,11 @@ class Driver:
         # The one owned process is a builder turn or a review. A review's error output
         # has its own file; `reviewing` is what the host holds of the running attempt.
         self.kind, self.err_fd, self.err_bytes, self.err_dropped, self.reviewing = "turn", None, 0, 0, None
+        # A builder turn of a seat that is signed to print in a form (`turn_form`) has
+        # three files: the stream, the error output and the answer. Of the stream the
+        # host holds what it keeps (`turn_held`) and a longer rolling end (`turn_roll`);
+        # `turn_form_end` is, of the turn last closed, what may be quoted and the files.
+        self.turn_form, self.answer_fd, self.turn_held, self.turn_roll, self.turn_form_end = None, None, None, None, None
         # For the turn record: when the process was started and seen over, and what
         # receipts/ held before it.
         self.turn_began, self.turn_over, self.turn_receipts = None, None, None
@@ -276,6 +291,12 @@ class Driver:
         self.reviewer = dict(agent=self.value["seats"]["reviewer"]["agent"], model=policy["review_model"],
                              family=policy["review_family"], same_family=policy["same_family_review"],
                              choice=policy["review_choice"])
+        # How each seat's output is read, from the signed seat alone: one of the forms a
+        # seat names, or None for text.
+        self.forms = {role: usage.form(self.value["seats"][role]) for role in ("builder", "reviewer")}
+        self.forms = {role: named if named in usage.NAMED else None for role, named in self.forms.items()}
+        # A builder with a form prints its stream on one pipe and its error output on another.
+        self.spawn = spawn or (spawn_reviewer if self.forms["builder"] else spawn_builder)
         self.review_limit = self.value["review_limit_seconds"]
         if type(self.review_limit) is not int or self.review_limit < 1:
             raise Refused("driver requires the signed review limit")
@@ -516,10 +537,20 @@ class Driver:
         candidate the stage holds, the earlier findings the review had to answer,
         and the signed reviewer."""
         key = FINDINGS[task["stage"]]
-        return dict(version=3, shift_id=self.shift.name, task_id=task["id"], request_id=task["request_id"],
-                    role="reviewer", phase="review", round=task["round"], brief=task["brief"], target=task[key],
-                    required_findings=[item["id"] for item in task["required"][key]],
-                    implementer_family=self.family, review=self.reviewer, stop_scope=None)
+        expected = dict(version=3, shift_id=self.shift.name, task_id=task["id"], request_id=task["request_id"],
+                        role="reviewer", phase="review", round=task["round"], brief=task["brief"], target=task[key],
+                        required_findings=[item["id"] for item in task["required"][key]],
+                        implementer_family=self.family, review=self.reviewer, stop_scope=None)
+        if self.forms["reviewer"]:
+            # Version 4: the receipt keeps the CLI's whole stream, read in the signed form.
+            expected.update(version=4, output=self.forms["reviewer"])
+        return expected
+
+    def formed(self, entry):
+        """An attempt's entry with the form the signed reviewer prints in, where it has one."""
+        if self.forms["reviewer"]:
+            entry["output"] = self.forms["reviewer"]
+        return entry
 
     def stop_expected(self, task):
         """The context a builder seat's stop receipt is checked against: the task's
@@ -569,13 +600,16 @@ class Driver:
             self.ended(state, "not started: " + str(exc)[:500], None, False, 0, None)
             return "blocked", ("builder turn " + str(number) + " did not start: the command's time ran out "
                                "before the start (" + str(exc)[:300] + "). Send `continue` again under a new id.")
-        fd = None
+        form, opened = self.forms["builder"], []
         try:
             # The host creates the log and keeps this descriptor for the whole turn. The
             # builder can write under logs/; whatever it later puts at that path is not opened.
-            with view.parent(log) as (parent, leaf):
-                fd = os.open(leaf, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                             0o600, dir_fd=parent)
+            # For a seat with a form the log is the CLI's stream alone, and its error output
+            # and its answer have a file each, made and held the same way.
+            for path in (log,) + (turn_files(log) if form else ()):
+                with view.parent(path) as (parent, leaf):
+                    opened.append(os.open(leaf, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                          0o600, dir_fd=parent))
             cwd, env = str(self.admission.trust.repo), builder_env(self.shift, temp=self.temp_path())
             # An observation only, bounded, and taken before the start's own checks so
             # that nothing slow stands between those checks and the spawn.
@@ -593,18 +627,23 @@ class Driver:
             self.child = self.spawn(argv, cwd=cwd, env=env)
         except (OSError, ValueError) as exc:
             # Nothing runs; say so on the task instead of leaving a turn nobody owns.
-            if fd is not None:
+            for fd in opened:
                 os.close(fd)
             self.ended(state, "not started: " + str(exc)[:500], None, False, 0, None)
             return "blocked", "builder turn " + str(number) + " did not start: " + str(exc)[:500]
-        self.turn_end, self.turn_fd = cutoff, fd
-        self.turn_bytes = self.turn_dropped = 0
+        self.turn_end, self.turn_fd = cutoff, opened[0]
+        self.err_fd, self.answer_fd = opened[1:] if form else (None, None)
+        # The error counters too: a review before this turn left its own in them.
+        self.turn_bytes = self.turn_dropped = self.err_bytes = self.err_dropped = 0
         self.pipe_end, self.tails, self.turn_tail = {}, {}, None
         self.usage_ends, self.turn_usage = {}, None
+        self.turn_form, self.turn_form_end = form, None
+        self.turn_held, self.turn_roll = (bytearray(), None) if form else (None, None)
         self.stopping = self.observed = None
-        stream = getattr(self.child, "stdout", None)
-        if stream is not None:
-            os.set_blocking(stream.fileno(), False)
+        for name in ("stdout", "stderr") if form else ("stdout",):
+            stream = getattr(self.child, name, None)
+            if stream is not None:
+                os.set_blocking(stream.fileno(), False)
         return "recorded", "builder turn " + str(number) + " started; a started turn is not acknowledgment"
 
     @staticmethod
@@ -782,11 +821,11 @@ class Driver:
             # Before the attempt is kept: a second attempt may be run from there, and its line comes after this one.
             self.unshown(review, task, number, shown)
             try:
-                return self.attempt_done(view, state, task, self.with_evidence(dict(
+                return self.attempt_done(view, state, task, self.with_evidence(self.formed(dict(
                     attempt=number, directory=made, instructions_sha256=sha, marker=running["marker"], argv=[],
                     started=running["started"], ended=self.now().isoformat(), elapsed_seconds=None, exit_status=None,
                     ended_by="not started", stdout=None, stderr=None, output_dropped_bytes=0, status="failed",
-                    verdict=None, reasons=[why], record=None, repository="not checked"), shown))
+                    verdict=None, reasons=[why], record=None, repository="not checked")), shown))
             except Elapsed:
                 # No process was started and none is held. The time under this lock ran
                 # out before a receipt for the failed review could be recorded. Raised
@@ -868,7 +907,16 @@ class Driver:
             reasons.append("the reviewer did not end on its own with status 0 (" + str(outcome)[:300] + ", status "
                            + str(code) + ")")
         lost = held.get("dropped", dropped) or 0
-        if lost:
+        # A seat with a form: what it printed is the CLI's stream, and the answer is taken out of it
+        # in one place (`usage.unwrap`). A stream that passed what the host keeps is not unwrapped.
+        form, unwrapped = self.forms["reviewer"], None
+        past = bool(form and held.get("dropped_stdout"))
+        if past:
+            reasons.append(contract.TOO_LARGE)
+            if lost > held["dropped_stdout"]:
+                reasons.append("the reviewer printed more on stderr than the host keeps: "
+                               + str(lost - held["dropped_stdout"]) + " bytes were dropped")
+        elif lost:
             reasons.append("the reviewer printed more than the host keeps: " + str(lost) + " bytes were dropped")
         for name, path in (("out", running["stdout"]), ("err", running["stderr"])):
             if held.get(name) is not None:
@@ -885,14 +933,22 @@ class Driver:
             reasons.append("what the reviewer printed on stderr could not be read back")
         if "out" not in kept or held.get("said") is None:
             reasons.append("what the reviewer printed could not be read back")
-        else:
+        elif not past:
+            if form:
+                unwrapped = usage.unwrap(form, held["said"])
+                answer = unwrapped.answer
+                if answer is None:
+                    # No code for the next run: a form the CLI broke is nothing the reviewer can answer otherwise.
+                    reasons.append(contract.not_in_form(form, unwrapped.why))
+            else:
+                answer = held["said"].decode("utf-8", "replace")
             try:
                 # The host names the schema it asked for: a commit review answers the brief requirement by
                 # requirement, and an answer in the earlier shape is a failed attempt, not a silent pass.
-                result, refusal = contract.judged(held["said"].decode("utf-8", "replace"), running["marker"],
-                                                  review["target"], review["prior"],
-                                                  contract.schema_for(review["target"]["kind"]))
-                reasons += result["reasons"]
+                if answer is not None:
+                    result, refusal = contract.judged(answer, running["marker"], review["target"], review["prior"],
+                                                      contract.schema_for(review["target"]["kind"]))
+                    reasons += result["reasons"]
             except Refused as exc:
                 reasons.append("the review could not be checked: " + str(exc)[:300])
         repository = "not checked"
@@ -915,7 +971,13 @@ class Driver:
         complete = not reasons and result is not None and result["status"] == "complete"
         elapsed = seen[0] if seen else None
         ends = held.get("tails") if isinstance(held.get("tails"), dict) else {}
-        said = cli_words.review_said(outcome, code, not complete, ends.get("stdout"), ends.get("stderr"))
+        if form:
+            # Never an end of the stream, which holds what the reviewer read and what hooks printed.
+            said = cli_words.form_said("reviewer", outcome, code, not complete, err=ends.get("stderr"),
+                                       words=unwrapped.words if unwrapped else None,
+                                       answer=unwrapped.answer if unwrapped else None)
+        else:
+            said = cli_words.review_said(outcome, code, not complete, ends.get("stdout"), ends.get("stderr"))
         if said:
             # Not in the receipt, whose shape stays as it is: held here for the answer
             # to the driver, and made again by the report from the logs the receipt names.
@@ -923,10 +985,16 @@ class Driver:
         # What the reviewer's CLI stated of its usage, on its error output. Only of a run
         # that ended on its own with status 0 and whose pipes both gave their end. Not in
         # the receipt either: `stated` puts it on what the task keeps of the attempt.
-        self.review_usage[(review["request_id"], running["attempt"])] = usage.read(
-            usage.form(self.value["seats"]["reviewer"]), held.get("usage"),
-            ended=outcome == "exit" and code == 0, whole="usage" in held and not held.get("undrained"))
-        entry = self.with_evidence(dict(
+        ended, whole = outcome == "exit" and code == 0, "usage" in held and not held.get("undrained")
+        if form:
+            # Of a seat with a form the figures stand on the stream's closing line, with its answer.
+            stated = usage.none("too_large", form) if past else unwrapped.record if unwrapped else None
+            self.review_usage[(review["request_id"], running["attempt"])] = usage.of_run(
+                form, stated, ended=ended, whole=whole)
+        else:
+            self.review_usage[(review["request_id"], running["attempt"])] = usage.read(
+                usage.form(self.value["seats"]["reviewer"]), held.get("usage"), ended=ended, whole=whole)
+        entry = self.with_evidence(self.formed(dict(
             attempt=running["attempt"], directory=running["directory"], instructions_sha256=held.get("instructions"),
             marker=running["marker"], argv=held.get("argv", []), started=running["started"],
             ended=self.now().isoformat(), elapsed_seconds=elapsed if type(elapsed) is int else None,
@@ -934,7 +1002,7 @@ class Driver:
             ended_by=str(outcome)[:600] or "unknown", stdout=kept.get("out"), stderr=kept.get("err"),
             output_dropped_bytes=lost, status="complete" if complete else "failed",
             verdict=result["verdict"] if complete else None, reasons=[item[:600] for item in reasons[:8]],
-            record=result["record"] if complete else None, repository=repository), held.get("evidence"))
+            record=result["record"] if complete else None, repository=repository)), held.get("evidence"))
         # What the next run of this review is told of this one: the code, where the contract alone was why.
         # In the state and not in the attempt, whose shape in the receipt stays as it is.
         review.pop("refused", None)
@@ -1105,7 +1173,7 @@ class Driver:
             held = self.reviewing if isinstance(self.reviewing, dict) else {}
             if held.get("final") is None:
                 held["final"] = dict(value=dict(
-                    version=3, receipt_id="review-" + review["request_id"][:16] + "-" + uuid.uuid4().hex[:8],
+                    version=expected["version"], receipt_id="review-" + review["request_id"][:16] + "-" + uuid.uuid4().hex[:8],
                     shift_id=self.shift.name, task_id=task["id"], request_id=task["request_id"], role="reviewer",
                     phase="review", round=task["round"], brief=task["brief"],
                     data=dict(target=review["target"], base=task["base"], implementer_family=self.family,
@@ -1248,12 +1316,18 @@ class Driver:
         is read and dropped so the process never blocks on a full pipe. One call reads a
         bounded amount, so output can never keep the host from its other checks. A
         review has a second pipe and file for its error output."""
-        self.turn_bytes, self.turn_dropped = self.drain("stdout", self.turn_fd, self.turn_bytes, self.turn_dropped)
-        if self.kind == "review":
-            self.err_bytes, self.err_dropped = self.drain("stderr", self.err_fd, self.err_bytes, self.err_dropped)
+        review = self.kind == "review"
+        # What a review in a form prints is its CLI's stream, about twice what the reviewer
+        # read: the host keeps more of it. Error output, and all of a text seat, as ever.
+        limit = contract.FORM_LIMIT if review and self.forms["reviewer"] else TURN_LOG_LIMIT
+        self.turn_bytes, self.turn_dropped = self.drain("stdout", self.turn_fd, self.turn_bytes, self.turn_dropped, limit)
+        if review or self.err_fd is not None:
+            self.err_bytes, self.err_dropped = self.drain("stderr", self.err_fd, self.err_bytes, self.err_dropped,
+                                                          TURN_LOG_LIMIT)
 
-    def drain(self, name, fd, kept, dropped):
-        """`pipe_end[name]` says how this read of the pipe ended: "end" when the pipe gave
+    def drain(self, name, fd, kept, dropped, limit):
+        """Read one pipe of the owned process and keep up to `limit` bytes of it in the
+        file `fd`. `pipe_end[name]` says how this read of the pipe ended: "end" when the pipe gave
         its end, which it does once nothing holds it open for writing; "nothing" when
         nothing was there to read, which is not the end; "more" when the pass's reads
         were used up. A process without that pipe has printed all it can: "end"."""
@@ -1277,7 +1351,7 @@ class Driver:
             # after the log is full, and never what a seat put into a file under logs/.
             self.tails[name] = cli_words.tail(self.tails.get(name, b""), chunk)
             self.usage_ends[name] = usage.roll(self.usage_ends.get(name), chunk)
-            keep, written = chunk[:max(0, TURN_LOG_LIMIT - kept)], 0
+            keep, written = chunk[:max(0, limit - kept)], 0
             if keep and fd is not None:
                 try:
                     written = os.write(fd, keep)
@@ -1287,6 +1361,11 @@ class Driver:
             dropped += len(chunk) - written
             if written and self.kind == "review" and self.reviewing is not None and "printed" in self.reviewing:
                 self.reviewing["printed"][name] += keep[:written]
+            if self.kind == "turn" and name == "stdout" and self.turn_held is not None:
+                # A builder with a form: what was kept of its stream, for the answer, and a
+                # longer end than the text form's, for the closing line of a stream that passed it.
+                self.turn_held += keep[:written]
+                self.turn_roll = usage.end_rolled(self.turn_roll, chunk)
         return kept, dropped
 
     def ended(self, state, outcome, code, reaped, dropped, seen):
@@ -1308,7 +1387,16 @@ class Driver:
         # The last lines of a builder's CLI that ended by itself and not well, as content
         # for the driver and the report (`cli_words`). Only of a turn this host ran and
         # saw end; the key is there only when there are such lines.
-        said = cli_words.turn_said(outcome, code, changed, self.turn_tail) if seen is not None else []
+        formed = self.turn_form_end if seen is not None and self.turn_form else None
+        if formed is not None:
+            # A seat with a form: the files beside the log, and never a line of the stream.
+            row["error_log"], answered = turn_files(turn["log"])
+            if formed["wrote"]:
+                row["answer"] = answered
+            said = cli_words.form_said("builder", outcome, code, changed, err=formed["err"], words=formed["words"],
+                                       answer=formed["answer"])
+        else:
+            said = cli_words.turn_said(outcome, code, changed, self.turn_tail) if seen is not None else []
         if said:
             row["said"] = said
         # What the builder's CLI stated of its usage (`usage`), on every row of a turn that
@@ -1318,8 +1406,11 @@ class Driver:
         # a turn that did not start has no such key.
         if seen is not None:
             end, whole = self.turn_usage or (None, False)
-            row["usage"] = usage.read(usage.form(self.value["seats"]["builder"]), end,
-                                      ended=outcome == "exit" and code == 0, whole=whole)
+            if formed is not None:
+                row["usage"] = usage.of_run(self.turn_form, end, ended=outcome == "exit" and code == 0, whole=whole)
+            else:
+                row["usage"] = usage.read(usage.form(self.value["seats"]["builder"]), end,
+                                          ended=outcome == "exit" and code == 0, whole=whole)
         elif not str(outcome).startswith("not started"):
             row["usage"] = usage.none("not_recorded")
         task["turns"].append(row)
@@ -1445,7 +1536,8 @@ class Driver:
             printed = self.reviewing.pop("printed", None) or {}
             for name, pipe, fd in (("out", "stdout", self.turn_fd), ("err", "stderr", self.err_fd)):
                 try:
-                    self.reviewing[name] = None if fd is None else os.pread(fd, TURN_LOG_LIMIT + 1, 0)
+                    limit = contract.FORM_LIMIT if pipe == "stdout" and self.forms["reviewer"] else TURN_LOG_LIMIT
+                    self.reviewing[name] = None if fd is None else os.pread(fd, limit + 1, 0)
                 except OSError as exc:
                     errors.append("review output not read back: " + str(exc)[:200])
                     self.reviewing[name] = None  # no evidence for this log: the attempt fails on it
@@ -1454,8 +1546,11 @@ class Driver:
                     self.reviewing.setdefault("altered", []).append(pipe)
             self.reviewing["said"] = bytes(printed["stdout"]) if "stdout" in printed else None
             self.reviewing["dropped"] = self.turn_dropped + self.err_dropped
+            self.reviewing["dropped_stdout"] = self.turn_dropped  # apart: a stream that passed its bound is not unwrapped
             self.reviewing["tails"] = dict(self.tails)
             self.reviewing["usage"] = self.usage_ends.get("stderr")  # whether it is whole: `undrained`
+        elif self.turn_form:
+            self.close_form_turn(errors)
         else:
             self.turn_tail = self.tails.get("stdout", b"")
             # A builder has one pipe. Whether it gave its end is kept with what it gave:
@@ -1469,7 +1564,7 @@ class Driver:
                     stream.close()
             except (OSError, ValueError) as exc:
                 errors.append("builder output not closed: " + str(exc)[:200])
-        for name in ("turn_fd", "err_fd"):
+        for name in ("turn_fd", "err_fd", "answer_fd"):
             try:
                 if getattr(self, name) is not None:
                     os.close(getattr(self, name))
@@ -1482,9 +1577,43 @@ class Driver:
         elapsed = None if self.turn_began is None else int(max(0, over - self.turn_began))
         # What was seen of the process is kept first. The receipts listing is an
         # extra taken under the lock in `record_turn`; without it the turn is still recorded.
-        self.observed = (outcome, child.poll(), reaped, self.turn_dropped, (elapsed, None))
+        # Of a builder turn in a form, what both pipes dropped; a text turn has one pipe.
+        dropped = self.turn_dropped + (self.err_dropped if self.kind == "turn" and self.turn_form else 0)
+        self.observed = (outcome, child.poll(), reaped, dropped, (elapsed, None))
         self.child, self.stopping = None, None
         self.turn_seen = (self.turn_receipts, elapsed)
+
+    def close_form_turn(self, errors):
+        """The end of a builder turn of a seat with a form, from what this process read of
+        its two pipes: the usage record, the answer written to its file, and what may be
+        quoted. The stream the host kept whole is unwrapped; of one that passed what a
+        turn holds only the closing line at its end is read, for the figures, and no
+        answer is taken. Whether the stream gave its end is kept with the record, as for
+        a text turn: no further pass is made for it."""
+        form = self.turn_form
+        if self.turn_dropped:
+            stated, answer, words = usage.tail(form, *usage.end_of(self.turn_roll)), None, None
+        else:
+            taken = usage.unwrap(form, bytes(self.turn_held or b""))
+            stated, answer, words = taken.record, taken.answer, taken.words
+        self.turn_usage = (stated, self.pipe_end.get("stdout") == "end")
+        wrote = False
+        if answer is not None and self.answer_fd is not None:
+            # Cut at a bound, and never inside a character.
+            raw = answer.encode("utf-8", "replace")[:ANSWER_LIMIT].decode("utf-8", "ignore").encode("utf-8")
+            try:
+                # Until all of it is taken: a write may take a part.
+                left = memoryview(raw)
+                while left:
+                    took = os.write(self.answer_fd, left)
+                    if took < 1:
+                        raise OSError("nothing was taken")
+                    left = left[took:]
+                wrote = True
+            except OSError as exc:
+                errors.append("builder answer not written: " + str(exc)[:200])
+        self.turn_form_end = dict(err=self.tails.get("stderr", b""), words=words, answer=answer, wrote=wrote)
+        self.turn_held = self.turn_roll = None
 
     def record_turn(self, live=False):
         """Finish what `poll_turn` began (`close_turn`) and write the turn's end.

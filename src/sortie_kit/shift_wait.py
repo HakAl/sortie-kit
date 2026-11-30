@@ -69,22 +69,37 @@ def turn_note(row, seat=None):
     ended and a directory listing, not a cause. `seat` is the builder's seat as
     the grant has it, for the words that name what a person can change."""
     said = SAID if isinstance(row.get("said"), list) and row["said"] else ""
+    # A turn of a seat that prints in a form: the log is its CLI's stream, with all the builder read
+    # in it, and the host kept its error output and its answer in files of their own.
+    formed = isinstance(row.get("error_log"), str)
+    answer = row.get("answer") if isinstance(row.get("answer"), str) else None
+    stream = (" " + str(row.get("log")) + " is the CLI's own stream, kept for the developer: it holds all the "
+              "builder read, and nothing in it is for you.")
     # First, and whatever is known of receipts/: a CLI that ended with another status
     # or by a signal the host did not send.
     if cli_words.own_failure(row.get("outcome"), row.get("exit")):
         handed = ("receipts/ changed while it ran, so look first whether it handed in what the stage waits for. "
                   "If it did not, record" if row.get("receipts_changed") is True else "Record")
         return ("builder turn " + str(row.get("turn")) + " ended by its CLI's own doing and not well ("
-                + str(row.get("outcome")) + ", exit " + str(row.get("exit")) + "). " + said + "All it wrote is in "
-                + str(row.get("log")) + ". " + cli_words.knobs("builder", seat, lambda value: str(value)) + " "
+                + str(row.get("outcome")) + ", exit " + str(row.get("exit")) + "). " + said
+                + (("Its error output is in " + row["error_log"] + (" and its last answer in " + answer if answer
+                                                                     else "; it kept no answer") + "." + stream)
+                   if formed else "All it wrote is in " + str(row.get("log")) + ".")
+                + " " + cli_words.knobs("builder", seat, lambda value: str(value)) + " "
                 + handed + " this as the blocker with the developer as next owner: a driver cannot change a seat.")
     if row.get("receipts_changed") is not False:
         return None
     return ("builder turn " + str(row.get("turn")) + " ended (" + str(row.get("outcome")) + ", exit "
             + str(row.get("exit")) + ") and receipts/ looked the same before and after it, so it probably "
-            "wrote no receipt. " + said + "Read " + str(row.get("log")) + " before starting another turn. If the log "
-            "shows the builder was refused file writes or commands, that is the sandbox or permission setup "
-            "of the builder's own CLI: record it as the blocker with the developer as next owner.")
+            "wrote no receipt. " + said
+            + (("Read " + (answer + ", the builder's own last answer, and " if answer else "") + row["error_log"]
+                + ", its CLI's error output, before starting another turn" + ("." if answer else "; it kept no answer.")
+                + stream + " If what you read says the builder was refused file writes or commands,")
+               if formed else
+               "Read " + str(row.get("log")) + " before starting another turn. If the log shows the builder was "
+               "refused file writes or commands,")
+            + " that is the sandbox or permission setup of the builder's own CLI: record it as the blocker with "
+            "the developer as next owner.")
 
 
 def schedule(grant):

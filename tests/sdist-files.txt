@@ -38,10 +38,12 @@ src/sortie_kit/data/receipts/expected-plan-v3.json
 src/sortie_kit/data/receipts/expected-review-v3.json
 src/sortie_kit/data/receipts/expected-stop-v3.json
 src/sortie_kit/data/receipts/expected-v3.schema.json
+src/sortie_kit/data/receipts/expected-v4.schema.json
 src/sortie_kit/data/receipts/plan-v3.json
 src/sortie_kit/data/receipts/receipt-v1.schema.json
 src/sortie_kit/data/receipts/receipt-v2.schema.json
 src/sortie_kit/data/receipts/receipt-v3.schema.json
+src/sortie_kit/data/receipts/receipt-v4.schema.json
 src/sortie_kit/data/receipts/review-v3.json
 src/sortie_kit/data/receipts/stop-v3.json
 src/sortie_kit/data/templates/builder.md
@@ -83,6 +85,7 @@ tests/fixtures/receipts-v2/build-v2.json
 tests/fixtures/receipts-v2/plan-v2.json
 tests/fixtures/receipts-v2/review-v2.json
 tests/fixtures/receipts-v2/stop-v2.json
+tests/forms.py
 tests/readme_run.py
 tests/run_suites.py
 tests/sdist-files.txt
@@ -92,6 +95,10 @@ tests/test_bounds_supervisor.py
 tests/test_cli_words.py
 tests/test_doctor.py
 tests/test_foreground.py
+tests/test_forms_grant.py
+tests/test_forms_host.py
+tests/test_forms_receipt.py
+tests/test_forms_report.py
 tests/test_grants.py
 tests/test_guided.py
 tests/test_host_review.py
@@ -115,4 +122,5 @@ tests/test_trust_init.py
 tests/test_turn_temp.py
 tests/test_turn_temp_host.py
 tests/test_usage.py
+tests/test_usage_forms.py
 tests/test_wake.py

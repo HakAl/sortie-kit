@@ -9,6 +9,9 @@
   ],
   "headless_argv": [
     "--print",
+    "--output-format",
+    "stream-json",
+    "--verbose",
     "--model",
     "{model}",
     "{prompt}"
@@ -23,11 +26,16 @@
   "unlisted_family": "claude",
   "review_argv": [
     "--print",
+    "--output-format",
+    "stream-json",
+    "--verbose",
     "--permission-mode",
     "plan",
     "--model",
     "{model}",
     "{prompt}"
   ],
-  "review_model": "claude-sonnet-5-5"
+  "review_model": "claude-sonnet-5-5",
+  "headless_output": "claude-stream",
+  "review_output": "claude-stream"
 }

@@ -117,8 +117,10 @@ def shape(value, schema, root=None, at="receipt"):
         shape(value, schema["then"], root, at)
 
 
-def validate_shape(value, name, versions=(3,)):
-    """Live validation accepts the current format only; reports may read older receipts."""
+def validate_shape(value, name, versions=(3, 4)):
+    """Live validation accepts the current formats only; reports may read older receipts.
+    Version 4 is a review by a seat that is signed to print in a form, and nothing else:
+    its schema has that phase and that role as constants."""
     version = value.get("version") if isinstance(value, dict) else None
     if type(version) is not int or version not in versions:
         raise Refused(name + ": unsupported format version")

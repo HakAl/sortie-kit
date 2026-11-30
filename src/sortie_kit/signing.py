@@ -145,6 +145,14 @@ def late_review(window, limit):
             "A plan or commit handed in then stays not reviewed, and its task is not accepted."] + knob
 
 
+SESSION_LOG = "Session log: none signed; the driver's tokens are not counted."
+
+
+def output_words(seat):
+    """How the host reads what a builder or a reviewer seat prints, from the signed seat."""
+    return "Output: read as " + (shown(seat["output"]) if "output" in seat else "text") + "."
+
+
 def summary(value):
     """What the developer is about to sign, in plain words. Built only from the
     decoded grant; the exact bytes are shown after it and are what counts."""
@@ -173,7 +181,8 @@ def summary(value):
         seat = value["seats"][role]
         lines += ["  " + (role.capitalize() + ":").ljust(12) + shown(seat["agent"]) + ", model " + shown(seat["model"])
                   + " (family " + shown(seat["family"]) + "), " + how,
-                  "              " + shown(shlex.join(agents.shown_command(seat, value["repo"])))]
+                  "              " + shown(shlex.join(agents.shown_command(seat, value["repo"]))),
+                  "              " + (SESSION_LOG if role == "driver" else output_words(seat))]
     # The reviewer is shown, never asked for: who it is, how it came to be that one, the
     # command the host starts for each review, and what that command can reach.
     seat, limit = value["seats"]["reviewer"], value["review_limit_seconds"]
@@ -184,6 +193,7 @@ def summary(value):
         lines.append("              same-family review: the reviewer is of the builder's own family ("
                      + shown(policy["builder_family"]) + "), " + SAME[policy["review_choice"]])
     lines += ["              " + shown(shlex.join(agents.shown_command(seat, place + "/reviews/REVIEW"))),
+              "              " + output_words(seat),
               "              REVIEW stands for the directory the host makes for each run of a review.",
               "              One run may take at most " + span(limit) + "; a run that gives nothing usable is",
               "              made once more, and a second failure blocks that task."]
@@ -192,6 +202,7 @@ def summary(value):
     lines += ["    - " + shown(line) for line in agents.reach("builder", value["seats"]["builder"])]
     lines.append("  What the reviewer can reach:")
     lines += ["    - " + shown(line) for line in agents.reach("reviewer", seat)]
+    lines.append("  Prices:     none signed.")
     lines += ["  Authority:  the grant's own actions are local work and starting these three seats. It has no",
               "              push or publish action. What the agents can reach is what their command lines",
               "              and your configuration allow; sortie-kit inspects neither."]

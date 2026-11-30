@@ -227,7 +227,7 @@ class GrantTests(LocalTest):
             grants.verify(self.shift, self.trust,
                           expected_seats=dict(self.seats, driver=dict(self.seats['driver'], model='changed')))
         with self.assertRaises(Refused):
-            grants.scope(self.raw.replace(b'"version":4', b'"version":4,"version":4'), self.shift, self.trust)
+            grants.scope(self.raw.replace(b'"version":5', b'"version":5,"version":5'), self.shift, self.trust)
         # Old pane actions and pane seats have no meaning in an admissible grant.
         builder = original['seats']['builder']
         reviewer = original['seats']['reviewer']
@@ -255,7 +255,7 @@ class GrantTests(LocalTest):
 
     def test_grant_names_models_and_format_one_is_signature_only(self):
         value = grants.decoded(self.raw)
-        self.assertEqual(value['version'], 4)
+        self.assertEqual(value['version'], 5)
         self.assertEqual(value['review_policy'], dict(
             builder_model='fixture-model', builder_family='fixture-family', review_choice='given',
             review_model='fixture-review-model', review_family='gemini', same_family_review=False))
@@ -303,6 +303,7 @@ class GrantTests(LocalTest):
                 grants.family(bad)
         # Earlier formats keep a checkable signature and nothing else.
         value.pop('review_limit_seconds')
+        value.pop('prices_sha256')
         pane_era = dict(value, version=2, seats=PANES, allowed_actions=['inventory', 'local-work', 'prompt', 'read'],
                         review_policy=dict(POLICY_3, builder_model='m', builder_family='gpt', review_model='r'))
         self.sign_crypto(grants.encoded(pane_era))
@@ -340,7 +341,7 @@ class GrantTests(LocalTest):
     def format_three(self):
         """The grant a shift signed before the reviewer was a seat: two seats, the review
         through the agy-review script, three actions, no review limit."""
-        value = grants.decoded(self.raw)
+        value = self.format_four()
         value.pop('review_limit_seconds')
         value.update(version=3, review_policy=dict(POLICY_3), allowed_actions=['local-work', 'spawn-builder', 'spawn-driver'],
                      seats={role: value['seats'][role] for role in ('driver', 'builder')})
@@ -496,6 +497,123 @@ class GrantTests(LocalTest):
                 self.sign_crypto(grants.encoded(mixed))
                 with self.assertRaises(Refused):
                     grants.verify(self.shift, self.trust, legacy=True)
+
+    def format_four(self):
+        """The grant a shift signed before a seat was signed with how its output is read: no
+        `prices_sha256`, no `session_log` on the driver, no `output` on a seat."""
+        value = grants.decoded(self.raw)
+        value.pop('prices_sha256')
+        value.update(version=4, seats={role: {k: v for k, v in seat.items() if k in agents.SEAT}
+                                       for role, seat in value['seats'].items()})
+        return value
+
+    def test_format_five_is_written_with_two_fields_that_wait_and_both_are_null(self):
+        value = grants.decoded(self.raw)
+        self.assertEqual((grants.FORMAT, value['version']), (5, 5))
+        self.assertIn('prices_sha256', value)
+        self.assertIsNone(value['prices_sha256'])
+        self.assertIn('session_log', value['seats']['driver'])
+        self.assertIsNone(value['seats']['driver']['session_log'])
+        self.assertEqual(grants.verify(self.shift, self.trust)[0], self.raw)
+        # A builder and a reviewer signed with a form are admitted and started as signed.
+        self.seats = dict(self.seats, builder=dict(self.seats['builder'], output='codex-jsonl'),
+                          reviewer=dict(self.seats['reviewer'], output='claude-stream'))
+        self.raw = self.grant()
+        self.sign_crypto(self.raw)
+        with self.admit() as admitted:
+            self.assertEqual(admitted.value['seats']['builder']['output'], 'codex-jsonl')
+            self.assertEqual(admitted.value['seats']['reviewer']['output'], 'claude-stream')
+            self.assertTrue(admitted.seat_start('builder', 'go'))
+
+    def test_a_prices_digest_is_checked_in_its_shape_and_refused_until_prices_are_read(self):
+        value = grants.decoded(self.raw)
+        for bad in ('', 'a' * 63, 'A' * 64, 'g' * 64, 'a' * 65, 'a' * 64 + '\n', 0, False, [], {}, ['a' * 64]):
+            with self.subTest(bad=bad):
+                self.sign_crypto(grants.encoded(dict(value, prices_sha256=bad)))
+                for legacy in (False, True):
+                    with self.assertRaisesRegex(Refused, 'unsupported grant format'):
+                        grants.verify(self.shift, self.trust, legacy=legacy)
+        self.sign_crypto(grants.encoded(dict(value, prices_sha256='a' * 64)))
+        for call in (lambda: grants.verify(self.shift, self.trust),
+                     lambda: grants.verify(self.shift, self.trust, legacy=True, current=False), self.admit):
+            with self.assertRaisesRegex(Refused, 'this version of sortie-kit reads no prices file'):
+                call()
+        missing = dict(value)
+        del missing['prices_sha256']
+        self.sign_crypto(grants.encoded(missing))
+        with self.assertRaisesRegex(Refused, 'unsupported grant format'):
+            grants.verify(self.shift, self.trust)
+        self.assertFalse(list((self.repo_path / '.sortie').glob('admissions/*')))
+
+    def test_a_drivers_session_log_is_checked_in_its_shape_and_refused_until_it_is_read(self):
+        value = grants.decoded(self.raw)
+        # A made-up session id in the shape the host asks for, never one of a real session.
+        made_up = '-'.join(letter * count for letter, count in zip('abcde', (8, 4, 4, 4, 12)))
+        session = {'form': 'claude-transcript', 'session': made_up}
+        seats = lambda **driver: dict(value['seats'], driver=dict(value['seats']['driver'], **driver))
+        for bad in ('', 'claude-transcript', [], {}, 0, False, dict(session, form='codex-rollout'),
+                    dict(session, session=made_up.upper()), dict(session, session='x'),
+                    dict(session, path='/tmp/log.jsonl'), {'form': 'claude-transcript'}):
+            with self.subTest(bad=bad):
+                self.sign_crypto(grants.encoded(dict(value, seats=seats(session_log=bad))))
+                with self.assertRaisesRegex(Refused, 'invalid seat scope'):
+                    grants.verify(self.shift, self.trust)
+        self.sign_crypto(grants.encoded(dict(value, seats=seats(session_log=session))))
+        for call in (lambda: grants.verify(self.shift, self.trust),
+                     lambda: grants.verify(self.shift, self.trust, legacy=True, current=False),
+                     lambda: grants.Admission(self.shift, self.trust, seconds=60, expected_seats=seats(session_log=session),
+                                              now=lambda: self.began)):
+            with self.assertRaisesRegex(Refused, "this version of sortie-kit does not read a driver's session log"):
+                call()
+        # The key is the driver's, is required of it in this format, and no other seat has it.
+        bare = {k: v for k, v in value['seats']['driver'].items() if k != 'session_log'}
+        for wrong in (dict(value['seats'], driver=bare), seats(output='claude-stream'),
+                      dict(value['seats'], builder=dict(value['seats']['builder'], session_log=None)),
+                      dict(value['seats'], reviewer=dict(value['seats']['reviewer'], session_log=None)),
+                      dict(value['seats'], builder=dict(value['seats']['builder'], output='text')),
+                      dict(value['seats'], reviewer=dict(value['seats']['reviewer'], output=None))):
+            with self.subTest(wrong=sorted(map(sorted, wrong.values()))):
+                self.sign_crypto(grants.encoded(dict(value, seats=wrong)))
+                with self.assertRaisesRegex(Refused, 'invalid seat scope'):
+                    grants.verify(self.shift, self.trust)
+        self.assertFalse(list((self.repo_path / '.sortie').glob('admissions/*')))
+
+    def test_a_format_four_grant_still_verifies_and_is_refused_at_admission_with_its_own_words(self):
+        old = self.format_four()
+        self.sign_crypto(grants.encoded(old))
+        self.assertEqual(grants.verify(self.shift, self.trust, legacy=True)[0], grants.encoded(old))
+        checked = subprocess.run([sys.executable, '-B', '-m', 'sortie_kit', 'verify',
+                                  '--shift', str(self.shift), '--trust', str(self.trust_path)],
+                                 env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn('Signature: verified', checked.stdout)
+        self.assertIn("This is a format-4 grant. It was signed by an earlier version of sortie-kit, which did not sign "
+                      "how a seat's output is read, and this version cannot admit it; sign the shift again.",
+                      checked.stdout)
+        self.assertNotIn('does not pin', checked.stdout)  # it pins three seats
+        words = ("format-4 grant was signed by an earlier version of sortie-kit, which did not sign how a seat's "
+                 "output is read; sign the shift again")
+        for call in (lambda: grants.verify(self.shift, self.trust), self.admit,
+                     lambda: grants.Admission(self.shift, self.trust, seconds=60, expected_seats=old['seats'],
+                                              now=lambda: self.began)):
+            with self.assertRaisesRegex(Refused, words):
+                call()
+        self.assertFalse(list((self.repo_path / '.sortie').glob('admissions/*')))  # no nonce was spent on it
+        # Under its own rules: what format 5 signs has no place in it, and the reverse.
+        new = grants.decoded(self.raw)
+        driver, builder = old['seats']['driver'], old['seats']['builder']
+        for mixed in (dict(old, prices_sha256=None), dict(old, seats=new['seats']),
+                      dict(old, seats=dict(old['seats'], driver=dict(driver, session_log=None))),
+                      dict(old, seats=dict(old['seats'], builder=dict(builder, output='codex-jsonl'))),
+                      dict(old, allowed_actions=['local-work', 'inventory']),
+                      dict(new, version=4), dict(new, seats=old['seats'])):
+            with self.subTest(mixed=sorted(mixed)):
+                self.sign_crypto(grants.encoded(mixed))
+                with self.assertRaises(Refused):
+                    grants.verify(self.shift, self.trust, legacy=True)
+        # Its four actions are its own and do not fall to those of the formats before seats.
+        self.sign_crypto(grants.encoded(dict(old, allowed_actions=sorted(grants.ACTIONS))))
+        self.assertTrue(grants.verify(self.shift, self.trust, legacy=True))
 
     def test_the_reviewer_is_started_only_where_the_host_made_its_directory_and_only_while_pinned(self):
         made = self.shift / 'reviews' / 'request-1'
@@ -932,7 +1050,7 @@ class GrantTests(LocalTest):
         self.assertEqual(len(added), 1)
         signed = added.pop()
         value = grants.decoded(grants.verify(signed, self.trust)[0])
-        self.assertEqual(value['version'], 4)
+        self.assertEqual(value['version'], 5)
         self.assertEqual(value['review_policy'], dict(POLICY))
         self.assertEqual(value['seats']['reviewer']['model'], 'fixture-review-model')
         for role in ('driver', 'builder'):
