@@ -219,6 +219,77 @@ class RealOsIntegrationTests(unittest.TestCase):
         self.assertTrue(report["rounds"][1]["review"]["scratch_removed"])
         self.assertEqual(export.git_status_porcelain(repo), [])
 
+    def test_staged_host_md_lists_branch_and_two_commits_oldest_first(self) -> None:
+        from sortie_kit import git_ops
+        import io
+
+        repo = self.root / "repo_two"
+        base = _init_repo(repo)
+        _git(repo, "checkout", "-qb", "feat-two-commits")
+        direction = self.root / "direction_two.md"
+        direction.write_text("Make two commits fixing add(a, b).\n", encoding="utf-8")
+
+        fake_builder = self.root / "fake_builder_two.py"
+        fake_builder.write_text(
+            "import json, os, subprocess\n"
+            "env = {**os.environ, 'GIT_AUTHOR_NAME': 'B', 'GIT_AUTHOR_EMAIL': 'builder', "
+            "'GIT_COMMITTER_NAME': 'B', 'GIT_COMMITTER_EMAIL': 'builder'}\n"
+            "open('helper.py', 'w').write('def plus(a, b):\\n    return a + b\\n')\n"
+            "subprocess.run(['git', 'add', 'helper.py'], check=True, env=env)\n"
+            "subprocess.run(['git', 'commit', '-qm', 'task 1: add helper'], check=True, env=env)\n"
+            "open('app.py', 'w').write('from helper import plus\\ndef add(a, b):\\n    return plus(a, b)\\n')\n"
+            "subprocess.run(['git', 'add', 'app.py'], check=True, env=env)\n"
+            "subprocess.run(['git', 'commit', '-qm', 'task 2: wire add'], check=True, env=env)\n"
+            "print(json.dumps({'type': 'turn.started'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}))\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}))\n",
+            encoding="utf-8",
+        )
+
+        captured_host_md = self.root / "captured_host.md"
+        fake_reviewer = self.root / "fake_reviewer_two.py"
+        fake_reviewer.write_text(
+            "import json, pathlib, re, subprocess, sys\n"
+            "rev_md = open('REVIEW.md').read()\n"
+            f"pathlib.Path({str(captured_host_md)!r}).write_text(open('evidence/HOST.md').read(), encoding='utf-8')\n"
+            "begin = re.search(r'===BEGIN-SORTIE-REVIEW-[0-9a-f]+===', rev_md).group(0)\n"
+            "end = re.search(r'===END-SORTIE-REVIEW-[0-9a-f]+===', rev_md).group(0)\n"
+            "commit = re.search(r'\"commit\": \"([0-9a-f]{40})\"', rev_md).group(1)\n"
+            "t = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'candidate'], capture_output=True, text=True)\n"
+            "payload = {\n"
+            f"  'schema': {REVIEW_SCHEMA!r}, 'verdict': 'ACCEPT',\n"
+            "  'target': {'kind': 'commit', 'commit': commit},\n"
+            "  'requirements': [{'asked': 'two commits', 'status': 'met', 'where': 'evidence/HOST.md'}],\n"
+            "  'findings': [], 'prior': [],\n"
+            "  'runs': [{'command': 'unittest', 'ran': True, 'exit_code': t.returncode, 'summary': 'ok', 'why': ''}],\n"
+            "  'examined': ['evidence/HOST.md', 'change.patch'], 'not_examined': [],\n"
+            "}\n"
+            "ans = begin + '\\n' + json.dumps(payload) + '\\n' + end\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': ans, 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+            encoding="utf-8",
+        )
+
+        builder_seat = Seat("builder", "codex", "fake-b", "gpt", "builder", sys.executable, (str(fake_builder), "{model}", "{prompt}"), "codex-jsonl")
+        reviewer_seat = Seat("reviewer", "claude", "fake-r", "claude", "review-run", sys.executable, (str(fake_reviewer), "{model}", "{prompt}"), "claude-stream")
+        cfg = RunConfig(
+            repo=repo, direction_path=direction, builder=builder_seat, reviewer=reviewer_seat,
+            duration_seconds=60, review_limit_seconds=30, max_repairs=1, out_dir=self.root / "out_two",
+        )
+        rep = loop.run_loop(cfg, admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO())
+        self.assertTrue(rep["accepted"], rep)
+        host_md = captured_host_md.read_text(encoding="utf-8")
+        self.assertIn("- Live branch: `feat-two-commits`", host_md)
+        self.assertIn("## Commits from base to candidate (oldest first; subjects are builder-written)", host_md)
+        self.assertIn("Total commits: 2", host_md)
+        self.assertLess(host_md.index("task 1: add helper"), host_md.index("task 2: wire add"))
+
+        # Detached HEAD reports 'detached' while still listing both commits.
+        head = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "--detach", "-q", head)
+        br, commits = git_ops.git_branch_and_commits(repo, base, head)
+        self.assertEqual(br, "detached")
+        self.assertEqual([subj for _, subj in (commits or [])], ["task 1: add helper", "task 2: wire add"])
+
     def test_host_git_disables_filters_and_outdir_handles_symlinks_and_tmp(self) -> None:
         from sortie_kit import report as report_mod
 
@@ -264,6 +335,44 @@ class RealOsIntegrationTests(unittest.TestCase):
         self.assertIn(" M note.txt", status)
         _ = export.git_diff_patch(repo, base, c3)
         self.assertFalse(marker.exists(), "host git executed repo-local fsmonitor, diff.external, filter.a=b, or submodule filter")
+
+        # B1 + m2: repo-local log.showSignature + gpg.program must not run, and refs/replace must not spoof commit list.
+        from sortie_kit import git_ops
+
+        tree = _git(repo, "rev-parse", f"{c3}^{{tree}}")
+        gpg_script = self.root / "fake_gpg.sh"
+        gpg_script.write_text(f"#!/bin/sh\necho GPG > {marker}\nexit 0\n", encoding="utf-8")
+        os.chmod(gpg_script, 0o755)
+        signed_raw = (
+            f"tree {tree}\nparent {c3}\n"
+            "author T <t@localhost> 1700000000 +0000\n"
+            "committer T <t@localhost> 1700000000 +0000\n"
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\n"
+            "signed commit\n"
+        )
+        signed_sha = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=signed_raw, text=True, check=True, capture_output=True, timeout=10,
+        ).stdout.strip()
+        fake1 = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=f"tree {tree}\nparent {c3}\nauthor T <t@localhost> 1700000001 +0000\ncommitter T <t@localhost> 1700000001 +0000\n\nfake 1\n",
+            text=True, check=True, capture_output=True, timeout=10,
+        ).stdout.strip()
+        fake2 = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=f"tree {tree}\nparent {fake1}\nauthor T <t@localhost> 1700000002 +0000\ncommitter T <t@localhost> 1700000002 +0000\n\nfake 2\n",
+            text=True, check=True, capture_output=True, timeout=10,
+        ).stdout.strip()
+        _git(repo, "config", "log.showSignature", "true")
+        _git(repo, "config", "gpg.program", str(gpg_script))
+        _, commits = git_ops.git_branch_and_commits(repo, c3, signed_sha)
+        self.assertFalse(marker.exists(), "host git log executed repo-local gpg.program via log.showSignature=true")
+        self.assertEqual(commits, [(signed_sha, "signed commit")])
+        _git(repo, "replace", signed_sha, fake2)
+        _, commits_rep = git_ops.git_branch_and_commits(repo, c3, signed_sha)
+        self.assertFalse(marker.exists(), "host git log executed repo-local gpg.program after replace")
+        self.assertEqual(commits_rep, [(signed_sha, "signed commit")])
 
         # OutDir refuses direct symlink, deep symlink a/b/c/d, preserves pre-existing mode, and allows /tmp/<name>.
         victim = self.root / "victim_dir"

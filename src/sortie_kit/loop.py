@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any, Callable, Protocol, TextIO
 
-from . import agents, export, mask, report as report_mod, review, review_phase, temp_dir, usage
+from . import agents, export, git_ops, mask, report as report_mod, review, review_phase, temp_dir, usage
 from .models import REPORT_SCHEMA, Admission, LocalAdmission, Refused, RunConfig, format_duration
 from .runner import Runner, SubprocessRunner
 
@@ -22,6 +22,7 @@ class GitOps(Protocol):
     def common_dir(self, repo: Path) -> Path: ...
     def status(self, repo: Path) -> list[str]: ...
     def diff_numstat(self, repo: Path, base: str, candidate: str) -> dict[str, int]: ...
+    def branch_and_commits(self, repo: Path, base: str, candidate: str, *, timeout: float = 5.0) -> tuple[str | None, list[tuple[str, str]] | None]: ...
     def make_temp(self, repo: Path) -> Any: ...
     def stage_review(self, handle: Any, **kwargs: Any) -> dict[str, Any]: ...
 
@@ -32,6 +33,7 @@ class RealGitOps:
     def common_dir(self, repo: Path) -> Path: return export.git_common_dir(repo)
     def status(self, repo: Path) -> list[str]: return export.git_status_porcelain(repo)
     def diff_numstat(self, repo: Path, base: str, candidate: str) -> dict[str, int]: return export.git_diff_numstat(repo, base, candidate)
+    def branch_and_commits(self, repo: Path, base: str, candidate: str, *, timeout: float = 5.0) -> tuple[str | None, list[tuple[str, str]] | None]: return git_ops.git_branch_and_commits(repo, base, candidate, timeout=timeout)
     def make_temp(self, repo: Path) -> temp_dir.TempDir: return temp_dir.make_temp_dir(repo)
     def stage_review(self, handle: Any, **kwargs: Any) -> dict[str, Any]: return export.stage_review_copy(handle, **kwargs)
 

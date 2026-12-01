@@ -17,15 +17,29 @@ def _clean_review_env(tmp_path: str) -> dict[str, str]:
     return env
 
 
-def _host_md(base: str, candidate: str, dirty: list[str], diff_stats: dict[str, int], mode: str) -> str:
+def _host_md(
+    base: str, candidate: str, dirty: list[str], diff_stats: dict[str, int], mode: str,
+    branch: str | None = None, commits: list[tuple[str, str]] | None = None,
+) -> str:
     wt = "clean" if not dirty else f"dirty ({len(dirty)} path(s))"
+    branch_val = f"`{mask.mask_line(branch, max_len=200)}`" if branch else "unavailable"
     lines = [
         "# Host Repository Facts", "",
         f"- Base commit: `{base}`", f"- Candidate commit: `{candidate}`",
+        f"- Live branch: {branch_val}",
         f"- Review mode: `{mode}`", f"- Live working tree after builder turn: {wt}",
         f"- Diff summary: +{diff_stats.get('lines_added', 0)}/-{diff_stats.get('lines_deleted', 0)} "
         f"lines across {diff_stats.get('files_touched', 0)} file(s)", "",
+        "## Commits from base to candidate (oldest first; subjects are builder-written)",
     ]
+    if commits is None:
+        lines.append("Commit list unavailable.")
+    else:
+        lines.append(f"Total commits: {len(commits)}")
+        lines.extend(f"- `{sha[:12]}` {mask.mask_line(subj, max_len=200)}" for sha, subj in commits[:32])
+        if len(commits) > 32:
+            lines.append(f"- ... ({len(commits) - 32} more commit(s) not listed)")
+    lines.append("")
     if dirty:
         lines.append("## Uncommitted / Untracked Paths in Live Repo (Not Exported)")
         lines.extend(f"- `{mask.mask_line(item, max_len=200)}`" for item in dirty[:32])
@@ -130,6 +144,7 @@ def run_review_phase(
     reviewer_usages: list[dict[str, Any]], add_review_seconds: Callable[[float], None],
 ) -> str | None:
     """Stage candidate commit, run optional setup_cmd and reviewer, attach review record, and clean up scratch."""
+    branch, commits = git.branch_and_commits(repo, base_head, head_cur, timeout=mb) if (mb := min(5.0, _remaining() - MIN_PHASE_BUDGET_SECONDS)) > 0 else (None, None)
     stage_budget = _remaining()
     if stage_budget < MIN_PHASE_BUDGET_SECONDS:
         rnd_record["review"] = _empty_review("total budget exhausted before review")
@@ -141,7 +156,7 @@ def run_review_phase(
         commit=head_cur, nonce=nonce, executable=executable_review,
         prior_findings=prior_findings, review_limit_seconds=min(float(config.review_limit_seconds), stage_budget),
     )
-    host_md = _host_md(base_head, head_cur, dirty_paths, diff_stats, config.reviewer.mode)
+    host_md = _host_md(base_head, head_cur, dirty_paths, diff_stats, config.reviewer.mode, branch=branch, commits=commits)
     claim_text = _mask_multiline(b_unwrapped.answer or "")
 
     scratch: Any = None

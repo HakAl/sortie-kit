@@ -124,6 +124,8 @@ class ReviewContractTests(unittest.TestCase):
         self.assertIn("Contract and impact first", prompt)
         self.assertIn("explicitly requested deliverable", prompt)
         self.assertIn("incidental procedural reminders", prompt)
+        self.assertIn("live branch", prompt)
+        self.assertIn("commit list from base to candidate", prompt)
         self.assertIn("candidate/", prompt)
         self.assertIn("10m 0s", prompt)
         self.assertIn("===BEGIN-SORTIE-REVIEW-deadbeef===", prompt)

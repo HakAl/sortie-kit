@@ -91,6 +91,9 @@ class FakeGitOps:
     def diff_numstat(self, repo: Path, base: str, candidate: str) -> dict[str, int]:
         return {"files_touched": 1, "lines_added": 10, "lines_deleted": 2}
 
+    def branch_and_commits(self, repo: Path, base: str, candidate: str, *, timeout: float = 5.0) -> tuple[str | None, list[tuple[str, str]] | None]:
+        return None, None
+
     def make_temp(self, repo: Path) -> FakeTemp:
         t = FakeTemp(
             f"/tmp/sortie-fake-{len(self.temps)}",
@@ -988,3 +991,184 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn("# sortie-kit Report: NOT ACCEPTED (unverified: the reviewer could run nothing)\n", md2)
         self.assertIn("Resolved prior findings in final round: `F1`", md2)
         self.assertIn("sandbox blocked runner", md2)
+
+    def test_host_md_branch_commits_masking_cap_and_unavailable(self) -> None:
+        from sortie_kit import git_ops, review_phase
+        from sortie_kit.models import Refused
+
+        stats = {"files_touched": 1, "lines_added": 5, "lines_deleted": 1}
+
+        # Zero commits + detached HEAD.
+        md0 = review_phase._host_md(BASE, C1, [], stats, "review-run", branch="detached", commits=[])
+        self.assertIn("- Live branch: `detached`", md0)
+        self.assertIn("## Commits from base to candidate (oldest first; subjects are builder-written)", md0)
+        self.assertIn("Total commits: 0", md0)
+
+        # Two commits oldest-first + named branch + secret masking on subject and branch.
+        two = [
+            (C1, "first task: add parser"),
+            (C2, "second task Authorization: Bearer A1b2C3d4E5f6G7h8J9k0"),
+        ]
+        md2 = review_phase._host_md(
+            BASE, C2, [], stats, "review-run",
+            branch="feat/Authorization: Bearer Z9y8X7w6V5u4T3s2R1q0",
+            commits=two,
+        )
+        self.assertIn("Total commits: 2", md2)
+        self.assertLess(md2.index(f"- `{C1[:12]}` first task: add parser"), md2.index(f"- `{C2[:12]}` second task"))
+        self.assertNotIn("A1b2C3d4E5f6G7h8J9k0", md2)
+        self.assertNotIn("Z9y8X7w6V5u4T3s2R1q0", md2)
+        self.assertIn(mask.LEFT_OUT, md2)
+
+        # 40 commits -> true total 40, first 32 listed, remainder note for 8.
+        forty = [(f"{i:040x}", f"commit {i}") for i in range(40)]
+        md40 = review_phase._host_md(BASE, forty[-1][0], [], stats, "review-run", branch="main", commits=forty)
+        self.assertIn("- Live branch: `main`", md40)
+        self.assertIn("Total commits: 40", md40)
+        self.assertIn(f"- `{forty[0][0][:12]}` commit 0", md40)
+        self.assertIn(f"- `{forty[31][0][:12]}` commit 31", md40)
+        self.assertNotIn("commit 32", md40)
+        self.assertIn("- ... (8 more commit(s) not listed)", md40)
+
+        # Helper failure returns None and renders unavailable lines without raising.
+        orig_git_run = git_ops.git_run
+        orig_run_cmd = git_ops.run_command
+        orig_mono = git_ops.time.monotonic
+        try:
+            def _fail_all(repo, args, **kw):
+                raise Refused("git failed")
+            git_ops.git_run = _fail_all  # type: ignore[assignment]
+            b_fail, c_fail = git_ops.git_branch_and_commits(self.repo, BASE, C2)
+            self.assertEqual((b_fail, c_fail), (None, None))
+            md_unav = review_phase._host_md(BASE, C2, [], stats, "review-run", branch=b_fail, commits=c_fail)
+            self.assertIn("- Live branch: unavailable", md_unav)
+            self.assertIn("Commit list unavailable.", md_unav)
+
+            # Partial failure: branch fails while commit list succeeds.
+            def _fail_branch(repo, args, **kw):
+                if args[0] == "branch":
+                    raise Refused("branch failed")
+                return f"{C1}\x1ffirst\x00{C2}\x1fsecond\x00".encode("utf-8"), False
+            git_ops.git_run = _fail_branch  # type: ignore[assignment]
+            b_part, c_part = git_ops.git_branch_and_commits(self.repo, BASE, C2)
+            self.assertIsNone(b_part)
+            self.assertEqual(c_part, [(C1, "first"), (C2, "second")])
+
+            # Partial failure: commit list fails while branch succeeds.
+            def _fail_log(repo, args, **kw):
+                if args[0] == "branch":
+                    return b"feat/ok\n", False
+                raise Refused("log failed")
+            git_ops.git_run = _fail_log  # type: ignore[assignment]
+            self.assertEqual(git_ops.git_branch_and_commits(self.repo, BASE, C2), ("feat/ok", None))
+
+            # Malformed or unterminated commit output fails closed to None (never partial list); empty output is [].
+            for bad_raw in (
+                f"{C1}\x1fok\x00missing-sep\x00".encode("utf-8"),
+                f"{C1}\x1fok\x00notasha\x1fbad\x00".encode("utf-8"),
+                f"{C1}\x1fok".encode("utf-8"),
+                b"\x00",
+                f"{C1}\x1fok\x00\x00".encode("utf-8"),
+            ):
+                def _bad_log(repo, args, _raw=bad_raw, **kw):
+                    return (b"main\n", False) if args[0] == "branch" else (_raw, False)
+                git_ops.git_run = _bad_log  # type: ignore[assignment]
+                self.assertEqual(git_ops.git_branch_and_commits(self.repo, BASE, C2), ("main", None))
+
+            git_ops.git_run = lambda repo, args, **kw: (b"main\n", False) if args[0] == "branch" else (b"", False)  # type: ignore[assignment]
+            self.assertEqual(git_ops.git_branch_and_commits(self.repo, BASE, C2), ("main", []))
+
+            # Invalid input SHAs skip git log while still returning branch.
+            seen_cmds: list[str] = []
+            def _track_cmds(repo, args, **kw):
+                seen_cmds.append(args[0])
+                return b"main\n", False
+            git_ops.git_run = _track_cmds  # type: ignore[assignment]
+            self.assertEqual(git_ops.git_branch_and_commits(self.repo, "HEAD", C2), ("main", None))
+            self.assertEqual(seen_cmds, ["branch"])
+
+            # Shared deadline forwards remaining timeout to second call and skips second call when exhausted.
+            now = [100.0]
+            git_ops.time.monotonic = lambda: now[0]  # type: ignore[assignment]
+            timeouts: list[tuple[str, float]] = []
+            def _slow_branch(repo, args, **kw):
+                timeouts.append((args[0], kw["timeout"]))
+                if args[0] == "branch":
+                    now[0] += 1.5
+                    return b"main\n", False
+                return f"{C1}\x1fok\x00".encode("utf-8"), False
+            git_ops.git_run = _slow_branch  # type: ignore[assignment]
+            b_ok, c_ok = git_ops.git_branch_and_commits(self.repo, BASE, C1, timeout=4.0)
+            self.assertEqual((b_ok, c_ok), ("main", [(C1, "ok")]))
+            self.assertEqual(timeouts, [("branch", 4.0), ("log", 2.5)])
+
+            timeouts.clear()
+            def _exhaust_branch(repo, args, **kw):
+                timeouts.append((args[0], kw["timeout"]))
+                now[0] += 4.5
+                return b"main\n", False
+            git_ops.git_run = _exhaust_branch  # type: ignore[assignment]
+            self.assertEqual(git_ops.git_branch_and_commits(self.repo, BASE, C1, timeout=4.0), ("main", None))
+            self.assertEqual(timeouts, [("branch", 4.0)])
+
+            timeouts.clear()
+            self.assertEqual(git_ops.git_branch_and_commits(self.repo, BASE, C1, timeout=0.0), (None, None))
+            self.assertEqual(timeouts, [])
+
+            # Truncated git log output fails closed via real git_run -> commits is None.
+            git_ops.git_run = orig_git_run  # type: ignore[assignment]
+            git_ops.time.monotonic = orig_mono  # type: ignore[assignment]
+            def _trunc_run_cmd(argv, **kw):
+                if "branch" in argv:
+                    return ExecResult(0, False, 0.01, b"main\n", b"")
+                return ExecResult(0, False, 0.01, f"{C1}\x1fok\x00".encode("utf-8"), b"", stdout_truncated=True)
+            git_ops.run_command = _trunc_run_cmd  # type: ignore[assignment]
+            self.assertEqual(git_ops.git_branch_and_commits(self.repo, BASE, C1), ("main", None))
+        finally:
+            git_ops.git_run = orig_git_run  # type: ignore[assignment]
+            git_ops.run_command = orig_run_cmd  # type: ignore[assignment]
+            git_ops.time.monotonic = orig_mono  # type: ignore[assignment]
+
+    def test_review_phase_preserves_budget_around_host_metadata(self) -> None:
+        # Tight budget (6.0s left before review, MIN_PHASE_BUDGET_SECONDS=5.0): metadata gets at most 1.0s,
+        # stage_review gets refreshed remaining budget (5.0s), and review still succeeds instead of budget_exhausted.
+        class _BudgetGit(FakeGitOps):
+            def __init__(self, heads: list[str], clock: FakeClock, spend: float) -> None:
+                super().__init__(heads)
+                self._clock = clock
+                self._spend = spend
+                self.meta_timeouts: list[float] = []
+
+            def branch_and_commits(self, repo: Path, base: str, candidate: str, *, timeout: float = 5.0):
+                self.meta_timeouts.append(timeout)
+                self._clock.advance(min(self._spend, timeout))
+                return None, None
+
+        clock = FakeClock()
+        nonces = iter(["runidb1", "n-budget-1"])
+        git = _BudgetGit([BASE, C1, C1], clock=clock, spend=1.0)
+        # duration_seconds=60, CLEANUP_RESERVE=2 -> 58s usable; builder takes 52s -> 6.0s left before review.
+        cfg = self._config(out_dir=self.root / "out-budget-1", duration_seconds=60, review_limit_seconds=60)
+        runner = FakeRunner([
+            ExecResult(0, False, 52.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 1.0, _claude_stdout(_review_payload(C1, "n-budget-1", verdict="ACCEPT")), b""),
+        ], clock=clock)
+        res = loop.run_loop(cfg, runner=runner, git_ops=git, admission=LocalAdmission(stream=io.StringIO()), clock=clock, nonce_fn=lambda: next(nonces))
+        self.assertTrue(res["accepted"])
+        self.assertEqual(git.meta_timeouts, [1.0])
+        self.assertAlmostEqual(git.staged_calls[0]["seconds"], 5.0, places=3)
+        self.assertIn("- Live branch: unavailable", git.staged_calls[0]["host_md_text"])
+
+        # Zero surplus above MIN_PHASE_BUDGET_SECONDS (5.0s left): metadata query is skipped completely.
+        clock2 = FakeClock()
+        nonces2 = iter(["runidb2", "n-budget-2"])
+        git2 = _BudgetGit([BASE, C1, C1], clock=clock2, spend=1.0)
+        cfg2 = self._config(out_dir=self.root / "out-budget-2", duration_seconds=60, review_limit_seconds=60)
+        runner2 = FakeRunner([
+            ExecResult(0, False, 53.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 1.0, _claude_stdout(_review_payload(C1, "n-budget-2", verdict="ACCEPT")), b""),
+        ], clock=clock2)
+        res2 = loop.run_loop(cfg2, runner=runner2, git_ops=git2, admission=LocalAdmission(stream=io.StringIO()), clock=clock2, nonce_fn=lambda: next(nonces2))
+        self.assertTrue(res2["accepted"])
+        self.assertEqual(git2.meta_timeouts, [])
+        self.assertAlmostEqual(git2.staged_calls[0]["seconds"], 5.0, places=3)

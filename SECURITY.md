@@ -15,8 +15,12 @@ developer's own OS account in a local Git repository:
   `codex --sandbox workspace-write`). Host-side `HEAD` and `git status` checks
   are mutation detection, not OS-level containment.
 - **Host Git hardening:** Host Git queries explicitly neutralize repo-local
-  `core.fsmonitor`, `core.hooksPath`, `diff.external`, `textconv`, and
-  `filter.<name>.*` clean/smudge/process commands.
+  `core.fsmonitor`, `core.hooksPath`, `diff.external`, `textconv`,
+  `log.showSignature`, replace refs (`GIT_NO_REPLACE_OBJECTS=1`), and
+  `filter.<name>.*` clean/smudge/process commands. Because host Git reads real
+  objects and ignores replace refs, on a repository with content-changing
+  replace refs the host's diff and status can differ from what a replace-aware
+  Git shows.
 - **Private raw logs vs masked outputs:** `report.json`, `report.md`, repair
   prompts, `evidence/builder-claim.md`, admission banners, and CLI refusals
   pass through shape-based secret masking (`mask.py`). Raw `.stdout.log` and

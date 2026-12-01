@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import time
 
 from .models import Refused
 from .runner import run_command
@@ -16,6 +17,7 @@ SAFE_GIT_PAIRS: tuple[tuple[str, str], ...] = (
     ("core.hooksPath", "/dev/null"),
     ("diff.external", ""),
     ("core.autocrlf", "false"),
+    ("log.showSignature", "false"),
 )
 
 
@@ -23,7 +25,7 @@ def git_env(extra_pairs: tuple[tuple[str, str], ...] = ()) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     pairs = SAFE_GIT_PAIRS + extra_pairs
     env.update(
-        GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
+        GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1",
         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_COUNT=str(len(pairs)),
     )
     for idx, (key, val) in enumerate(pairs):
@@ -137,3 +139,26 @@ def git_diff_numstat(repo: Path, base: str, candidate: str) -> dict[str, int]:
         if parts[1].isdigit():
             deleted += int(parts[1])
     return {"files_touched": files, "lines_added": added, "lines_deleted": deleted}
+
+
+def git_branch_and_commits(
+    repo: Path, base: str, candidate: str, *, timeout: float = 5.0,
+) -> tuple[str | None, list[tuple[str, str]] | None]:
+    deadline = time.monotonic() + timeout
+    branch: str | None = None
+    commits: list[tuple[str, str]] | None = None
+    if (rem := deadline - time.monotonic()) > 0:
+        try:
+            raw_b, _ = git_run(repo, ["branch", "--show-current"], timeout=rem)
+            branch = raw_b.decode("utf-8", "replace").rstrip("\r\n") or "detached"
+        except Refused:
+            pass
+    if (rem := deadline - time.monotonic()) > 0 and COMMIT_RE.fullmatch(base) and COMMIT_RE.fullmatch(candidate):
+        try:
+            raw_c, _ = git_run(repo, ["log", "--reverse", "--format=%H%x1f%s", "-z", f"{base}..{candidate}"], timeout=rem)
+            parsed = [r.decode("utf-8", "replace").partition("\x1f") for r in (raw_c.removesuffix(b"\x00").split(b"\x00") if raw_c else [])]
+            if (not raw_c or raw_c.endswith(b"\x00")) and all(sep and COMMIT_RE.fullmatch(sha) for sha, sep, _ in parsed):
+                commits = [(sha, subj) for sha, _, subj in parsed]
+        except Refused:
+            pass
+    return branch, commits
