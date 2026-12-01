@@ -80,6 +80,8 @@
     "--strict-mcp-config",
     "--model",
     "{model}",
+    "--effort",
+    "xhigh",
     "{prompt}"
   ],
   "review_model": "claude-sonnet-5-5",
@@ -116,6 +118,8 @@
     "--strict-mcp-config",
     "--model",
     "{model}",
+    "--effort",
+    "xhigh",
     "{prompt}"
   ],
   "review_run_output": "claude-stream"

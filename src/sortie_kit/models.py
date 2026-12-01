@@ -54,6 +54,14 @@ def parse_duration(value: str | int) -> int:
     return seconds
 
 
+def validate_test_cmd(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if "`" in value or len(f"{value}x".splitlines()) > 1:
+        raise Refused("--test-cmd must be a single line without newlines or backticks")
+    return value if value.strip() else None
+
+
 def format_duration(seconds: float) -> str:
     """Format elapsed seconds compactly for summaries."""
     whole = max(0, int(round(seconds)))
@@ -126,6 +134,7 @@ class RunConfig:
     review_limit_seconds: int = 600
     max_repairs: int = 2
     setup_cmd: str | None = None
+    test_cmd: str | None = None
     out_dir: Path | None = None
     dry_run: bool = False
     same_family_review: bool = False
@@ -164,14 +173,20 @@ class LocalAdmission:
         ]
         if config.same_family_review:
             lines.append("  warning:   same-family review (builder and reviewer share model family)")
-        if config.reviewer.mode == "review-run":
+        is_exec = config.reviewer.mode == "review-run"
+        if is_exec:
             lines.append("  isolation: reviewer runs inside a disposable scratch copy under its CLI sandbox")
         setup_masked = mask_line(config.setup_cmd) if config.setup_cmd else None
         if setup_masked:
-            lines.append(f"  setup_cmd: /bin/sh -c {shlex.quote(setup_masked)} (runs on host in candidate/)")
+            lines.append(f"  setup_cmd: /bin/sh -c {shlex.quote(setup_masked)} ({'runs on host in candidate/' if is_exec else 'ignored in read-only review'})")
+        test_masked = mask_line(config.test_cmd) if config.test_cmd and config.test_cmd.strip() else None
+        if test_masked:
+            lines.append(f"  test_cmd:  {test_masked} ({'stated in REVIEW.md; not run by host' if is_exec else 'ignored in read-only review'})")
         self.stream.write("\n".join(lines) + "\n")
         self.stream.flush()
         out = {"kind": "local-unsigned", "builder_cmd": b_cmd, "reviewer_cmd": r_cmd}
-        if setup_masked:
+        if setup_masked and is_exec:
             out["setup_cmd"] = setup_masked
+        if test_masked and is_exec:
+            out["test_cmd"] = test_masked
         return out

@@ -32,7 +32,16 @@ python3 -m venv .venv
   --max-repairs 2
 ```
 
-Because the exported review tree has no `.git` directory, any `--setup-cmd` whose tool reads the project version from Git must supply it explicitly (for example `COMPOSER_ROOT_VERSION` or `SETUPTOOLS_SCM_PRETEND_VERSION`).
+Executable review judges best when the project's tests can run inside `candidate/`. Because `candidate/` is an export of committed files without untracked directories such as `.venv` or `node_modules` (and without `.git`), use `--setup-cmd` to prepare it and `--test-cmd` to tell the reviewer how to run the tests (the host states `--test-cmd` in `REVIEW.md` and does not run it). `--test-cmd` is written into `REVIEW.md` verbatim, unmasked, and sent to the reviewer model (it is masked only in the printed admission summary and in `report.json`), so do not put secrets in it. Because the reviewer runs the command inside its own sandbox, pass a command that works there (offline, with no writes outside the review directory); `sortie-kit` does not check that it does:
+
+```sh
+.venv/bin/sortie run /path/to/repo direction.md \
+  --builder codex:gpt-6.1-sol \
+  --setup-cmd 'ln -s /path/to/prepared/.venv .venv' \
+  --test-cmd '.venv/bin/pytest -q'
+```
+
+Any `--setup-cmd` whose tool reads the project version from Git must supply it explicitly (for example `COMPOSER_ROOT_VERSION` or `SETUPTOOLS_SCM_PRETEND_VERSION`).
 
 Exit codes:
 - `0`: candidate commit accepted (or `--dry-run` / `doctor` / `report` succeeded)

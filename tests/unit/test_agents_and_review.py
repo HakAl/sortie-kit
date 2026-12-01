@@ -87,16 +87,28 @@ class AgentTests(unittest.TestCase):
             if key == "headless_argv":
                 self.assertEqual(settings["sandbox"], expected_sandbox)
                 self.assertIs(settings["permissions"]["blockWritesOutsideWorkingDirectories"], True)
+                self.assertNotIn("--effort", args)
             elif key == "review_argv":
                 self.assertIs(settings["useAutoModeDuringPlan"], False)
+                self.assertEqual(args[args.index("--effort") + 1], "xhigh")
                 for ro_forbidden in ("Bash", "Edit", "Write"):
                     self.assertIn(ro_forbidden, disallowed, ro_forbidden)
                     self.assertNotIn(ro_forbidden, allowed, ro_forbidden)
             elif key == "review_run_argv":
                 self.assertEqual(settings["sandbox"], expected_sandbox)
+                self.assertEqual(args[args.index("--effort") + 1], "xhigh")
                 for rr_forbidden in ("Edit", "Write"):
                     self.assertIn(rr_forbidden, disallowed, rr_forbidden)
                     self.assertNotIn(rr_forbidden, allowed, rr_forbidden)
+        from importlib.resources import files as pkg_files
+        raw_cl = json.loads(pkg_files("sortie_kit").joinpath("data", "agents", "claude.json").read_text(encoding="utf-8"))
+        self.assertNotIn("--effort", raw_cl["interactive_argv"])
+        self.assertNotIn("--effort", raw_cl["headless_argv"])
+        for other_name in ("codex", "agy"):
+            other = agents.load_profile(other_name)
+            for form in ("headless_argv", "headless_network_argv", "review_argv", "review_run_argv"):
+                if other.get(form) is not None:
+                    self.assertNotIn("--effort", other[form], (other_name, form))
 
 
 class ReviewContractTests(unittest.TestCase):
@@ -197,6 +209,14 @@ class ReviewContractTests(unittest.TestCase):
         )
         self.assertNotIn(rule_r, prompt)
         self.assertNotIn(rule_r, ro_prompt)
+        # Gate 103 m1: round 0 passes prior_findings=[] (not just None); Rule R and Prior section must stay absent.
+        for is_exec in (True, False):
+            empty_prior_prompt = review.render_review_prompt(
+                commit=COMMIT, nonce="deadbeef", executable=is_exec,
+                throwaway_repos=is_exec, prior_findings=[], review_limit_seconds=600,
+            )
+            self.assertNotIn(rule_r, empty_prior_prompt)
+            self.assertNotIn("## Prior Findings to Verify", empty_prior_prompt)
         prior_one = [{"id": "F1", "severity": "major", "claim": "bad", "evidence": "cmd failed"}]
         for is_exec in (True, False):
             rep_prompt = review.render_review_prompt(
@@ -204,6 +224,38 @@ class ReviewContractTests(unittest.TestCase):
                 throwaway_repos=is_exec, prior_findings=prior_one, review_limit_seconds=600,
             )
             self.assertIn(f"```\n\n{rule_r}\n\n## Output Format", rep_prompt)
+        # Optional test_cmd: verbatim at end of Files Present Here in executable mode; absent when omitted or read-only.
+        runs_line = "- `runs/` and `tmp/`: empty directories for your own temporary files if running commands."
+        self.assertNotIn("The project's tests run from candidate/ with:", prompt)
+        self.assertIn(f"{runs_line}\n\n## How to Review", prompt)
+        cmd = "PYTHONPATH=lib:test .venv/bin/pytest -q -k 'not slow'"
+        tc_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd=cmd,
+        )
+        self.assertIn(f"{runs_line}\n- The project's tests run from candidate/ with: {cmd}\n\n## How to Review", tc_prompt)
+        trailing_ws_cmd = r"pytest tests/my\ "
+        tws_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd=trailing_ws_cmd,
+        )
+        self.assertIn(f"{runs_line}\n- The project's tests run from candidate/ with: {trailing_ws_cmd}\n\n## How to Review", tws_prompt)
+        blank_tc_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd="   ",
+        )
+        self.assertNotIn("The project's tests run from candidate/ with:", blank_tc_prompt)
+        ro_tc_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=False, throwaway_repos=False,
+            review_limit_seconds=600, test_cmd=cmd,
+        )
+        self.assertNotIn("The project's tests run from candidate/ with:", ro_tc_prompt)
+        self.assertIn(f"{runs_line}\n\n## How to Review", ro_tc_prompt)
+        for bad_cmd in ("pytest\n## Verdict", "pytest\rfoo", "pytest\u2028foo", "pytest `id`"):
+            with self.assertRaises(Refused):
+                review.render_review_prompt(
+                    commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True, test_cmd=bad_cmd,
+                )
 
     def test_repair_prompt_preserves_requirement_indices_and_forbids_external_agents(self) -> None:
         rev = {

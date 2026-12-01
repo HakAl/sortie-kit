@@ -1265,3 +1265,147 @@ class LoopAndCliTests(unittest.TestCase):
             self.assertFalse((scratch_b / "repos").exists())
         finally:
             git_ops.git_run = orig_git_run  # type: ignore[assignment]
+
+    def test_cli_test_cmd_reaches_prompt_admission_report_refresh_and_refuses_bad_input(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import os
+
+        which = lambda exe: f"/usr/bin/{exe}" if exe in ("codex", "claude") else None
+
+        # 1. Refusal at CLI parsing for newline, CR, Unicode line separator, and backtick (no git/runner calls).
+        for bad in ("pytest\nnext", "pytest\rnext", "pytest\u2028next", "pytest `id`"):
+            git_bad = FakeGitOps([BASE])
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = cli.main(
+                    ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--test-cmd", bad],
+                    which=which, git_ops=git_bad,
+                )
+            self.assertEqual(rc, 2, repr(bad))
+            self.assertIn("sortie: refused:", err_buf.getvalue())
+            self.assertIn("--test-cmd", err_buf.getvalue())
+            self.assertEqual(git_bad.staged_calls, [])
+
+        # 2. End-to-end CLI -> RunConfig -> LocalAdmission (masked) -> REVIEW.md (initial + post-setup refresh) -> report.json.
+        class _FdTemp(FakeTemp):
+            def __init__(self, path: str) -> None:
+                super().__init__(path)
+                self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+
+            def remove(self, seconds: float = 10.0) -> bool:
+                if self.fd is not None:
+                    os.close(self.fd)
+                    self.fd = None
+                return super().remove(seconds=seconds)
+
+        class _FdGit(FakeGitOps):
+            def __init__(self, heads: list[str], stage_root: Path) -> None:
+                super().__init__(heads)
+                self.stage_root = stage_root
+
+            def make_temp(self, repo: Path) -> _FdTemp:
+                d = self.stage_root / f"stage-{len(self.temps)}"
+                d.mkdir()
+                t = _FdTemp(str(d))
+                self.temps.append(t)
+                return t
+
+        stage_root = self.root / "stages"
+        stage_root.mkdir()
+        out_dir = self.root / "out-test-cmd"
+        cmd_with_secret = ".venv/bin/pytest -q --token plainsecret99"
+        expected_line = f"- The project's tests run from candidate/ with: {cmd_with_secret}"
+
+        class _AcceptRunner(FakeRunner):
+            def __init__(self, git_ref: _FdGit) -> None:
+                super().__init__([])
+                self.git_ref = git_ref
+                self.refreshed_review_md: str | None = None
+
+            def run(self, argv: list[str], *, cwd: Path, timeout_seconds: float, env=None) -> ExecResult:
+                self.calls.append({"argv": argv, "cwd": cwd, "timeout": timeout_seconds, "env": env})
+                if argv[0] == "/usr/bin/codex":
+                    return ExecResult(0, False, 5.0, _codex_stdout("built"), b"")
+                if argv[:2] == ["/bin/sh", "-c"]:
+                    return ExecResult(0, False, 1.0, b"setup ok", b"")
+                # Reviewer invocation: read refreshed REVIEW.md from scratch dir and extract nonce.
+                review_md_path = cwd / "REVIEW.md"
+                self.refreshed_review_md = review_md_path.read_text(encoding="utf-8")
+                nonce = self.refreshed_review_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                return ExecResult(0, False, 2.0, _claude_stdout(_review_payload(C1, nonce, verdict="ACCEPT")), b"")
+
+        git_ok = _FdGit([BASE, C1, C1], stage_root)
+        runner_ok = _AcceptRunner(git_ok)
+        admit_buf = io.StringIO()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = cli.main(
+                [
+                    "run", str(self.repo), str(self.direction),
+                    "--builder", "codex:gpt-6.1-sol",
+                    "--setup-cmd", "ln -s /prepared/.venv .venv",
+                    "--test-cmd", cmd_with_secret,
+                    "--out", str(out_dir),
+                ],
+                which=which, runner=runner_ok, git_ops=git_ok, admission=LocalAdmission(stream=admit_buf),
+            )
+        self.assertEqual(rc, 0)
+        # Host ran builder, setup_cmd, and reviewer (3 calls) - never ran test_cmd itself.
+        self.assertEqual(len(runner_ok.calls), 3)
+        self.assertEqual(runner_ok.calls[1]["argv"], ["/bin/sh", "-c", "ln -s /prepared/.venv .venv"])
+        self.assertIn("--effort", runner_ok.calls[2]["argv"])
+        self.assertEqual(runner_ok.calls[2]["argv"][runner_ok.calls[2]["argv"].index("--effort") + 1], "xhigh")
+        # Both initial staged REVIEW.md and post-setup refreshed REVIEW.md carry the verbatim test-cmd line.
+        self.assertIn(expected_line, git_ok.staged_calls[0]["review_md_text"])
+        self.assertIsNotNone(runner_ok.refreshed_review_md)
+        self.assertIn(expected_line, runner_ok.refreshed_review_md or "")
+        # Admission output and report.json record masked setup_cmd/test_cmd and state accurately what runs.
+        admit_text = admit_buf.getvalue()
+        setup_lines_exec = [ln for ln in admit_text.splitlines() if ln.strip().startswith("setup_cmd:")]
+        self.assertEqual(len(setup_lines_exec), 1)
+        self.assertIn("runs on host in candidate/", setup_lines_exec[0])
+        self.assertNotIn("ignored in read-only review", setup_lines_exec[0])
+        self.assertIn("test_cmd:", admit_text)
+        self.assertIn("stated in REVIEW.md; not run by host", admit_text)
+        self.assertNotIn("plainsecret99", admit_text)
+        self.assertIn("--effort xhigh", admit_text)
+        rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["admission"].get("setup_cmd"), "ln -s /prepared/.venv .venv")
+        self.assertIn("test_cmd", rep["admission"])
+        self.assertNotIn("plainsecret99", rep["admission"]["test_cmd"])
+        self.assertIn(mask.LEFT_OUT, rep["admission"]["test_cmd"])
+        self.assertIn("--effort", rep["reviewer"]["argv_template"])
+        self.assertEqual(
+            rep["reviewer"]["argv_template"][rep["reviewer"]["argv_template"].index("--effort") + 1],
+            "xhigh",
+        )
+
+        # 3. Read-only mode: --setup-cmd and --test-cmd are ignored in admission/report and omitted from REVIEW.md.
+        admit_ro = io.StringIO()
+        git_ro = FakeGitOps([BASE])
+        rc_ro = cli.main(
+            [
+                "run", str(self.repo), str(self.direction),
+                "--builder", "codex:gpt-6.1-sol", "--reviewer-reads",
+                "--setup-cmd", "ln -s /prepared/.venv .venv",
+                "--test-cmd", ".venv/bin/pytest -q", "--dry-run",
+            ],
+            which=which, git_ops=git_ro, admission=LocalAdmission(stream=admit_ro),
+        )
+        self.assertEqual(rc_ro, 0)
+        admit_ro_text = admit_ro.getvalue()
+        setup_lines_ro = [ln for ln in admit_ro_text.splitlines() if ln.strip().startswith("setup_cmd:")]
+        test_lines_ro = [ln for ln in admit_ro_text.splitlines() if ln.strip().startswith("test_cmd:")]
+        self.assertEqual(len(setup_lines_ro), 1)
+        self.assertIn("ignored in read-only review", setup_lines_ro[0])
+        self.assertNotIn("runs on host", setup_lines_ro[0])
+        self.assertEqual(len(test_lines_ro), 1)
+        self.assertIn("ignored in read-only review", test_lines_ro[0])
+        self.assertNotIn("stated in REVIEW.md", test_lines_ro[0])
+        self.assertIn("--effort xhigh", admit_ro_text)
+        ro_seat = Seat("reviewer", "claude", "claude-sonnet-5-5", "claude", "review-read", "/usr/bin/claude", ("--effort", "xhigh", "{prompt}"), "claude-stream")
+        admit_rec_ro = LocalAdmission(stream=io.StringIO()).authorize(
+            self._config(reviewer=ro_seat, setup_cmd="ln -s /prepared/.venv .venv", test_cmd=".venv/bin/pytest -q")
+        )
+        self.assertNotIn("setup_cmd", admit_rec_ro)
+        self.assertNotIn("test_cmd", admit_rec_ro)

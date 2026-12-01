@@ -9,7 +9,7 @@ import sys
 from typing import Callable
 
 from . import __version__, agents, loop, mask
-from .models import Refused, RunConfig, parse_duration
+from .models import Refused, RunConfig, parse_duration, validate_test_cmd
 
 
 def _parse_family_overrides(items: list[str]) -> dict[str, str]:
@@ -45,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--allow-same-family", action="store_true", help="Allow reviewer from the same model family as builder")
     run_p.add_argument("--family", action="append", default=[], help="Model family override: builder=FAM or reviewer=FAM")
     run_p.add_argument("--setup-cmd", default=None, help="Optional shell command to prepare candidate/ before executable review")
+    run_p.add_argument("--test-cmd", default=None, help="Optional test command stated in executable REVIEW.md (not run by host)")
     run_p.add_argument("--out", type=Path, default=None, help="Output directory for logs and reports")
     run_p.add_argument("--dry-run", action="store_true", help="Validate seats and print exact commands without running")
 
@@ -101,6 +102,7 @@ def _cmd_run(
     families = _parse_family_overrides(args.family)
     duration_s = parse_duration(args.duration)
     review_limit_s = parse_duration(args.review_limit)
+    test_cmd = validate_test_cmd(args.test_cmd)
     executable_review = not args.reviewer_reads
 
     builder = agents.resolve_builder(
@@ -115,7 +117,7 @@ def _cmd_run(
     config = RunConfig(
         repo=args.repo, direction_path=args.direction, builder=builder, reviewer=reviewer,
         duration_seconds=duration_s, review_limit_seconds=review_limit_s,
-        max_repairs=args.max_repairs, setup_cmd=args.setup_cmd, out_dir=args.out,
+        max_repairs=args.max_repairs, setup_cmd=args.setup_cmd, test_cmd=test_cmd, out_dir=args.out,
         dry_run=bool(args.dry_run), same_family_review=same_family,
     )
     report = loop.run_loop(config, runner=runner, git_ops=git_ops, admission=admission)

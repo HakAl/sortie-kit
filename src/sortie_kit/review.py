@@ -8,7 +8,7 @@ from string import Template
 from typing import Any
 
 from .mask import mask_line
-from .models import REVIEW_SCHEMA, Refused, format_duration
+from .models import REVIEW_SCHEMA, Refused, format_duration, validate_test_cmd
 
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 FINDING_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -77,8 +77,10 @@ def render_repair_prompt(
 def render_review_prompt(
     *, commit: str, nonce: str, executable: bool, throwaway_repos: bool,
     prior_findings: list[dict[str, Any]] | None = None, review_limit_seconds: float | None = None,
+    test_cmd: str | None = None,
 ) -> str:
     begin, end = make_markers(nonce)
+    clean_test_cmd = validate_test_cmd(test_cmd)
     if executable:
         git_clause = (
             "For a check that needs a real Git repository, use `repos/r1` to `repos/r3` (empty, "
@@ -141,10 +143,12 @@ def render_review_prompt(
     else:
         prior_section = ""
 
+    test_cmd_line = f"\n- The project's tests run from candidate/ with: {clean_test_cmd}" if executable and clean_test_cmd else ""
     tmpl = Template(_load_template("review-commit.md"))
     return tmpl.safe_substitute(
         MODE_RULES=mode_rules, TIME_LIMIT=time_limit, VERIFY_STEP=verify_step,
-        UNVERIFIED_RULE=unverified_rule, PRIOR_SECTION=prior_section, BEGIN=begin, END=end, COMMIT=commit,
+        UNVERIFIED_RULE=unverified_rule, PRIOR_SECTION=prior_section, TEST_CMD_LINE=test_cmd_line,
+        BEGIN=begin, END=end, COMMIT=commit,
     )
 
 

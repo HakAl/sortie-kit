@@ -166,7 +166,7 @@ def run_review_phase(
         review_md = review.render_review_prompt(
             commit=head_cur, nonce=nonce, executable=executable_review,
             prior_findings=prior_findings, review_limit_seconds=min(float(config.review_limit_seconds), stage_budget),
-            throwaway_repos=bool(repos_ok),
+            throwaway_repos=bool(repos_ok), test_cmd=config.test_cmd,
         )
         host_md = _host_md(base_head, head_cur, dirty_paths, diff_stats, config.reviewer.mode, branch=branch, commits=commits, throwaway_repos=repos_ok)
         staged = git.stage_review(
@@ -199,7 +199,7 @@ def run_review_phase(
             if executable_review and config.setup_cmd:
                 updated_md = review.render_review_prompt(
                     commit=head_cur, nonce=nonce, executable=executable_review,
-                    prior_findings=prior_findings, review_limit_seconds=rev_budget, throwaway_repos=bool(repos_ok),
+                    prior_findings=prior_findings, review_limit_seconds=rev_budget, throwaway_repos=bool(repos_ok), test_cmd=config.test_cmd,
                 )
                 _refresh_review_md(scratch, updated_md)
             if hasattr(scratch, "unreplaced"):

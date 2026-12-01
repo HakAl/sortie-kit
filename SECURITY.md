@@ -6,9 +6,12 @@
 developer's own OS account in a local Git repository:
 
 - **Local unsigned admission:** `sortie run` prints the exact masked command
-  templates (including any `--setup-cmd`) before execution and does not require
-  cryptographic grant signing. The `Admission` interface is isolated so signing
-  can be plugged back in if needed.
+  templates (including any `--setup-cmd` or `--test-cmd`) before execution and
+  does not require cryptographic grant signing. Note that `--test-cmd` is
+  written verbatim and unmasked into `REVIEW.md` and sent to the reviewer model
+  (it is masked only in the admission summary and `report.json`), so it must
+  not contain secrets. The `Admission` interface is isolated so signing can be
+  plugged back in if needed.
 - **Reviewer sandbox reliance:** Executable review (`review-run` mode) exports
   the candidate commit via `dir_fd` into a short-path scratch copy under `/tmp`
   (plus three empty host-made `repos/r1` to `repos/r3` repositories beside

@@ -14,7 +14,7 @@ $TIME_LIMIT
 - `candidate/`: exported snapshot of the candidate commit (no `.git` directory).
 - `evidence/HOST.md`: host-recorded Git metadata (live branch, base/candidate SHAs, commit list from base to candidate with builder-written subjects, diff stats, working tree status).
 - `evidence/builder-claim.md`: optional masked tail of the builder's final output.
-- `runs/` and `tmp/`: empty directories for your own temporary files if running commands.
+- `runs/` and `tmp/`: empty directories for your own temporary files if running commands.$TEST_CMD_LINE
 
 ## How to Review
 1. Start from `brief.md`. List every explicitly requested deliverable (code, behavior, verification, or mandatory commit/history deliverable) under `requirements` with status `met`, `not_met`, `not_checked`, or `disclosed` and cite `where` you verified it. Do not add incidental procedural reminders that are unobservable in the non-git `candidate/` snapshot (such as generic "commit locally", staging commands, or "do not push" notes) to `requirements` as `not_checked`; record those under `not_examined` instead.
