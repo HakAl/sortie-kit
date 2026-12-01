@@ -29,7 +29,8 @@ direction.md -> Builder CLI (live repo, makes commit C)
 - `export.py`: `git ls-tree` + `git cat-file --batch` blob export via `dir_fd` (`O_DIRECTORY | O_NOFOLLOW`, `O_EXCL`), rejecting case-insensitive `.git` entries and escaping symlinks, with deadline-aware pipe reads and `unreplaced()` pre-launch verification.
 - `review.py`: calibrated `review-commit.md` prompt rendering (including review time-limit guidance), unique nonce marker extraction, strict `sortie.review.v1` validation, and masking of all review text fields including `runs[].command`, `runs[].summary`, and `runs[].why`.
 - `report.py`: symlink-safe `OutDir` writer (`dir_fd` + `O_NOFOLLOW`, `0700` for created dirs, `0600` for files) and compact `report.md` renderer highlighting any `not_checked` or `disclosed` requirements.
-- `loop.py`: injectable build -> review -> repair state machine writing default runs to `<git-common-dir>/sortie/runs/<run_id>` (outside the live working tree), enforcing one wall-clock deadline, surfacing progress lines, and always finalizing `report.json` + `report.md`.
+- `review_phase.py`: single-round review phase (staging, optional `--setup-cmd`, reviewer run, mutation check, evaluation, and scratch cleanup).
+- `loop.py`: injectable build -> review -> repair coordinator (preflight, builder turns, review-phase delegation, stop rules, finding carry, repair prompts) writing default runs to `<git-common-dir>/sortie/runs/<run_id>` (outside the live working tree), enforcing one wall-clock deadline, and finalizing `report.json` + `report.md`.
 - `cli.py`: `sortie run`, `sortie doctor`, and `sortie report`.
 
 ## Explicit Limits
