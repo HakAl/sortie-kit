@@ -32,7 +32,7 @@ $TIME_LIMIT
 
 ## Verdict
 - `ACCEPT`: at least one requirement is `met`, (in executable mode) at least one command ran and exited 0 (`ran: true, exit_code: 0`), no `blocker` or `major` findings remain, no requirement is `not_met`, and all prior `blocker`/`major` findings are resolved. You may `ACCEPT` with `minor` findings listed.
-- `CHANGES`: at least one `blocker` or `major` finding stands, a requirement is `not_met`, or a prior blocking finding remains unresolved.
+- `CHANGES`: at least one `blocker` or `major` finding stands, a requirement is `not_met`, or a prior blocking finding remains unresolved.$UNVERIFIED_RULE
 
 $PRIOR_SECTION
 ## Output Format

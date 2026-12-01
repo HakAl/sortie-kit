@@ -130,6 +130,10 @@ class ReviewContractTests(unittest.TestCase):
         # Ensure template has no fenced ```json block inside markers.
         between = prompt.split("===BEGIN-SORTIE-REVIEW-deadbeef===")[1].split("===END-SORTIE-REVIEW-deadbeef===")[0]
         self.assertNotIn("```", between)
+        self.assertIn("the verdict is `UNVERIFIED`", prompt)
+        self.assertIn("Record at least one attempt.", prompt)
+        ro_prompt = review.render_review_prompt(commit=COMMIT, nonce="deadbeef", executable=False, review_limit_seconds=600)
+        self.assertNotIn("UNVERIFIED", ro_prompt)
 
     def test_repair_prompt_preserves_requirement_indices_and_forbids_external_agents(self) -> None:
         rev = {
@@ -254,8 +258,8 @@ class ReviewContractTests(unittest.TestCase):
         self.assertIs(type(parsed_scalar["findings"][0]["requirement"]), int)
         self.assertEqual(parsed_scalar["findings"][0]["requirement"], 1)
 
-        # Invalid scalar/list forms (True, [], duplicates, [True], out-of-range, blocking ref to met or not_checked) fail.
-        for bad_req in (True, [], [1, 1], [True], [1, 99], [1, 2], 3, [1, 3]):
+        # Invalid scalar/list forms (True, [], duplicates, [True], out-of-range, blocking ref to not_checked) fail.
+        for bad_req in (True, [], [1, 1], [True], [1, 99], 3, [1, 3]):
             reqs_chk = [
                 {"asked": "unmet", "status": "not_met", "where": "a.py:1"},
                 {"asked": "already met", "status": "met", "where": "a.py:2"},
@@ -268,6 +272,73 @@ class ReviewContractTests(unittest.TestCase):
             ))
             with self.assertRaises(Refused, msg=f"bad_req={bad_req!r}"):
                 review.parse_review(tb, begin_marker=bb, end_marker=eb, expected_commit=COMMIT)
+
+        # Blocking finding referencing a disclosed requirement stays legal and leaves status disclosed.
+        t_disc, b_disc, e_disc = self._wrap(self._valid_obj(
+            verdict="CHANGES",
+            requirements=[{"asked": "disclosed req", "status": "disclosed", "where": "a.py:4"}],
+            findings=[{**f_shared, "requirement": 1}],
+        ))
+        parsed_disc = review.parse_review(t_disc, begin_marker=b_disc, end_marker=e_disc, expected_commit=COMMIT)
+        self.assertEqual(parsed_disc["verdict"], "CHANGES")
+        self.assertEqual(parsed_disc["requirements"][0]["status"], "disclosed")
+        self.assertNotIn("status_by_host", parsed_disc["requirements"][0])
+
+    def test_blocking_finding_flips_met_requirement_with_host_mark_and_report_note(self) -> None:
+        from sortie_kit import report as report_mod
+
+        f_major = {
+            "id": "F2", "severity": "major", "location": "app.py:12",
+            "claim": "misses edge case", "evidence": "test failed",
+            "recommendation": "handle edge case", "requirement": 1,
+        }
+        # CHANGES with a major finding pointing at a requirement marked met flips it to not_met + status_by_host.
+        t_flip, b_flip, e_flip = self._wrap(self._valid_obj(
+            verdict="CHANGES",
+            requirements=[
+                {"asked": "fix bug", "status": "met", "where": "app.py:12"},
+                {"asked": "keep api", "status": "met", "where": "app.py:20"},
+            ],
+            findings=[f_major],
+        ))
+        parsed = review.parse_review(t_flip, begin_marker=b_flip, end_marker=e_flip, expected_commit=COMMIT)
+        self.assertEqual(parsed["verdict"], "CHANGES")
+        self.assertEqual(parsed["requirements"][0]["status"], "not_met")
+        self.assertIs(parsed["requirements"][0].get("status_by_host"), True)
+        self.assertEqual(parsed["requirements"][1]["status"], "met")
+        self.assertNotIn("status_by_host", parsed["requirements"][1])
+
+        # Repair prompt includes the flipped requirement with its 1-based index.
+        repair = review.render_repair_prompt("Fix bug.", round_num=1, prior_commit=COMMIT, review_record=parsed)
+        repair_payload = json.loads(repair.split("```json\n", 1)[1].split("\n```", 1)[0])
+        self.assertEqual(len(repair_payload["unmet_requirements"]), 1)
+        self.assertEqual(repair_payload["unmet_requirements"][0]["index"], 1)
+        self.assertIs(repair_payload["unmet_requirements"][0].get("status_by_host"), True)
+
+        # Report Markdown appends the host-flip note where the not_met requirement is listed.
+        rep = {
+            "run_id": "r1", "repo": "/repo", "stop_reason": "max_repairs_exhausted",
+            "rounds_completed": 1, "repair_rounds": 0, "accepted": False,
+            "base_head": "0" * 40, "final_commit": COMMIT,
+            "total_elapsed_seconds": 1.0, "total_builder_seconds": 0.5, "total_review_seconds": 0.5,
+            "builder": {"agent": "codex", "model": "m", "family": "gpt"},
+            "reviewer": {"agent": "claude", "model": "m", "family": "claude", "mode": "review-run"},
+            "rounds": [{
+                "round": 0, "commit": COMMIT, "builder_exit": 0, "builder_timed_out": False,
+                "builder_seconds": 0.5, "review": {**parsed, "valid": True, "elapsed_seconds": 0.5},
+            }],
+        }
+        md = report_mod.render_report_md(rep)
+        self.assertIn("#1 fix bug (app.py:12) (marked met by the reviewer; a blocking finding names it)", md)
+
+        # ACCEPT with a major finding on a met requirement is still refused.
+        t_acc, b_acc, e_acc = self._wrap(self._valid_obj(
+            verdict="ACCEPT",
+            requirements=[{"asked": "fix bug", "status": "met", "where": "app.py:12"}],
+            findings=[f_major],
+        ))
+        with self.assertRaises(Refused):
+            review.parse_review(t_acc, begin_marker=b_acc, end_marker=e_acc, expected_commit=COMMIT)
 
     def test_accept_allows_minor_finding_referencing_met_requirement(self) -> None:
         minor = {
@@ -331,3 +402,84 @@ class ReviewContractTests(unittest.TestCase):
         deep = f"{begin3}\n" + "[" * 2000 + "]" * 2000 + f"\n{end3}\n"
         with self.assertRaises(Refused):
             review.parse_review(deep, begin_marker=begin3, end_marker=end3, expected_commit=COMMIT)
+
+    def test_unverified_verdict_contract(self) -> None:
+        base_unv = self._valid_obj(
+            verdict="UNVERIFIED",
+            requirements=[{"asked": "passes tests", "status": "not_checked", "where": ""}],
+            findings=[],
+            runs=[
+                {"command": "swift test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked swiftpm"},
+                {"command": "swift build", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked swiftpm"},
+            ],
+        )
+        t_ok, b_ok, e_ok = self._wrap(base_unv)
+        parsed = review.parse_review(t_ok, begin_marker=b_ok, end_marker=e_ok, expected_commit=COMMIT, executable=True)
+        self.assertEqual(parsed["verdict"], "UNVERIFIED")
+        self.assertEqual(len(parsed["runs"]), 2)
+
+        # Refused in read-only mode.
+        with self.assertRaises(Refused) as ctx_ro:
+            review.parse_review(t_ok, begin_marker=b_ok, end_marker=e_ok, expected_commit=COMMIT, executable=False)
+        self.assertIn("executable", str(ctx_ro.exception))
+
+        # Refused when runs is empty (must record at least one attempt).
+        t_empty, b_empty, e_empty = self._wrap({**base_unv, "runs": []})
+        with self.assertRaises(Refused) as ctx_empty:
+            review.parse_review(t_empty, begin_marker=b_empty, end_marker=e_empty, expected_commit=COMMIT, executable=True)
+        self.assertIn("at least one attempted run", str(ctx_empty.exception))
+
+        # Five recorded ran=false attempts still parse cleanly.
+        five_runs = [
+            {"command": f"swift test --filter t{i}", "ran": False, "exit_code": None, "summary": "", "why": f"blocked {i}"}
+            for i in range(5)
+        ]
+        t_five, b_five, e_five = self._wrap({**base_unv, "runs": five_runs})
+        self.assertEqual(len(review.parse_review(t_five, begin_marker=b_five, end_marker=e_five, expected_commit=COMMIT, executable=True)["runs"]), 5)
+
+        # Refused when any command ran (ran=true), including mixed ran=true + ran=false runs.
+        t_ran, b_ran, e_ran = self._wrap({
+            **base_unv,
+            "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "failed", "why": ""}],
+        })
+        with self.assertRaises(Refused) as ctx_ran:
+            review.parse_review(t_ran, begin_marker=b_ran, end_marker=e_ran, expected_commit=COMMIT, executable=True)
+        self.assertIn("ran=true", str(ctx_ran.exception))
+
+        t_mix, b_mix, e_mix = self._wrap({
+            **base_unv,
+            "runs": [
+                {"command": "swift build", "ran": True, "exit_code": 0, "summary": "built", "why": ""},
+                {"command": "swift test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked"},
+            ],
+        })
+        with self.assertRaises(Refused) as ctx_mix:
+            review.parse_review(t_mix, begin_marker=b_mix, end_marker=e_mix, expected_commit=COMMIT, executable=True)
+        self.assertIn("ran=true", str(ctx_mix.exception))
+
+        # Refused when a major finding stands.
+        major = {
+            "id": "F1", "severity": "major", "location": "a.py:1",
+            "claim": "bug", "evidence": "bad code", "recommendation": "fix", "requirement": None,
+        }
+        t_maj, b_maj, e_maj = self._wrap({**base_unv, "findings": [major]})
+        with self.assertRaises(Refused) as ctx_maj:
+            review.parse_review(t_maj, begin_marker=b_maj, end_marker=e_maj, expected_commit=COMMIT, executable=True)
+        self.assertIn("blocker/major", str(ctx_maj.exception))
+
+        # Refused when any requirement is not_met or a prior blocking finding is unresolved.
+        t_unmet, b_unmet, e_unmet = self._wrap({
+            **base_unv,
+            "requirements": [{"asked": "passes tests", "status": "not_met", "where": "a.py:1"}],
+        })
+        with self.assertRaises(Refused):
+            review.parse_review(t_unmet, begin_marker=b_unmet, end_marker=e_unmet, expected_commit=COMMIT, executable=True)
+
+        prior = [{"id": "F0", "severity": "major", "claim": "old bug"}]
+        t_pr, b_pr, e_pr = self._wrap({
+            **base_unv,
+            "prior": [{"id": "F0", "resolved": False, "reason": "still broken"}],
+        })
+        with self.assertRaises(Refused) as ctx_pr:
+            review.parse_review(t_pr, begin_marker=b_pr, end_marker=e_pr, expected_commit=COMMIT, prior_findings=prior, executable=True)
+        self.assertIn("prior", str(ctx_pr.exception))

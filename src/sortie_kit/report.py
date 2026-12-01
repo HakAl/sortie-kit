@@ -204,17 +204,29 @@ def final_review_summary(
                 "index": idx,
                 "asked": mask_line(str(req.get("asked") or ""), max_len=500),
                 "where": mask_line(str(req.get("where") or ""), max_len=500),
+                **({"status_by_host": True} if req.get("status_by_host") else {}),
             }
             for idx, req in enumerate(rev.get("requirements") or [], 1)
             if isinstance(req, dict) and req.get("status") == "not_met"
         ]
-        return {
+        summary: dict[str, Any] = {
             "round": rnd.get("round"),
             "verdict": rev.get("verdict"),
             "unresolved_prior": unresolved_prior,
             "resolved_prior": resolved_prior,
             "unmet_requirements": unmet_requirements,
         }
+        if rev.get("verdict") == "UNVERIFIED":
+            unrun_reasons: list[str] = []
+            seen_why: set[str] = set()
+            for run in rev.get("runs") or []:
+                if isinstance(run, dict) and not run.get("ran"):
+                    why = mask_line(str(run.get("why") or ""), max_len=2000)
+                    if why and why not in seen_why:
+                        seen_why.add(why)
+                        unrun_reasons.append(why)
+            summary["unrun_reasons"] = unrun_reasons
+        return summary
     return None
 
 
@@ -226,6 +238,8 @@ def render_report_md(report: dict[str, Any]) -> str:
     )
     if report["accepted"]:
         outcome = f"ACCEPTED ({', '.join(caveats)})" if caveats else "ACCEPTED"
+    elif summary and summary.get("verdict") == "UNVERIFIED" and report.get("stop_reason") == "review_unverified":
+        outcome = "NOT ACCEPTED (unverified: the reviewer could run nothing)"
     else:
         rem = []
         if summary:
@@ -257,9 +271,14 @@ def render_report_md(report: dict[str, Any]) -> str:
             lines.append(f"> - [{req['status']}] {req['asked']} ({req.get('where') or 'no location'})")
         lines.append("")
     if not report["accepted"] and summary and (
-        summary["unresolved_prior"] or summary["unmet_requirements"] or summary["resolved_prior"]
+        summary["unresolved_prior"] or summary["unmet_requirements"]
+        or summary["resolved_prior"] or summary.get("unrun_reasons")
     ):
         lines.append(f"## Final Review Summary (Round {summary['round']}: {summary['verdict']})")
+        if summary.get("unrun_reasons"):
+            lines.append("- Attempted runs that could not execute:")
+            for why in summary["unrun_reasons"]:
+                lines.append(f"  - {why}")
         if summary["unresolved_prior"]:
             lines.append("- Unresolved prior findings:")
             for item in summary["unresolved_prior"]:
@@ -267,7 +286,8 @@ def render_report_md(report: dict[str, Any]) -> str:
         if summary["unmet_requirements"]:
             lines.append("- Unmet requirements:")
             for req in summary["unmet_requirements"]:
-                lines.append(f"  - #{req['index']} {req['asked']} ({req['where'] or 'no location'})")
+                host_note = " (marked met by the reviewer; a blocking finding names it)" if req.get("status_by_host") else ""
+                lines.append(f"  - #{req['index']} {req['asked']} ({req['where'] or 'no location'}){host_note}")
         if summary["resolved_prior"]:
             resolved_ids = ", ".join(f"`{fid}`" for fid in summary["resolved_prior"])
             lines.append(f"- Resolved prior findings in final round: {resolved_ids}")

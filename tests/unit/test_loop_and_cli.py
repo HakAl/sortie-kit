@@ -884,3 +884,107 @@ class LoopAndCliTests(unittest.TestCase):
         rendered_pre = report_mod.render_report_md(disk_pre)
         self.assertIn("# sortie-kit Report: NOT ACCEPTED\n", rendered_pre)
         self.assertNotIn("Final Review Summary", rendered_pre)
+
+    def test_unverified_review_stops_without_repair_and_renders_headline_and_reasons(self) -> None:
+        clock = FakeClock()
+        nonces = iter(["runid400", "n400a"])
+        git = FakeGitOps([BASE, C1, C1, C1])
+        b0, e0 = review.make_markers("n400a")
+        unv_obj = {
+            "schema": REVIEW_SCHEMA, "verdict": "UNVERIFIED",
+            "target": {"kind": "commit", "commit": C1},
+            "requirements": [{"asked": "suite passes", "status": "not_checked", "where": ""}],
+            "findings": [], "prior": [],
+            "runs": [
+                {"command": "swift test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked swiftpm cache"},
+                {"command": "swift build", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked swiftpm cache"},
+                {"command": "swiftc", "ran": False, "exit_code": None, "summary": "", "why": "missing SDK Authorization: Bearer A1b2C3d4E5f6G7h8J9k0"},
+            ],
+            "examined": ["change.patch"], "not_examined": ["runtime test execution"],
+        }
+        runner = FakeRunner([
+            ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+            ExecResult(0, False, 4.0, _claude_stdout(f"{b0}\n{json.dumps(unv_obj)}\n{e0}\n"), b""),
+        ], clock=clock)
+        out_unv = self.root / "out_unverified"
+        rep = loop.run_loop(
+            self._config(max_repairs=2, out_dir=out_unv),
+            runner=runner, git_ops=git,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock, nonce_fn=lambda: next(nonces), progress=io.StringIO(),
+        )
+        self.assertFalse(rep["accepted"])
+        self.assertEqual(rep["stop_reason"], "review_unverified")
+        self.assertEqual(rep["rounds_completed"], 1)
+        self.assertEqual(rep["repair_rounds"], 0)
+        self.assertEqual(len(runner.calls), 2)
+        self.assertFalse((out_unv / "round-1-builder-prompt.md").exists())
+
+        summary = rep["final_review_summary"]
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["verdict"], "UNVERIFIED")
+        self.assertEqual(len(summary["unrun_reasons"]), 2)
+        self.assertEqual(summary["unrun_reasons"][0], "sandbox blocked swiftpm cache")
+        self.assertIn("missing SDK", summary["unrun_reasons"][1])
+        self.assertNotIn("A1b2C3d4E5f6G7h8J9k0", summary["unrun_reasons"][1])
+
+        md = (out_unv / "report.md").read_text(encoding="utf-8")
+        self.assertIn("# sortie-kit Report: NOT ACCEPTED (unverified: the reviewer could run nothing)\n", md)
+        self.assertEqual(md.count("sandbox blocked swiftpm cache"), 1)
+        self.assertEqual(md.count("missing SDK"), 1)
+        self.assertNotIn("A1b2C3d4E5f6G7h8J9k0", md)
+
+        # Valid UNVERIFIED followed by cleanup failure keeps plain NOT ACCEPTED headline while still listing unrun reasons.
+        from sortie_kit import report as report_mod
+        cleanup_fail_md = report_mod.render_report_md(dict(rep, stop_reason="scratch_cleanup_failed"))
+        self.assertIn("# sortie-kit Report: NOT ACCEPTED\n", cleanup_fail_md)
+        self.assertNotIn("unverified: the reviewer could run nothing", cleanup_fail_md)
+        self.assertIn("Final Review Summary (Round 0: UNVERIFIED)", cleanup_fail_md)
+        self.assertEqual(cleanup_fail_md.count("sandbox blocked swiftpm cache"), 1)
+
+        # Repair-round UNVERIFIED (prior F1 resolved, nothing run) stops with review_unverified and no next builder prompt.
+        clock2 = FakeClock()
+        nonces2 = iter(["runid401", "n401a", "n401b"])
+        b_r0, e_r0 = review.make_markers("n401a")
+        b_r1, e_r1 = review.make_markers("n401b")
+        r0_chg = {
+            "schema": REVIEW_SCHEMA, "verdict": "CHANGES", "target": {"kind": "commit", "commit": C1},
+            "requirements": [{"asked": "fix bug", "status": "not_met", "where": "a.py:1"}],
+            "findings": [{"id": "F1", "severity": "major", "location": "a.py:1", "claim": "bug", "evidence": "e", "recommendation": "fix", "requirement": 1}],
+            "prior": [],
+            "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "fail", "why": ""}],
+            "examined": ["change.patch"], "not_examined": [],
+        }
+        r1_unv = {
+            "schema": REVIEW_SCHEMA, "verdict": "UNVERIFIED", "target": {"kind": "commit", "commit": C2},
+            "requirements": [{"asked": "fix bug", "status": "not_checked", "where": ""}],
+            "findings": [],
+            "prior": [{"id": "F1", "resolved": True, "reason": "fixed in code"}],
+            "runs": [{"command": "pytest", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked runner"}],
+            "examined": ["change.patch"], "not_examined": [],
+        }
+        out_r1 = self.root / "out_unverified_r1"
+        rep2 = loop.run_loop(
+            self._config(max_repairs=2, out_dir=out_r1),
+            runner=FakeRunner([
+                ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(f"{b_r0}\n{json.dumps(r0_chg)}\n{e_r0}\n"), b""),
+                ExecResult(0, False, 5.0, _codex_stdout("v2"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(f"{b_r1}\n{json.dumps(r1_unv)}\n{e_r1}\n"), b""),
+            ], clock=clock2),
+            git_ops=FakeGitOps([BASE, C1, C1, C1, C2, C2, C2]),
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock2, nonce_fn=lambda: next(nonces2), progress=io.StringIO(),
+        )
+        self.assertFalse(rep2["accepted"])
+        self.assertEqual(rep2["stop_reason"], "review_unverified")
+        self.assertEqual(rep2["rounds_completed"], 2)
+        self.assertEqual(rep2["repair_rounds"], 1)
+        self.assertTrue((out_r1 / "round-1-builder-prompt.md").is_file())
+        self.assertFalse((out_r1 / "round-2-builder-prompt.md").exists())
+        self.assertEqual(rep2["final_review_summary"]["resolved_prior"], ["F1"])
+        self.assertEqual(rep2["final_review_summary"]["unrun_reasons"], ["sandbox blocked runner"])
+        md2 = (out_r1 / "report.md").read_text(encoding="utf-8")
+        self.assertIn("# sortie-kit Report: NOT ACCEPTED (unverified: the reviewer could run nothing)\n", md2)
+        self.assertIn("Resolved prior findings in final round: `F1`", md2)
+        self.assertIn("sandbox blocked runner", md2)

@@ -12,7 +12,7 @@ direction.md -> Builder CLI (live repo, makes commit C)
             Executable Reviewer CLI (sandboxed, runs tests & checks in scratch copy)
                      |
           +----------+----------+
-          | ACCEPT              | CHANGES (round < max_repairs)
+          | ACCEPT / UNVERIFIED | CHANGES (round < max_repairs)
           v                     v
     report.json/md        Repair prompt (masked findings) -> Builder CLI
 ```
@@ -27,7 +27,7 @@ direction.md -> Builder CLI (live repo, makes commit C)
 - `temp_dir.py`: trusted short-path temporary root (`/tmp/sortie-XXXXXXXX`, enforcing base <= 64 bytes so paths stay under macOS's 103-byte `AF_UNIX` limit) with `dir_fd` identity checks and bounded `dir_fd` removal.
 - `git_ops.py`: hardened host Git queries disabling repo-local `core.fsmonitor`, `core.hooksPath`, `diff.external`, `textconv`, and configured `filter.<name>.*` clean/smudge/process filters.
 - `export.py`: `git ls-tree` + `git cat-file --batch` blob export via `dir_fd` (`O_DIRECTORY | O_NOFOLLOW`, `O_EXCL`), rejecting case-insensitive `.git` entries and escaping symlinks, with deadline-aware pipe reads and `unreplaced()` pre-launch verification.
-- `review.py`: calibrated `review-commit.md` prompt rendering (including review time-limit guidance), unique nonce marker extraction, strict `sortie.review.v1` validation, and masking of all review text fields including `runs[].command`, `runs[].summary`, and `runs[].why`.
+- `review.py`: calibrated `review-commit.md` prompt rendering (including review time-limit guidance), unique nonce marker extraction, strict `sortie.review.v1` validation (`ACCEPT`, `CHANGES`, and executable-only `UNVERIFIED`; a blocking finding referencing a `met` requirement flips it to `not_met` with `status_by_host: true`), and masking of all review text fields including `runs[].command`, `runs[].summary`, and `runs[].why`.
 - `report.py`: symlink-safe `OutDir` writer (`dir_fd` + `O_NOFOLLOW`, `0700` for created dirs, `0600` for files) and compact `report.md` renderer highlighting any `not_checked` or `disclosed` requirements.
 - `review_phase.py`: single-round review phase (staging, optional `--setup-cmd`, reviewer run, mutation check, evaluation, and scratch cleanup).
 - `loop.py`: injectable build -> review -> repair coordinator (preflight, builder turns, review-phase delegation, stop rules, finding carry, repair prompts) writing default runs to `<git-common-dir>/sortie/runs/<run_id>` (outside the live working tree), enforcing one wall-clock deadline, and finalizing `report.json` + `report.md`.

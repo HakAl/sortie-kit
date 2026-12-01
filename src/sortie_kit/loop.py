@@ -243,6 +243,9 @@ def run_loop(
                     accepted_disclosed = sum(1 for r in rev_entry["requirements"] if r.get("status") == "disclosed")
                     stop_reason = f"accepted_round_{rnd}"
                     break
+                if rev_entry["verdict"] == "UNVERIFIED":
+                    stop_reason = "review_unverified"
+                    break
                 if rnd >= config.max_repairs:
                     stop_reason = "max_repairs_exhausted"
                     break

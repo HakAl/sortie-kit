@@ -36,7 +36,7 @@ Because the exported review tree has no `.git` directory, any `--setup-cmd` whos
 
 Exit codes:
 - `0`: candidate commit accepted (or `--dry-run` / `doctor` / `report` succeeded)
-- `1`: run ended without acceptance (e.g. `max_repairs_exhausted`, `no_commit`, `review_timeout`; the commit and structured findings are kept in `report.json` and `report.md`)
+- `1`: run ended without acceptance (e.g. `max_repairs_exhausted`, `no_commit`, `review_timeout`, `review_unverified`; the commit and structured findings are kept in `report.json` and `report.md`)
 - `2`: invalid arguments, missing CLI, or preflight refusal
 
 ## Testing and Guardrails

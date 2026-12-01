@@ -13,7 +13,7 @@ from .models import REVIEW_SCHEMA, Refused, format_duration
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 FINDING_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
-VERDICTS = ("ACCEPT", "CHANGES")
+VERDICTS = ("ACCEPT", "CHANGES", "UNVERIFIED")
 REQ_STATUSES = ("met", "not_met", "not_checked", "disclosed")
 SEVERITIES = ("blocker", "major", "minor")
 REQUIRED_TOP_KEYS = {
@@ -90,12 +90,19 @@ def render_review_prompt(
             "Run the project's test suite and targeted edge-case checks inside `candidate/` "
             "to verify whether the change works. Record each command you ran (or could not run) under `runs`."
         )
+        unverified_rule = (
+            "\n- If no command could be run and you found no blocker or major by reading, "
+            "the verdict is `UNVERIFIED`: no findings are required, requirements you could "
+            "not exercise are `not_checked`, and `runs` records each attempt with `ran: false` and `why`. "
+            "Record at least one attempt."
+        )
     else:
         mode_rules = (
             "- Read-only review: do not edit, create, or delete files, and do not run project code or tests. "
             "Record `runs` as an empty list `[]` (or explain any unrun verification under `not_examined`)."
         )
         verify_step = "Inspect the patch, source, and tests carefully by reading `change.patch` and `candidate/`."
+        unverified_rule = ""
 
     if review_limit_seconds is not None and review_limit_seconds > 0:
         time_limit = (
@@ -121,7 +128,7 @@ def render_review_prompt(
     tmpl = Template(_load_template("review-commit.md"))
     return tmpl.safe_substitute(
         MODE_RULES=mode_rules, TIME_LIMIT=time_limit, VERIFY_STEP=verify_step,
-        PRIOR_SECTION=prior_section, BEGIN=begin, END=end, COMMIT=commit,
+        UNVERIFIED_RULE=unverified_rule, PRIOR_SECTION=prior_section, BEGIN=begin, END=end, COMMIT=commit,
     )
 
 
@@ -289,8 +296,13 @@ def parse_review(
         else:
             raise Refused(f"finding {fid!r} requirement must be null, 1-based int, or unique non-empty int list: {req_idx!r}")
         for idx in ref_indices:
-            if sev in ("blocker", "major") and reqs[idx - 1]["status"] in ("met", "not_checked"):
-                raise Refused(f"blocking finding {fid!r} cannot reference requirement {idx} marked {reqs[idx - 1]['status']}")
+            if sev in ("blocker", "major"):
+                st = reqs[idx - 1]["status"]
+                if st == "met":
+                    reqs[idx - 1]["status"] = "not_met"
+                    reqs[idx - 1]["status_by_host"] = True
+                elif st == "not_checked":
+                    raise Refused(f"blocking finding {fid!r} cannot reference requirement {idx} marked {st}")
         seen_ids.add(fid)
         findings_out.append({
             "id": fid, "severity": sev,
@@ -370,6 +382,19 @@ def parse_review(
     elif verdict == "CHANGES":
         if not (blocking_new or unmet_indices or unresolved_blocking_prior):
             raise Refused("CHANGES requires at least one blocker/major finding, unmet requirement, or unresolved blocking prior finding")
+    elif verdict == "UNVERIFIED":
+        if not executable:
+            raise Refused("UNVERIFIED is only valid in executable review")
+        if not runs_out:
+            raise Refused("UNVERIFIED requires at least one attempted run recorded with ran=false and why")
+        if ran_commands:
+            raise Refused("UNVERIFIED is invalid when at least one command ran (ran=true)")
+        if blocking_new:
+            raise Refused("UNVERIFIED is invalid when blocker/major findings stand")
+        if unmet_indices:
+            raise Refused("UNVERIFIED is invalid when any requirement is not_met")
+        if unresolved_blocking_prior:
+            raise Refused("UNVERIFIED is invalid when prior blocking findings remain unresolved")
 
     return {
         "schema": REVIEW_SCHEMA, "verdict": verdict, "target": target,
