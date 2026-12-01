@@ -131,7 +131,12 @@ def render_review_prompt(
             "## Prior Findings to Verify\n"
             "You MUST answer every prior finding ID below inside `prior` (`resolved: true|false` and `reason`). "
             "Do not repeat prior finding IDs under `findings`; new findings must use new IDs.\n\n"
-            f"```json\n{safe_prior}\n```\n"
+            f"```json\n{safe_prior}\n```\n\n"
+            "A prior finding is resolved when the discrepancy it cited no longer occurs. Re-run its own evidence: the command, fixture or input it named. "
+            "If that now passes, mark it `resolved: true`, even when a related case still fails. "
+            "A related case that still fails is a new finding with a new ID, and its severity is judged on its own under Severity and Calibration. "
+            "A prior finding stays unresolved only when its own cited evidence still fails, or when the repair hid the symptom without fixing the behaviour "
+            "(for example by editing the test or special-casing the cited input).\n"
         )
     else:
         prior_section = ""

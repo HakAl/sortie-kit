@@ -171,7 +171,39 @@ class ReviewContractTests(unittest.TestCase):
             "and make the code satisfy it. Where the brief can be read two ways, the unedited files decide."
         )
         self.assertIn(rule_f, prompt)
+        self.assertIn(rule_f, no_repo_prompt)
         self.assertIn(rule_f, ro_prompt)
+        # Pin exact sequential step order 1..6 in How to Review (Rule F = 3, verify = 4, then 5, 6).
+        for p_text, verify_prefix in (
+            (prompt, "4. Run the project's test suite"),
+            (ro_prompt, "4. Inspect the patch, source, and tests carefully"),
+        ):
+            how = p_text.split("## How to Review\n", 1)[1].split("\n## ", 1)[0].splitlines()
+            self.assertEqual([line.split(" ", 1)[0] for line in how], ["1.", "2.", "3.", "4.", "5.", "6."])
+            self.assertEqual(how[2], rule_f)
+            self.assertTrue(how[3].startswith(verify_prefix), how[3])
+        # throwaway_repos is required (keyword-only, no default).
+        with self.assertRaises(TypeError):
+            review.render_review_prompt(commit=COMMIT, nonce="deadbeef", executable=True)  # type: ignore[call-arg]
+        # Rule R: verbatim in repair-round prompts (both modes) between prior JSON and Output Format; absent at round 0.
+        rule_r = (
+            "A prior finding is resolved when the discrepancy it cited no longer occurs. "
+            "Re-run its own evidence: the command, fixture or input it named. "
+            "If that now passes, mark it `resolved: true`, even when a related case still fails. "
+            "A related case that still fails is a new finding with a new ID, and its severity is judged "
+            "on its own under Severity and Calibration. A prior finding stays unresolved only when its "
+            "own cited evidence still fails, or when the repair hid the symptom without fixing the "
+            "behaviour (for example by editing the test or special-casing the cited input)."
+        )
+        self.assertNotIn(rule_r, prompt)
+        self.assertNotIn(rule_r, ro_prompt)
+        prior_one = [{"id": "F1", "severity": "major", "claim": "bad", "evidence": "cmd failed"}]
+        for is_exec in (True, False):
+            rep_prompt = review.render_review_prompt(
+                commit=COMMIT, nonce="deadbeef", executable=is_exec,
+                throwaway_repos=is_exec, prior_findings=prior_one, review_limit_seconds=600,
+            )
+            self.assertIn(f"```\n\n{rule_r}\n\n## Output Format", rep_prompt)
 
     def test_repair_prompt_preserves_requirement_indices_and_forbids_external_agents(self) -> None:
         rev = {
