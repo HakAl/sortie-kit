@@ -120,7 +120,9 @@ class ReviewContractTests(unittest.TestCase):
         return base
 
     def test_prompt_includes_calibrated_severity_guidance_and_mode_rules(self) -> None:
-        prompt = review.render_review_prompt(commit=COMMIT, nonce="deadbeef", executable=True, review_limit_seconds=600)
+        prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True, review_limit_seconds=600,
+        )
         self.assertIn("Contract and impact first", prompt)
         self.assertIn("explicitly requested deliverable", prompt)
         self.assertIn("incidental procedural reminders", prompt)
@@ -139,6 +141,7 @@ class ReviewContractTests(unittest.TestCase):
         self.assertIn("repos/r3", prompt)
         self.assertIn("yours to commit in", prompt)
         self.assertIn("git worktree add` works after a first commit", prompt)
+        self.assertIn("can be cited for requirements about the builder's commits and tree", prompt)
         self.assertIn("without running Git", prompt)
         self.assertIn("run it in `repos/`; judging that by reading alone is `not_checked`", prompt)
         no_repo_prompt = review.render_review_prompt(
@@ -146,16 +149,29 @@ class ReviewContractTests(unittest.TestCase):
         )
         self.assertNotIn("repos/r1", no_repo_prompt)
         self.assertIn("No throwaway Git repository is available", no_repo_prompt)
+        self.assertIn("can be cited for requirements about the builder's commits and tree", no_repo_prompt)
         self.assertIn("without running Git", no_repo_prompt)
         self.assertIn("mark that requirement `not_checked`", no_repo_prompt)
-        ro_prompt = review.render_review_prompt(commit=COMMIT, nonce="deadbeef", executable=False, review_limit_seconds=600)
+        ro_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=False, throwaway_repos=False, review_limit_seconds=600,
+        )
         self.assertNotIn("UNVERIFIED", ro_prompt)
         self.assertNotIn("repos/r1", ro_prompt)
         self.assertNotIn("No throwaway Git repository is available", ro_prompt)
         self.assertNotIn("yours to commit in", ro_prompt)
+        self.assertNotIn("can be cited for requirements about the builder's commits and tree", ro_prompt)
         self.assertNotIn("without running Git", ro_prompt)
         self.assertNotIn("git worktree add", ro_prompt)
         self.assertNotIn("git init", ro_prompt)
+        rule_f = (
+            "3. In `change.patch`, find every edit or deletion of a test or an expected-output file "
+            "that existed before this change. Such a file states what the repository meant before the task. "
+            "Unless the brief asks for that behaviour to change, treat the edit as a defect in the code, "
+            "not a correction of the file: report it as a `major` finding whose fix is to restore the file "
+            "and make the code satisfy it. Where the brief can be read two ways, the unedited files decide."
+        )
+        self.assertIn(rule_f, prompt)
+        self.assertIn(rule_f, ro_prompt)
 
     def test_repair_prompt_preserves_requirement_indices_and_forbids_external_agents(self) -> None:
         rev = {

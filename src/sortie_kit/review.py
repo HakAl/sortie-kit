@@ -75,9 +75,8 @@ def render_repair_prompt(
 
 
 def render_review_prompt(
-    *, commit: str, nonce: str, executable: bool,
+    *, commit: str, nonce: str, executable: bool, throwaway_repos: bool,
     prior_findings: list[dict[str, Any]] | None = None, review_limit_seconds: float | None = None,
-    throwaway_repos: bool = True,
 ) -> str:
     begin, end = make_markers(nonce)
     if executable:

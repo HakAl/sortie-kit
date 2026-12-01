@@ -19,9 +19,10 @@ $TIME_LIMIT
 ## How to Review
 1. Start from `brief.md`. List every explicitly requested deliverable (code, behavior, verification, or mandatory commit/history deliverable) under `requirements` with status `met`, `not_met`, `not_checked`, or `disclosed` and cite `where` you verified it. Do not add incidental procedural reminders that are unobservable in the non-git `candidate/` snapshot (such as generic "commit locally", staging commands, or "do not push" notes) to `requirements` as `not_checked`; record those under `not_examined` instead.
 2. Inspect `change.patch` and relevant surrounding source files in `candidate/`.
-3. $VERIFY_STEP
-4. Every finding must cite a concrete discrepancy: expected behavior, actual behavior, file/line location, and concrete evidence (failing test command/output or exact code path). Drop speculative doubts; list unverified areas under `not_examined`.
-5. Every `not_met` requirement must be referenced by at least one `blocker` or `major` finding (via its 1-based position, or a list of 1-based positions when one root cause violates multiple requirements) or by an unresolved blocking prior finding in a repair round.
+3. In `change.patch`, find every edit or deletion of a test or an expected-output file that existed before this change. Such a file states what the repository meant before the task. Unless the brief asks for that behaviour to change, treat the edit as a defect in the code, not a correction of the file: report it as a `major` finding whose fix is to restore the file and make the code satisfy it. Where the brief can be read two ways, the unedited files decide.
+4. $VERIFY_STEP
+5. Every finding must cite a concrete discrepancy: expected behavior, actual behavior, file/line location, and concrete evidence (failing test command/output or exact code path). Drop speculative doubts; list unverified areas under `not_examined`.
+6. Every `not_met` requirement must be referenced by at least one `blocker` or `major` finding (via its 1-based position, or a list of 1-based positions when one root cause violates multiple requirements) or by an unresolved blocking prior finding in a repair round.
 
 ## Severity and Calibration
 - `blocker`: requested outcome is broken, missing, or unsafe to keep (security vulnerability, data corruption, broken build/tests).
