@@ -45,6 +45,7 @@
     "--json",
     "--sandbox",
     "read-only",
+    "--skip-git-repo-check",
     "--model",
     "{model}",
     "--cd",
@@ -53,5 +54,18 @@
   ],
   "review_model": "gpt-6.1-sol",
   "headless_output": "codex-jsonl",
-  "review_output": "codex-jsonl"
+  "review_output": "codex-jsonl",
+  "review_run_argv": [
+    "exec",
+    "--json",
+    "--sandbox",
+    "workspace-write",
+    "--skip-git-repo-check",
+    "--model",
+    "{model}",
+    "--cd",
+    "{cwd}",
+    "{prompt}"
+  ],
+  "review_run_output": "codex-jsonl"
 }

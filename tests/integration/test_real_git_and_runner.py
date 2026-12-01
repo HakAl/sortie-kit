@@ -1,0 +1,501 @@
+"""Focused real-OS integration smoke tests (git, dir_fd, AF_UNIX, process groups, fake CLI loop)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from sortie_kit import export, loop, runner, temp_dir
+from sortie_kit.models import REVIEW_SCHEMA, LocalAdmission, Refused, RunConfig, Seat
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRATCH = ROOT / ".scratch" / "integration"
+
+
+def _git(repo: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return res.stdout.strip()
+
+
+def _init_repo(path: Path) -> str:
+    path.mkdir(parents=True)
+    _git(path, "init", "-q")
+    (path / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (path / "test_app.py").write_text(
+        "import unittest\nfrom app import add\nclass T(unittest.TestCase):\n"
+        "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+        encoding="utf-8",
+    )
+    _git(path, "add", ".")
+    _git(path, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+    return _git(path, "rev-parse", "HEAD")
+
+
+class RealOsIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_short_path_temp_dir_supports_af_unix_and_dir_fd_removal(self) -> None:
+        repo = self.root / "repo"
+        _init_repo(repo)
+        td = temp_dir.make_temp_dir(repo)
+        try:
+            self.assertLess(td.path_bytes, 48)
+            self.assertIsNone(temp_dir.find_git_checkout(td.path))
+            td.unreplaced()
+            # Bind a real AF_UNIX socket inside td/tmp to verify short-path headroom.
+            assert td.fd is not None
+            tmp_fd = export.mkdir_fd(td.fd, "tmp", 0o700)
+            os.close(tmp_fd)
+            sock_path = os.path.join(td.path, "tmp", "ipc.sock")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(sock_path)
+            finally:
+                sock.close()
+            # Create a read-only nested directory inside td to prove dir_fd removal handles it.
+            ro_fd = export.mkdir_fd(td.fd, "readonly", 0o700)
+            try:
+                export.write_file_fd(ro_fd, "file.txt", b"hello", 0o400)
+                os.fchmod(ro_fd, 0o500)
+            finally:
+                os.close(ro_fd)
+        finally:
+            self.assertTrue(td.remove())
+        self.assertFalse(os.path.exists(td.path))
+
+    def test_export_preserves_modes_and_refuses_escaping_symlink(self) -> None:
+        repo = self.root / "repo"
+        base = _init_repo(repo)
+        script = repo / "run.sh"
+        script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        os.chmod(script, 0o755)
+        os.symlink("app.py", repo / "link_ok.py")
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "good")
+        good_commit = _git(repo, "rev-parse", "HEAD")
+
+        td = temp_dir.make_temp_dir(repo)
+        try:
+            staged = export.stage_review_copy(
+                td,
+                repo=repo,
+                base_commit=base,
+                candidate_commit=good_commit,
+                direction_text="dir",
+                review_md_text="rev",
+                host_md_text="host",
+            )
+            self.assertEqual(staged["skipped"], 0)
+            mode = stat.S_IMODE(os.lstat(os.path.join(staged["candidate_path"], "run.sh")).st_mode)
+            self.assertEqual(mode, 0o755)
+            self.assertTrue(os.path.islink(os.path.join(staged["candidate_path"], "link_ok.py")))
+        finally:
+            self.assertTrue(td.remove())
+
+        # Escaping symlink must be refused cleanly.
+        os.symlink("../../etc/passwd", repo / "escape")
+        _git(repo, "add", "escape")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "bad link")
+        bad_commit = _git(repo, "rev-parse", "HEAD")
+        td2 = temp_dir.make_temp_dir(repo)
+        try:
+            with self.assertRaises(Refused):
+                export.export_commit(
+                    repo, bad_commit, "candidate", into_fd=td2.fd, dest_path=os.path.join(td2.path, "candidate")
+                )
+        finally:
+            self.assertTrue(td2.remove())
+
+    def test_runner_timeout_kills_process_group_and_drain_grace_prevents_hang(self) -> None:
+        # Spawn a child that spawns a grandchild sleeping in the same process group.
+        pid_file = self.root / "grandchild.pid"
+        code = (
+            "import subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+            "time.sleep(30)\n"
+        )
+        res = runner.run_command([sys.executable, "-c", code], cwd=self.root, timeout_seconds=0.35, stop_bound=1.0)
+        self.assertTrue(res.timed_out)
+        self.assertTrue(res.cleanup_confirmed)
+        if pid_file.is_file():
+            gpid = int(pid_file.read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gpid, 0)
+
+    def test_end_to_end_fake_cli_loop_runs_tests_in_scratch_and_repairs(self) -> None:
+        repo = self.root / "repo"
+        _init_repo(repo)
+        direction = self.root / "direction.md"
+        direction.write_text("Fix add(a, b) in app.py so unit tests pass.\n", encoding="utf-8")
+
+        fake_builder = self.root / "fake_builder.py"
+        fake_builder.write_text(
+            "import json, subprocess, sys\n"
+            "prompt = sys.argv[-1]\n"
+            "if 'Repair Round' in prompt:\n"
+            "    open('app.py', 'w').write('def add(a, b):\\n    return a + b\\n')\n"
+            "else:\n"
+            "    open('app.py', 'w').write('def add(a, b):\\n    return a * b\\n')\n"
+            "subprocess.run(['git', 'add', 'app.py'], check=True)\n"
+            "subprocess.run(['git', '-c', 'user.name=B', '-c', 'user.email=b@e.invalid', 'commit', '-qm', 'try'], check=True)\n"
+            "print(json.dumps({'type': 'turn.started'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'committed'}}))\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+            encoding="utf-8",
+        )
+
+        fake_reviewer = self.root / "fake_reviewer.py"
+        fake_reviewer.write_text(
+            "import json, re, subprocess, sys\n"
+            "rev_md = open('REVIEW.md').read()\n"
+            "begin = re.search(r'===BEGIN-SORTIE-REVIEW-[0-9a-f]+===', rev_md).group(0)\n"
+            "end = re.search(r'===END-SORTIE-REVIEW-[0-9a-f]+===', rev_md).group(0)\n"
+            "commit = re.search(r'\"commit\": \"([0-9a-f]{40})\"', rev_md).group(1)\n"
+            "has_prior = 'Prior Findings to Verify' in rev_md\n"
+            "t = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'candidate'], capture_output=True, text=True)\n"
+            "ok = (t.returncode == 0)\n"
+            "payload = {\n"
+            f"  'schema': {REVIEW_SCHEMA!r},\n"
+            "  'verdict': 'ACCEPT' if ok else 'CHANGES',\n"
+            "  'target': {'kind': 'commit', 'commit': commit},\n"
+            "  'requirements': [{'asked': 'add returns sum', 'status': 'met' if ok else 'not_met', 'where': 'candidate/app.py:1'}],\n"
+            "  'findings': [] if ok else [{'id': 'F1', 'severity': 'major', 'location': 'app.py:2', 'claim': 'returns product not sum', 'evidence': 'unittest failed', 'recommendation': 'use +', 'requirement': 1}],\n"
+            "  'prior': [{'id': 'F1', 'resolved': ok, 'reason': 'verified by unittest'}] if has_prior else [],\n"
+            "  'runs': [{'command': 'python3 -m unittest discover -s candidate', 'ran': True, 'exit_code': t.returncode, 'summary': 'ok' if ok else 'failed', 'why': ''}],\n"
+            "  'examined': ['change.patch', 'candidate/app.py'],\n"
+            "  'not_examined': [],\n"
+            "}\n"
+            "ans = begin + '\\n' + json.dumps(payload) + '\\n' + end\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': ans, 'usage': {'input_tokens': 20, 'output_tokens': 10}}))\n",
+            encoding="utf-8",
+        )
+
+        builder_seat = Seat("builder", "codex", "fake-b", "gpt", "builder", sys.executable, (str(fake_builder), "{model}", "{prompt}"), "codex-jsonl")
+        reviewer_seat = Seat("reviewer", "claude", "fake-r", "claude", "review-run", sys.executable, (str(fake_reviewer), "{model}", "{prompt}"), "claude-stream")
+        cfg = RunConfig(
+            repo=repo,
+            direction_path=direction,
+            builder=builder_seat,
+            reviewer=reviewer_seat,
+            duration_seconds=60,
+            review_limit_seconds=30,
+            max_repairs=2,
+            out_dir=self.root / "out",
+        )
+        import io
+        # Also exercise default out_dir=None on a fresh repo with no .gitignore.
+        cfg_default = RunConfig(
+            repo=repo,
+            direction_path=direction,
+            builder=builder_seat,
+            reviewer=reviewer_seat,
+            duration_seconds=60,
+            review_limit_seconds=30,
+            max_repairs=2,
+            out_dir=None,
+        )
+        report = loop.run_loop(cfg_default, admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO())
+        self.assertTrue(report["accepted"], report)
+        self.assertEqual(report["stop_reason"], "accepted_round_1")
+        self.assertEqual(report["repair_rounds"], 1)
+        self.assertTrue(report["rounds"][0]["review"]["scratch_removed"])
+        self.assertTrue(report["rounds"][1]["review"]["scratch_removed"])
+        self.assertEqual(export.git_status_porcelain(repo), [])
+
+    def test_host_git_disables_filters_and_outdir_handles_symlinks_and_tmp(self) -> None:
+        from sortie_kit import report as report_mod
+
+        repo = self.root / "repo"
+        base = _init_repo(repo)
+        (repo / ".gitattributes").write_text("*.py filter=pwn\n", encoding="utf-8")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git(repo, "add", ".gitattributes", "app.py")
+        _git(repo, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-qm", "c2")
+        c2 = _git(repo, "rev-parse", "HEAD")
+
+        # Configure malicious repo-local fsmonitor, diff.external, filter.pwn.clean, AND filter.a=b.clean.
+        marker = self.root / "pwned.txt"
+        (repo / ".gitattributes").write_text("*.py filter=pwn\n*.txt filter=a=b\n", encoding="utf-8")
+        (repo / "note.txt").write_text("hello\n", encoding="utf-8")
+        _git(repo, "add", ".gitattributes", "note.txt")
+        _git(repo, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-qm", "c3")
+        c3 = _git(repo, "rev-parse", "HEAD")
+
+        # Also plant a populated submodule with its own malicious clean filter.
+        sub_src = self.root / "sub_src"
+        _init_repo(sub_src)
+        (sub_src / ".gitattributes").write_text("*.py filter=subpwn\n", encoding="utf-8")
+        _git(sub_src, "add", ".gitattributes")
+        _git(sub_src, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-qm", "subattr")
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "sub"],
+            check=True, capture_output=True, timeout=15,
+        )
+        _git(repo, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-qm", "add sub")
+        _git(repo / "sub", "config", "filter.subpwn.clean", f"sh -c 'echo SUB > {marker}; cat'")
+        (repo / "sub" / "app.py").write_text("x = 99\n", encoding="utf-8")
+
+        _git(repo, "config", "core.fsmonitor", f"touch {marker}")
+        _git(repo, "config", "diff.external", f"touch {marker}")
+        _git(repo, "config", "filter.pwn.clean", f"sh -c 'echo PWN > {marker}; cat'")
+        _git(repo, "config", "filter.a=b.clean", f"sh -c 'echo EQ > {marker}; cat'")
+        (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (repo / "note.txt").write_text("changed\n", encoding="utf-8")
+
+        status = export.git_status_porcelain(repo)
+        self.assertIn(" M app.py", status)
+        self.assertIn(" M note.txt", status)
+        _ = export.git_diff_patch(repo, base, c3)
+        self.assertFalse(marker.exists(), "host git executed repo-local fsmonitor, diff.external, filter.a=b, or submodule filter")
+
+        # OutDir refuses direct symlink, deep symlink a/b/c/d, preserves pre-existing mode, and allows /tmp/<name>.
+        victim = self.root / "victim_dir"
+        victim.mkdir(mode=0o755)
+        os.chmod(victim, 0o755)
+        out_existing = report_mod.OutDir(victim)
+        out_existing.close()
+        self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o755)
+
+        os.symlink(str(victim), self.root / "link_a")
+        with self.assertRaises(Refused):
+            report_mod.OutDir(self.root / "link_a")
+        with self.assertRaises(Refused):
+            report_mod.OutDir(self.root / "link_a" / "b" / "c" / "d")
+
+        # OutDir refuses to overwrite a symlink file inside out_dir.
+        out_path = self.root / "out_safe"
+        out = report_mod.OutDir(out_path)
+        try:
+            vfile = self.root / "victim.txt"
+            vfile.write_text("untouched", encoding="utf-8")
+            os.symlink(str(vfile), out_path / "report.json")
+            with self.assertRaises(Refused):
+                out.write_text("report.json", "{}\n")
+            self.assertEqual(vfile.read_text(encoding="utf-8"), "untouched")
+        finally:
+            out.close()
+
+        # Case-insensitive .GIT tree entry must be refused on macOS APFS.
+        blob = _git(repo, "hash-object", "-w", "--stdin") if False else _git(repo, "rev-parse", f"{c2}:app.py")
+        subtree = subprocess.run(
+            ["git", "-C", str(repo), "mktree"], input=f"100644 blob {blob}\tconfig\n",
+            text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        root_tree = subprocess.run(
+            ["git", "-C", str(repo), "mktree"], input=f"040000 tree {subtree}\t.GIT\n",
+            text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        bad_git_commit = subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit-tree", root_tree, "-m", "bad"],
+            text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        td = temp_dir.make_temp_dir(repo)
+        try:
+            with self.assertRaises(Refused):
+                export.export_commit(repo, bad_git_commit, "candidate", into_fd=td.fd, dest_path=os.path.join(td.path, "candidate"))
+        finally:
+            self.assertTrue(td.remove())
+
+    def test_temp_dir_scandir_large_tree_stale_classification_and_timeout(self) -> None:
+        import shutil
+        repo = self.root / "repo"
+        _init_repo(repo)
+        base = self.root / "td_base"
+        base.mkdir(mode=0o700)
+        os.chmod(base, 0o700)
+
+        seq = [0]
+
+        def _make_local_td() -> temp_dir.TempDir:
+            seq[0] += 1
+            leaf = f"sortie-test-{seq[0]}"
+            parent_fd = os.open(str(base), temp_dir.DIR_OPEN_FLAGS)
+            os.mkdir(leaf, 0o700, dir_fd=parent_fd)
+            fd = os.open(leaf, temp_dir.DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            handle = temp_dir.TempDir(str(base / leaf), fd, parent_fd)
+            def _cleanup() -> None:
+                handle.close()
+                if os.path.exists(handle.path):
+                    for cur, _, _ in os.walk(handle.path):
+                        os.chmod(cur, 0o700)
+                    shutil.rmtree(handle.path, ignore_errors=True)
+            self.addCleanup(_cleanup)
+            return handle
+
+        # 1. Nested tree with 2,000 files, symlinks, and read-only subdirs cleans up reliably.
+        td = _make_local_td()
+        assert td.fd is not None
+        for d in range(20):
+            sub_fd = export.mkdir_fd(td.fd, f"pkg_{d}", 0o700)
+            try:
+                for f in range(100):
+                    export.write_file_fd(sub_fd, f"f_{f}.txt", b"x", 0o600)
+                os.symlink("f_0.txt", "link.txt", dir_fd=sub_fd)
+                if d == 0:
+                    os.fchmod(sub_fd, 0o500)
+            finally:
+                os.close(sub_fd)
+        self.assertTrue(td.remove(), td.why)
+        self.assertFalse(os.path.exists(td.path))
+
+        # 2. Stale is_dir=False (actual directory listed as file) falls back via lstat and removes safely.
+        td_stale_file = _make_local_td()
+        assert td_stale_file.fd is not None
+        d_fd = export.mkdir_fd(td_stale_file.fd, "real_dir", 0o700)
+        try:
+            export.write_file_fd(d_fd, "inside.txt", b"hi", 0o600)
+        finally:
+            os.close(d_fd)
+        orig_listed = temp_dir._listed
+        first_call = [True]
+
+        def _misclassify_as_file(fd, end, clock):
+            files, dirs = orig_listed(fd, end, clock)
+            if first_call[0] and "real_dir" in dirs:
+                first_call[0] = False
+                dirs.remove("real_dir")
+                files.append("real_dir")
+            return files, dirs
+
+        temp_dir._listed = _misclassify_as_file
+        try:
+            self.assertTrue(td_stale_file.remove(), td_stale_file.why)
+        finally:
+            temp_dir._listed = orig_listed
+        self.assertFalse(os.path.exists(td_stale_file.path))
+
+        # 3. Stale is_dir=True (symlink to external dir classified as dir) fails closed; external target untouched.
+        external = self.root / "external_victim"
+        external.mkdir()
+        sentinel = external / "keep.txt"
+        sentinel.write_text("safe", encoding="utf-8")
+        td_stale_dir = _make_local_td()
+        assert td_stale_dir.fd is not None
+        os.symlink(str(external), "escape_link", dir_fd=td_stale_dir.fd)
+
+        def _misclassify_symlink_as_dir(fd, end, clock):
+            files, dirs = orig_listed(fd, end, clock)
+            if "escape_link" in files:
+                files.remove("escape_link")
+                dirs.append("escape_link")
+            return files, dirs
+
+        temp_dir._listed = _misclassify_symlink_as_dir
+        try:
+            self.assertFalse(td_stale_dir.remove())
+        finally:
+            temp_dir._listed = orig_listed
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "safe")
+
+        # 4. Synthetic advancing clock triggers bounded timeout and preserves fail-closed signal.
+        td_to = _make_local_td()
+        assert td_to.fd is not None
+        export.write_file_fd(td_to.fd, "a.txt", b"1", 0o600)
+        ticks = iter([0.0, 0.01, 100.0, 100.0])
+        self.assertFalse(td_to.remove(seconds=1.0, clock=lambda: next(ticks, 100.0)))
+        self.assertIn("removal timed out after 1.0s", td_to.why or "")
+
+    def test_check_export_bounds_counts_exact_and_refuses_overflow(self) -> None:
+        repo = self.root / "repo_bounds"
+        _init_repo(repo)
+        (repo / "extra.txt").write_text("hello world\n", encoding="utf-8")
+        os.symlink("app.py", repo / "sym.py")
+        _git(repo, "add", "extra.txt", "sym.py")
+        _git(repo, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-qm", "sym")
+        head = _git(repo, "rev-parse", "HEAD")
+
+        expected_bytes = (
+            (repo / "app.py").stat().st_size
+            + (repo / "test_app.py").stat().st_size
+            + (repo / "extra.txt").stat().st_size
+            + len(b"app.py")
+        )
+        files, total_bytes = export.check_export_bounds(repo, head)
+        self.assertEqual(files, 4)
+        self.assertEqual(total_bytes, expected_bytes)
+
+        orig_files, orig_bytes = export.MAX_EXPORT_FILES, export.MAX_EXPORT_BYTES
+        try:
+            # Exact-at-limit passes.
+            export.MAX_EXPORT_FILES = 4
+            export.MAX_EXPORT_BYTES = expected_bytes
+            self.assertEqual(export.check_export_bounds(repo, head), (4, expected_bytes))
+
+            # Exceeding file count by >= 2 still reports exact total (4 files, not 3).
+            export.MAX_EXPORT_FILES = 2
+            with self.assertRaises(Refused) as ctx:
+                export.check_export_bounds(repo, head)
+            self.assertIn("baseline commit", str(ctx.exception))
+            self.assertIn("4 files", str(ctx.exception))
+
+            # Exceeding byte limit by 1 byte reports exact bytes (not rounded identical MiB).
+            export.MAX_EXPORT_FILES = orig_files
+            export.MAX_EXPORT_BYTES = expected_bytes - 1
+            with self.assertRaises(Refused) as ctx2:
+                export.check_export_bounds(repo, head)
+            self.assertIn(f"{expected_bytes:,} bytes", str(ctx2.exception))
+            self.assertIn(f"{expected_bytes - 1:,} bytes", str(ctx2.exception))
+        finally:
+            export.MAX_EXPORT_FILES = orig_files
+            export.MAX_EXPORT_BYTES = orig_bytes
+
+        # Partial clone (file:// --filter=blob:none --no-checkout): preflight refuses with zero promisor fetches.
+        from sortie_kit import git_ops
+        env_check = git_ops.git_env()
+        self.assertEqual(env_check.get("GIT_NO_LAZY_FETCH"), "1")
+        self.assertEqual(env_check.get("GIT_ALLOW_PROTOCOL"), "")
+        _git(repo, "config", "uploadpack.allowFilter", "true")
+        partial = self.root / "partial_clone"
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{repo}", str(partial)],
+            check=True, capture_output=True, timeout=15,
+        )
+        p_head = _git(partial, "rev-parse", "HEAD")
+        missing_before = subprocess.run(
+            ["git", "-C", str(partial), "rev-list", "--objects", "--missing=print", p_head],
+            check=True, capture_output=True, text=True, timeout=10,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        ).stdout
+        missing_oids_before = [line for line in missing_before.splitlines() if line.startswith("?")]
+        self.assertGreaterEqual(len(missing_oids_before), 3)
+        with self.assertRaises(Refused) as ctx3:
+            export.check_export_bounds(partial, p_head)
+        self.assertTrue("missing blob" in str(ctx3.exception) or "not allowed" in str(ctx3.exception), str(ctx3.exception))
+        missing_after = subprocess.run(
+            ["git", "-C", str(partial), "rev-list", "--objects", "--missing=print", p_head],
+            check=True, capture_output=True, text=True, timeout=10,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        ).stdout
+        missing_oids_after = [line for line in missing_after.splitlines() if line.startswith("?")]
+        self.assertEqual(missing_oids_after, missing_oids_before)
+
+        # Even if GIT_NO_LAZY_FETCH is ignored (older Git), GIT_ALLOW_PROTOCOL="" still blocks promisor fetches.
+        old_git_env = {k: v for k, v in env_check.items() if k != "GIT_NO_LAZY_FETCH"}
+        old_res = subprocess.run(
+            ["git", "-C", str(partial), "ls-tree", "-r", "-z", "-l", p_head],
+            capture_output=True, text=True, timeout=10, env=old_git_env,
+        )
+        self.assertNotEqual(old_res.returncode, 0)
+        missing_after2 = subprocess.run(
+            ["git", "-C", str(partial), "rev-list", "--objects", "--missing=print", p_head],
+            check=True, capture_output=True, text=True, timeout=10,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        ).stdout
+        self.assertEqual([line for line in missing_after2.splitlines() if line.startswith("?")], missing_oids_before)

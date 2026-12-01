@@ -1,0 +1,177 @@
+"""Core data types, single schema identifiers, duration parsing, and admission hook."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+import shlex
+import sys
+from typing import Any, Protocol, TextIO
+
+REVIEW_SCHEMA = "sortie.review.v1"
+REPORT_SCHEMA = "sortie.report.v1"
+
+MAX_DURATION_SECONDS = 24 * 3600
+_DURATION_PART = re.compile(r"([0-9]+)\s*([hms])", re.IGNORECASE)
+_DURATION_PLAIN = re.compile(r"[0-9]+\Z")
+_UNITS = {"h": 3600, "m": 60, "s": 1}
+
+
+class SortieError(Exception):
+    """Base error for sortie-kit."""
+
+
+class Refused(SortieError):
+    """Explicit refusal due to invalid input, failed safety check, or missing capability."""
+
+
+def parse_duration(value: str | int) -> int:
+    """Parse a finite positive duration like '30m', '1h30m', '600', or '90s' into seconds."""
+    if isinstance(value, bool):
+        raise Refused("duration must be a positive number of seconds or e.g. 30m")
+    if isinstance(value, int):
+        seconds = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise Refused("duration cannot be empty")
+        if _DURATION_PLAIN.fullmatch(text):
+            seconds = int(text)
+        else:
+            pos = 0
+            seconds = 0
+            for match in _DURATION_PART.finditer(text):
+                if match.start() != pos:
+                    raise Refused(f"invalid duration: {value!r}")
+                seconds += int(match.group(1)) * _UNITS[match.group(2).lower()]
+                pos = match.end()
+            if pos != len(text) or seconds <= 0:
+                raise Refused(f"invalid duration: {value!r}")
+    else:
+        raise Refused(f"invalid duration: {value!r}")
+    if seconds <= 0 or seconds > MAX_DURATION_SECONDS:
+        raise Refused(f"duration must be between 1s and {MAX_DURATION_SECONDS}s, got {seconds}s")
+    return seconds
+
+
+def format_duration(seconds: float) -> str:
+    """Format elapsed seconds compactly for summaries."""
+    whole = max(0, int(round(seconds)))
+    hours, rem = divmod(whole, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m {secs}s"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{seconds:.1f}s" if seconds < 10 else f"{secs}s"
+
+
+@dataclass(frozen=True)
+class Seat:
+    """Resolved CLI configuration for a builder or reviewer seat."""
+    role: str
+    agent: str
+    model: str
+    family: str
+    mode: str  # "builder", "review-run", or "review-read"
+    executable: str
+    argv_template: tuple[str, ...]
+    output_form: str | None = None
+
+    def display_argv(self) -> str:
+        """Human-readable command line with placeholders left intact (no prompt secrets)."""
+        return shlex.join([self.executable, *self.argv_template])
+
+    def to_dict(self) -> dict[str, Any]:
+        from .mask import FLAG_SECRET, LEFT_OUT, mask_line
+        masked_argv: list[str] = []
+        mask_next = False
+        for item in self.argv_template:
+            if mask_next:
+                masked_argv.append(LEFT_OUT)
+                mask_next = False
+            else:
+                masked_argv.append(mask_line(item))
+                mask_next = bool(FLAG_SECRET.fullmatch(f"{item} "))
+        return {
+            "role": self.role, "agent": self.agent, "model": self.model, "family": self.family,
+            "mode": self.mode, "executable": self.executable,
+            "argv_template": masked_argv, "output_form": self.output_form,
+        }
+
+
+@dataclass(frozen=True)
+class ExecResult:
+    """Bounded outcome of one subprocess execution."""
+    exit_code: int | None
+    timed_out: bool
+    elapsed_seconds: float
+    stdout: bytes
+    stderr: bytes
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    pipe_drained: bool = True
+    cleanup_confirmed: bool = True
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """Validated inputs for one build -> review -> repair run."""
+    repo: Path
+    direction_path: Path
+    builder: Seat
+    reviewer: Seat
+    duration_seconds: int = 1800
+    review_limit_seconds: int = 600
+    max_repairs: int = 2
+    setup_cmd: str | None = None
+    out_dir: Path | None = None
+    dry_run: bool = False
+    same_family_review: bool = False
+
+
+class Admission(Protocol):
+    """Pluggable authorization hook before starting any agent CLI.
+
+    LocalAdmission prints exact command templates to stderr without signing.
+    A signed/grant-backed implementation can plug in here later without changing
+    the build-review loop or report schemas.
+    """
+    def authorize(self, config: RunConfig) -> dict[str, Any]:
+        ...
+
+
+@dataclass
+class LocalAdmission:
+    """Default local admission: prints exact command lines before execution."""
+    stream: TextIO = field(default_factory=lambda: sys.stderr)
+
+    def authorize(self, config: RunConfig) -> dict[str, Any]:
+        from .mask import mask_line
+        b_cmd = mask_line(config.builder.display_argv())
+        r_cmd = mask_line(config.reviewer.display_argv())
+        lines = [
+            "sortie-kit v2 (local unsigned admission)",
+            f"  repo:      {config.repo}",
+            f"  direction: {config.direction_path}",
+            f"  builder:   {config.builder.agent}:{config.builder.model} ({config.builder.family})",
+            f"             {b_cmd}",
+            f"  reviewer:  {config.reviewer.agent}:{config.reviewer.model} ({config.reviewer.family}, {config.reviewer.mode})",
+            f"             {r_cmd}",
+            f"  budget:    {format_duration(config.duration_seconds)} total, "
+            f"{format_duration(config.review_limit_seconds)}/review, max_repairs={config.max_repairs}",
+        ]
+        if config.same_family_review:
+            lines.append("  warning:   same-family review (builder and reviewer share model family)")
+        if config.reviewer.mode == "review-run":
+            lines.append("  isolation: reviewer runs inside a disposable scratch copy under its CLI sandbox")
+        setup_masked = mask_line(config.setup_cmd) if config.setup_cmd else None
+        if setup_masked:
+            lines.append(f"  setup_cmd: /bin/sh -c {shlex.quote(setup_masked)} (runs on host in candidate/)")
+        self.stream.write("\n".join(lines) + "\n")
+        self.stream.flush()
+        out = {"kind": "local-unsigned", "builder_cmd": b_cmd, "reviewer_cmd": r_cmd}
+        if setup_masked:
+            out["setup_cmd"] = setup_masked
+        return out

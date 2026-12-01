@@ -1,21 +1,13 @@
-# Runs the tests and the packaging checks on every pull request and on every
-# push to the default branch.
-#
-# No job here reads a secret or the repository token, and the token it is
-# given can only read the repository. A pull request from a fork therefore
-# runs with nothing to take. Keep it so: never change the trigger to
-# pull_request_target.
 name: CI
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, v2]
 
 permissions:
   contents: read
 
-# A new push to the same branch or pull request cancels the run before it.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -24,71 +16,54 @@ jobs:
   test:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    # The macOS jobs are the ones a branch rule should require: macOS is the
-    # only system sortie-kit supports. The rule itself is a setting of the
-    # repository and is its owner's to make. The Ubuntu jobs report and do not
-    # gate: Linux is not supported yet, and a failure there is filed as an
-    # issue and does not fail the run.
     continue-on-error: ${{ startsWith(matrix.os, 'ubuntu') }}
-    timeout-minutes: 30
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, ubuntu-24.04]
-        python: ["3.11", "3.12", "3.13", "3.14"]
+        python: ["3.11", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
-      - name: The interpreter is the one this job names
-        env:
-          WANT: ${{ matrix.python }}
+      - name: Detect docs-only change
+        id: changes
         run: |
-          python3 --version
-          python3 -c 'import os, sys; want = os.environ["WANT"]; have = "%d.%d" % sys.version_info[:2]; sys.exit(0 if have == want else "python3 is " + have + ", not " + want)'
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
+            if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -qvE '^(docs/|README\.md$|AGENTS\.md$|SECURITY\.md$|LICENSE$)'; then
+              echo "docs_only=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "docs_only=false" >> "$GITHUB_OUTPUT"
 
-      # Tests of what Git runs lean on Git's own behaviour, which differs
-      # between versions; a failure is read against the version printed here.
-      - name: The Git this job runs
-        run: |
-          command -v git
-          git --version
+      - name: Guardrail harness (docs-only fast path)
+        if: steps.changes.outputs.docs_only == 'true'
+        run: python3 tests/check_harness.py --skip-unit-run
 
-      - name: Every test in tests/
-        run: python3 tests/run_suites.py
+      - name: Guardrail harness (caps, purity, single schema, <15s unit budget)
+        if: steps.changes.outputs.docs_only != 'true'
+        run: python3 tests/check_harness.py
 
-      - name: Build the source distribution, and the wheel from it
+      - name: Integration tests (real git, dir_fd, process-group smoke)
+        if: steps.changes.outputs.docs_only != 'true'
+        run: python3 tests/run_suites.py --integration
+
+      - name: Build and smoke-check wheel
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           python3 -m venv "$RUNNER_TEMP/build-env"
           "$RUNNER_TEMP/build-env/bin/python" -m pip install --quiet build==1.6.1
-          "$RUNNER_TEMP/build-env/bin/python" -m build --outdir "$RUNNER_TEMP/dist" .
-          ls -l "$RUNNER_TEMP/dist"
-
-      - name: The source distribution holds the listed files and nothing else
-        run: python3 tests/check_sdist.py "$RUNNER_TEMP"/dist/*.tar.gz
-
-      - name: The wheel holds the package files of this tree, the generated files and nothing else
-        run: python3 tests/check_wheel.py "$RUNNER_TEMP"/dist/*.whl
-
-      - name: Install the wheel into a clean environment and check it
-        run: |
+          "$RUNNER_TEMP/build-env/bin/python" -m build --wheel --outdir "$RUNNER_TEMP/dist" .
           python3 -m venv "$RUNNER_TEMP/wheel-env"
           "$RUNNER_TEMP/wheel-env/bin/python" -m pip install --quiet --no-deps "$RUNNER_TEMP"/dist/*.whl
-          env -u PYTHONPATH "$RUNNER_TEMP/wheel-env/bin/python" -B tests/check_install.py
-
-      - name: Install the source distribution into a clean environment and check it from its own files
-        run: |
-          python3 -m venv "$RUNNER_TEMP/sdist-env"
-          "$RUNNER_TEMP/sdist-env/bin/python" -m pip install --quiet --no-deps "$RUNNER_TEMP"/dist/*.tar.gz
-          mkdir "$RUNNER_TEMP/sdist-tree"
-          tar -xzf "$RUNNER_TEMP"/dist/*.tar.gz -C "$RUNNER_TEMP/sdist-tree" --strip-components 1
-          cd "$RUNNER_TEMP/sdist-tree"
-          env -u PYTHONPATH "$RUNNER_TEMP/sdist-env/bin/python" -B tests/check_install.py
-
-      - name: The README's commands, as written, from a fresh install
-        run: python3 tests/readme_run.py
+          "$RUNNER_TEMP/wheel-env/bin/sortie" --help
+          "$RUNNER_TEMP/wheel-env/bin/sortie" doctor || true

@@ -1,0 +1,271 @@
+"""Unit tests for agent profile resolution (agents.py) and review contract (review.py)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import unittest
+
+from sortie_kit import agents, mask, review
+from sortie_kit.models import REVIEW_SCHEMA, Refused
+
+COMMIT = "a" * 40
+
+
+def _fake_which(available: set[str]):
+    return lambda exe: f"/usr/local/bin/{exe}" if exe in available else None
+
+
+class AgentTests(unittest.TestCase):
+    def test_resolve_builder_and_auto_pick_cross_family_executable_reviewer(self) -> None:
+        which = _fake_which({"codex", "claude", "agy"})
+        builder = agents.resolve_builder("codex:gpt-6.1-sol", which=which)
+        self.assertEqual((builder.agent, builder.family, builder.mode), ("codex", "gpt", "builder"))
+        reviewer, same = agents.resolve_reviewer(None, builder, executable_review=True, which=which)
+        self.assertFalse(same)
+        self.assertEqual((reviewer.agent, reviewer.family, reviewer.mode), ("claude", "claude", "review-run"))
+
+    def test_executable_reviewer_fails_closed_for_agy_profile(self) -> None:
+        which = _fake_which({"codex", "agy"})
+        builder = agents.resolve_builder("codex:gpt-6.1-sol", which=which)
+        with self.assertRaises(Refused) as ctx:
+            agents.resolve_reviewer("agy", builder, executable_review=True, which=which)
+        self.assertIn("review_run_argv", str(ctx.exception))
+
+        # Read-only mode explicitly allows agy.
+        reviewer, same = agents.resolve_reviewer("agy", builder, executable_review=False, which=which)
+        self.assertFalse(same)
+        self.assertEqual(reviewer.mode, "review-read")
+
+    def test_same_family_reviewer_refused_unless_allowed(self) -> None:
+        which = _fake_which({"claude"})
+        builder = agents.resolve_builder("claude:claude-sonnet-5-5", which=which)
+        with self.assertRaises(Refused):
+            agents.resolve_reviewer("claude:claude-sonnet-5-5", builder, which=which)
+        reviewer, same = agents.resolve_reviewer(
+            "claude:claude-sonnet-5-5", builder, allow_same_family=True, which=which
+        )
+        self.assertTrue(same)
+        self.assertEqual(reviewer.mode, "review-run")
+
+    def test_render_argv_substitutes_whole_placeholders_only(self) -> None:
+        which = _fake_which({"codex"})
+        seat = agents.resolve_builder("codex:gpt-6.1-sol", network=True, which=which)
+        argv = agents.render_argv(seat, prompt="do work", cwd=Path("/tmp/repo"))
+        self.assertEqual(argv[0], "/usr/local/bin/codex")
+        self.assertIn("sandbox_workspace_write.network_access=true", argv)
+        self.assertIn("do work", argv)
+        self.assertIn("/tmp/repo", argv)
+        # Read-only codex profile must pass --skip-git-repo-check for non-git scratch dirs.
+        ro = agents.load_profile("codex")["review_argv"]
+        self.assertIn("--skip-git-repo-check", ro)
+        # All headless claude modes must isolate from global settings and MCP servers.
+        cl = agents.load_profile("claude")
+        for key in ("headless_argv", "review_argv", "review_run_argv"):
+            self.assertIn("--setting-sources=", cl[key], key)
+            self.assertIn("--strict-mcp-config", cl[key], key)
+            s_idx = cl[key].index("--settings")
+            self.assertEqual(json.loads(cl[key][s_idx + 1])["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1", key)
+        self.assertIn("dontAsk", cl["headless_argv"])
+        self.assertTrue(any("blockWritesOutsideWorkingDirectories" in a for a in cl["headless_argv"]))
+        self.assertTrue(any("useAutoModeDuringPlan" in a for a in cl["review_argv"]))
+        self.assertIn("Bash", cl["review_argv"])  # explicitly disallowed in read-only mode
+
+
+class ReviewContractTests(unittest.TestCase):
+    def _wrap(self, obj: dict, nonce: str = "1234abcd") -> tuple[str, str, str]:
+        begin, end = review.make_markers(nonce)
+        return f"Notes here.\n{begin}\n{json.dumps(obj)}\n{end}\n", begin, end
+
+    def _valid_obj(self, **overrides) -> dict:
+        base = {
+            "schema": REVIEW_SCHEMA,
+            "verdict": "ACCEPT",
+            "target": {"kind": "commit", "commit": COMMIT},
+            "requirements": [{"asked": "fix bug", "status": "met", "where": "app.py:12"}],
+            "findings": [],
+            "prior": [],
+            "runs": [{"command": "python3 -m unittest", "ran": True, "exit_code": 0, "summary": "5 OK", "why": ""}],
+            "examined": ["change.patch", "candidate/app.py"],
+            "not_examined": [],
+        }
+        base.update(overrides)
+        return base
+
+    def test_prompt_includes_calibrated_severity_guidance_and_mode_rules(self) -> None:
+        prompt = review.render_review_prompt(commit=COMMIT, nonce="deadbeef", executable=True, review_limit_seconds=600)
+        self.assertIn("Contract and impact first", prompt)
+        self.assertIn("explicitly requested deliverable", prompt)
+        self.assertIn("incidental procedural reminders", prompt)
+        self.assertIn("candidate/", prompt)
+        self.assertIn("10m 0s", prompt)
+        self.assertIn("===BEGIN-SORTIE-REVIEW-deadbeef===", prompt)
+        # Ensure template has no fenced ```json block inside markers.
+        between = prompt.split("===BEGIN-SORTIE-REVIEW-deadbeef===")[1].split("===END-SORTIE-REVIEW-deadbeef===")[0]
+        self.assertNotIn("```", between)
+
+    def test_parse_review_masks_command_summary_and_why_for_unmade_run(self) -> None:
+        # Regression: secrets in command, summary, AND why ("could not run") must be masked.
+        secret_cmd = "pytest --password hunter2secret --api-key sk-projA1b2C3d4E5f6G7h8"
+        secret_why = "failed auth with Authorization: Bearer A1b2C3d4E5f6G7h8J9k0"
+        secret_sum = "stderr showed api_key=A1b2C3d4E5f6G7h8J9k0"
+        obj = self._valid_obj(
+            runs=[
+                {"command": "python3 -m unittest", "ran": True, "exit_code": 0, "summary": "ok", "why": ""},
+                {"command": secret_cmd, "ran": False, "exit_code": None, "summary": secret_sum, "why": secret_why},
+            ]
+        )
+        text, begin, end = self._wrap(obj)
+        parsed = review.parse_review(text, begin_marker=begin, end_marker=end, expected_commit=COMMIT)
+        run = parsed["runs"][1]
+        for leaked in ("hunter2secret", "sk-proj", "A1b2C3d4E5f6G7h8"):
+            self.assertNotIn(leaked, run["command"])
+            self.assertNotIn(leaked, run["summary"])
+            self.assertNotIn(leaked, run["why"])
+        self.assertIn(mask.LEFT_OUT, run["why"])
+
+    def test_unverified_accept_and_invalid_run_exit_code_refused(self) -> None:
+        # All not_checked -> refused for ACCEPT
+        t1, b1, e1 = self._wrap(self._valid_obj(
+            requirements=[{"asked": "x", "status": "not_checked", "where": ""}],
+        ))
+        with self.assertRaises(Refused):
+            review.parse_review(t1, begin_marker=b1, end_marker=e1, expected_commit=COMMIT, executable=True)
+
+        # Executable mode with runs=[] -> refused for ACCEPT (allowed in read-only mode)
+        t2, b2, e2 = self._wrap(self._valid_obj(runs=[]))
+        with self.assertRaises(Refused):
+            review.parse_review(t2, begin_marker=b2, end_marker=e2, expected_commit=COMMIT, executable=True)
+        ok_ro = review.parse_review(t2, begin_marker=b2, end_marker=e2, expected_commit=COMMIT, executable=False)
+        self.assertEqual(ok_ro["verdict"], "ACCEPT")
+
+        # Executable mode with failure-only run (ran=True, exit_code=1) -> refused for ACCEPT
+        t2b, b2b, e2b = self._wrap(self._valid_obj(
+            runs=[{"command": "pytest", "ran": True, "exit_code": 1, "summary": "failed", "why": ""}]
+        ))
+        with self.assertRaises(Refused):
+            review.parse_review(t2b, begin_marker=b2b, end_marker=e2b, expected_commit=COMMIT, executable=True)
+
+        # ran=False with non-null exit_code -> refused
+        t3, b3, e3 = self._wrap(self._valid_obj(
+            runs=[{"command": "pytest", "ran": False, "exit_code": 0, "summary": "", "why": "blocked"}]
+        ))
+        with self.assertRaises(Refused):
+            review.parse_review(t3, begin_marker=b3, end_marker=e3, expected_commit=COMMIT, executable=False)
+
+        # not_met requirement without any finding -> refused
+        t4, b4, e4 = self._wrap(self._valid_obj(
+            verdict="CHANGES",
+            requirements=[{"asked": "x", "status": "not_met", "where": "a.py:1"}],
+            findings=[],
+        ))
+        with self.assertRaises(Refused):
+            review.parse_review(t4, begin_marker=b4, end_marker=e4, expected_commit=COMMIT)
+
+        # One root-cause blocking finding covering [1, 2] passes; unrelated uncovered not_met [3] still fails!
+        f_shared = {
+            "id": "F1", "severity": "major", "location": "a.py:10",
+            "claim": "shared wait-advice bug", "evidence": "probe failed",
+            "recommendation": "compute remaining cooldown", "requirement": [1, 2],
+        }
+        t5, b5, e5 = self._wrap(self._valid_obj(
+            verdict="CHANGES",
+            requirements=[
+                {"asked": "consistent exhaustion messages", "status": "not_met", "where": "a.py:10"},
+                {"asked": "never report 0s retry", "status": "not_met", "where": "a.py:10"},
+            ],
+            findings=[f_shared],
+        ))
+        parsed_shared = review.parse_review(t5, begin_marker=b5, end_marker=e5, expected_commit=COMMIT)
+        self.assertEqual(parsed_shared["verdict"], "CHANGES")
+        self.assertEqual(parsed_shared["findings"][0]["requirement"], [1, 2])
+
+        # Unrelated unmet requirement [3] NOT covered by F1([1, 2]) must fail validation.
+        t6, b6, e6 = self._wrap(self._valid_obj(
+            verdict="CHANGES",
+            requirements=[
+                {"asked": "consistent exhaustion messages", "status": "not_met", "where": "a.py:10"},
+                {"asked": "never report 0s retry", "status": "not_met", "where": "a.py:10"},
+                {"asked": "unrelated unmet req", "status": "not_met", "where": "b.py:5"},
+            ],
+            findings=[f_shared],
+        ))
+        with self.assertRaises(Refused) as ctx_uncov:
+            review.parse_review(t6, begin_marker=b6, end_marker=e6, expected_commit=COMMIT)
+        self.assertIn("[3]", str(ctx_uncov.exception))
+
+        # Invalid list forms ([], duplicates, bool, referencing met req in list) must fail.
+        for bad_req in ([], [1, 1], [True], [1, 99], [1, 2]):
+            reqs_chk = [
+                {"asked": "unmet", "status": "not_met", "where": "a.py:1"},
+                {"asked": "already met", "status": "met", "where": "a.py:2"},
+            ]
+            tb, bb, eb = self._wrap(self._valid_obj(
+                verdict="CHANGES",
+                requirements=reqs_chk,
+                findings=[{**f_shared, "requirement": bad_req}],
+            ))
+            with self.assertRaises(Refused, msg=f"bad_req={bad_req!r}"):
+                review.parse_review(tb, begin_marker=bb, end_marker=eb, expected_commit=COMMIT)
+
+    def test_accept_allows_minor_finding_referencing_met_requirement(self) -> None:
+        minor = {
+            "id": "F1", "severity": "minor", "location": "app.py:12",
+            "claim": "exotic input rejected", "evidence": "Fraction raises ValueError",
+            "recommendation": "document accepted types", "requirement": 1,
+        }
+        obj = self._valid_obj(verdict="ACCEPT", findings=[minor])
+        text, begin, end = self._wrap(obj)
+        parsed = review.parse_review(text, begin_marker=begin, end_marker=end, expected_commit=COMMIT)
+        self.assertEqual(parsed["verdict"], "ACCEPT")
+        self.assertEqual(len(parsed["findings"]), 1)
+
+    def test_accept_forbidden_with_major_or_not_met_or_unresolved_prior(self) -> None:
+        obj1 = self._valid_obj(
+            verdict="ACCEPT",
+            requirements=[{"asked": "fix bug", "status": "not_met", "where": "app.py:12"}],
+        )
+        text, begin, end = self._wrap(obj1)
+        with self.assertRaises(Refused):
+            review.parse_review(text, begin_marker=begin, end_marker=end, expected_commit=COMMIT)
+
+        prior = [{"id": "F1", "severity": "major", "claim": "broken"}]
+        obj2 = self._valid_obj(
+            verdict="ACCEPT",
+            prior=[{"id": "F1", "resolved": False, "reason": "still fails"}],
+        )
+        text2, b2, e2 = self._wrap(obj2)
+        with self.assertRaises(Refused):
+            review.parse_review(text2, begin_marker=b2, end_marker=e2, expected_commit=COMMIT, prior_findings=prior)
+
+    def test_wrong_commit_or_missing_prior_answer_refused(self) -> None:
+        obj = self._valid_obj(target={"kind": "commit", "commit": "b" * 40})
+        text, begin, end = self._wrap(obj)
+        with self.assertRaises(Refused):
+            review.parse_review(text, begin_marker=begin, end_marker=end, expected_commit=COMMIT)
+
+        prior = [{"id": "F1", "severity": "major", "claim": "broken"}]
+        obj2 = self._valid_obj(prior=[])
+        text2, b2, e2 = self._wrap(obj2)
+        with self.assertRaises(Refused):
+            review.parse_review(text2, begin_marker=b2, end_marker=e2, expected_commit=COMMIT, prior_findings=prior)
+
+    def test_changes_requires_blocking_finding_and_rejects_secret_id_and_deep_json(self) -> None:
+        # CHANGES with all requirements met and zero blocking findings is refused.
+        text, begin, end = self._wrap(self._valid_obj(verdict="CHANGES", findings=[]))
+        with self.assertRaises(Refused):
+            review.parse_review(text, begin_marker=begin, end_marker=end, expected_commit=COMMIT)
+
+        # Secret-shaped finding ID is refused.
+        bad_f = {
+            "id": "sk-projA1b2C3d4E5f6G7h8", "severity": "major", "location": "a.py:1",
+            "claim": "x", "evidence": "y", "recommendation": "z", "requirement": None,
+        }
+        t2, b2, e2 = self._wrap(self._valid_obj(verdict="CHANGES", findings=[bad_f]))
+        with self.assertRaises(Refused):
+            review.parse_review(t2, begin_marker=b2, end_marker=e2, expected_commit=COMMIT)
+
+        # Deeply nested JSON raises Refused, never uncaught RecursionError.
+        begin3, end3 = review.make_markers("deep0001")
+        deep = f"{begin3}\n" + "[" * 2000 + "]" * 2000 + f"\n{end3}\n"
+        with self.assertRaises(Refused):
+            review.parse_review(deep, begin_marker=begin3, end_marker=end3, expected_commit=COMMIT)

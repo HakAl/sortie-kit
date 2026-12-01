@@ -1,43 +1,44 @@
-# Reporting a security fault
+# Security Policy
 
-sortie-kit signs authority for coding agents and starts them on your machine,
-so a fault in it can matter. Please report one privately.
+## Scope and Trust Model (v2 Alpha)
 
-## How to report
+`sortie-kit` v2 runs local coding agent CLIs (`claude`, `codex`, `agy`) under the
+developer's own OS account in a local Git repository:
 
-Use GitHub's private vulnerability reporting for this repository,
-https://github.com/HakAl/sortie-kit:
-open the repository's **Security** tab and choose **Report a vulnerability**.
-The report is visible only to the maintainers until a fix is published.
+- **Local unsigned admission:** `sortie run` prints the exact masked command
+  templates (including any `--setup-cmd`) before execution and does not require
+  cryptographic grant signing. The `Admission` interface is isolated so signing
+  can be plugged back in if needed.
+- **Reviewer sandbox reliance:** Executable review (`review-run` mode) exports
+  the candidate commit via `dir_fd` into a short-path scratch copy under `/tmp`
+  and relies on each reviewer CLI's own sandbox (`claude --settings sandbox`,
+  `codex --sandbox workspace-write`). Host-side `HEAD` and `git status` checks
+  are mutation detection, not OS-level containment.
+- **Host Git hardening:** Host Git queries explicitly neutralize repo-local
+  `core.fsmonitor`, `core.hooksPath`, `diff.external`, `textconv`, and
+  `filter.<name>.*` clean/smudge/process commands.
+- **Private raw logs vs masked outputs:** `report.json`, `report.md`, repair
+  prompts, `evidence/builder-claim.md`, admission banners, and CLI refusals
+  pass through shape-based secret masking (`mask.py`). Raw `.stdout.log` and
+  `.stderr.log` files are stored verbatim with mode `0600` inside newly created
+  mode `0700` run directories (`<git-common-dir>/sortie/runs/<run_id>` by
+  default; pre-existing explicit `--out` directories retain their existing
+  directory permissions) for local debugging; do not share raw logs without
+  reviewing them first.
+- **Process-group bounds:** Children run in `process_group=0` and are signaled
+  and reaped together on timeout or stop, but a process group cannot contain a
+  descendant that deliberately calls `setsid()` or `setpgid()`.
 
-Please do not open a public issue or pull request for a security fault, and
-do not put the details in a discussion.
+## Reporting a Vulnerability
 
-## What helps
+Please report security issues privately using GitHub Security Advisories on
+`https://github.com/HakAl/sortie-kit/security/advisories/new` instead of opening
+a public issue.
 
-- The version (`sortie --version`), the operating system and the Python
-  version.
-- Which agent CLIs and profiles were in the seats, built-in or your own.
-- What you did, what happened and what you expected, with the smallest steps
-  that show it.
-- What someone could do with it: for example start a seat that was not
-  signed, run past the signed window, have a review accepted that the
-  reviewer did not give, or read or write outside what the summary said.
+Good reports include:
+- A concrete bypass of `dir_fd` export/symlink containment, host Git filter/hook
+  isolation, `OutDir` symlink safety, or secret masking in masked sinks.
+- Minimal reproduction steps and the commit SHA tested.
 
-Leave keys, passphrases and tokens out of the report. A shift directory can
-hold your direction file, model output and file paths; send parts of it only
-if you are content for the maintainers to read them.
-
-## What to expect
-
-This is an alpha maintained in spare time. Reports are read and answered,
-and no response time is promised. Fixes go into the newest version only;
-earlier alphas are not patched.
-
-## What is not a security fault here
-
-A seat runs under your own configuration of its agent CLI. What that CLI
-allows, and what a model does within it, is not something sortie-kit limits;
-[what a shift can do to your machine](docs/machine.md) says what the
-built-in profiles ask for. A report that a built-in profile asks for more
-than that page says is welcome.
+See [docs/architecture.md](docs/architecture.md) for module boundaries and
+explicit limits.

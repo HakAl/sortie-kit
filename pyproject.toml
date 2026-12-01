@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sortie-kit"
 dynamic = ["version"]
-description = "Bounded agent shifts in your terminal, with file receipts"
+description = "Lean build + executable-review + bounded-repair loop for coding agent CLIs"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -38,4 +38,4 @@ where = ["src"]
 version = {attr = "sortie_kit.__version__"}
 
 [tool.setuptools.package-data]
-sortie_kit = ["data/templates/*", "data/agents/*", "data/profiles/*", "data/receipts/*"]
+sortie_kit = ["data/agents/*", "data/templates/*"]

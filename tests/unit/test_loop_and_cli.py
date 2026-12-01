@@ -1,0 +1,655 @@
+"""Pure unit tests for loop.py and cli.py (zero subprocesses, zero git, zero sleeps)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from sortie_kit import cli, loop, review
+from sortie_kit.models import REVIEW_SCHEMA, ExecResult, LocalAdmission, RunConfig, Seat
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRATCH = ROOT / ".scratch" / "unit-loop"
+
+BASE = "0" * 40
+C1 = "1" * 40
+C2 = "2" * 40
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeTemp:
+    def __init__(self, path: str, *, remove_ok: bool = True, remove_why: str | None = None) -> None:
+        self.path = path
+        self.removed = False
+        self.closed = 0
+        self.remove_ok = remove_ok
+        self.why = remove_why
+        self.last_remove_seconds: float | None = None
+
+    def unreplaced(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed += 1
+
+    def remove(self, seconds: float = 30.0) -> bool:
+        self.last_remove_seconds = seconds
+        self.removed = self.remove_ok
+        return self.remove_ok
+
+
+class FakeGitOps:
+    def __init__(
+        self,
+        heads: list[str],
+        statuses: list[list[str]] | None = None,
+        *,
+        remove_ok: bool = True,
+        bounds_error: str | None = None,
+    ) -> None:
+        self.heads = list(heads)
+        self.statuses = list(statuses or [])
+        self.temps: list[FakeTemp] = []
+        self.staged_calls: list[dict] = []
+        self.bounds_calls: list[tuple[str, float]] = []
+        self.remove_ok = remove_ok
+        self.bounds_error = bounds_error
+
+    def head(self, repo: Path, *, timeout: float = 30.0) -> str:
+        return self.heads.pop(0) if len(self.heads) > 1 else self.heads[0]
+
+    def check_export_bounds(self, repo: Path, commit: str, *, timeout: float = 15.0) -> tuple[int, int]:
+        self.bounds_calls.append((commit, timeout))
+        if self.bounds_error:
+            from sortie_kit.models import Refused
+            raise Refused(self.bounds_error)
+        return (10, 1024)
+
+    def common_dir(self, repo: Path) -> Path:
+        d = repo / ".git"
+        d.mkdir(exist_ok=True)
+        return d
+
+    def status(self, repo: Path) -> list[str]:
+        if not self.statuses:
+            return []
+        return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+
+    def diff_numstat(self, repo: Path, base: str, candidate: str) -> dict[str, int]:
+        return {"files_touched": 1, "lines_added": 10, "lines_deleted": 2}
+
+    def make_temp(self, repo: Path) -> FakeTemp:
+        t = FakeTemp(
+            f"/tmp/sortie-fake-{len(self.temps)}",
+            remove_ok=self.remove_ok,
+            remove_why=None if self.remove_ok else "temp directory entry was replaced",
+        )
+        self.temps.append(t)
+        return t
+
+    def stage_review(self, handle, **kwargs) -> dict:
+        self.staged_calls.append(kwargs)
+        return {
+            "path": handle.path,
+            "candidate_path": handle.path + "/candidate",
+            "tmp_path": handle.path + "/tmp",
+            "skipped": 0,
+            "diff_stats": {"files_touched": 1, "lines_added": 10, "lines_deleted": 2},
+        }
+
+
+class FakeRunner:
+    def __init__(self, responses: list[ExecResult], clock: FakeClock | None = None) -> None:
+        self.responses = list(responses)
+        self.clock = clock
+        self.calls: list[dict] = []
+
+    def run(self, argv: list[str], *, cwd: Path, timeout_seconds: float, env=None) -> ExecResult:
+        self.calls.append({"argv": argv, "cwd": cwd, "timeout": timeout_seconds, "env": env})
+        res = self.responses.pop(0)
+        if self.clock is not None:
+            self.clock.advance(res.elapsed_seconds)
+        return res
+
+
+def _codex_stdout(text: str, tokens_in: int = 100, tokens_out: int = 40) -> bytes:
+    lines = [
+        json.dumps({"type": "turn.started"}),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out}}),
+    ]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _claude_stdout(text: str) -> bytes:
+    line = json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": text,
+        "total_cost_usd": 0.05,
+        "usage": {"input_tokens": 200, "output_tokens": 50},
+    })
+    return (line + "\n").encode()
+
+
+def _review_payload(commit: str, nonce: str, *, verdict: str = "ACCEPT", findings=None, prior=None, req_status="met") -> str:
+    begin, end = review.make_markers(nonce)
+    obj = {
+        "schema": REVIEW_SCHEMA,
+        "verdict": verdict,
+        "target": {"kind": "commit", "commit": commit},
+        "requirements": [{"asked": "do task", "status": req_status, "where": "a.py:1"}],
+        "findings": findings or [],
+        "prior": prior or [],
+        "runs": [{"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+        "examined": ["change.patch"],
+        "not_examined": [],
+    }
+    return f"Reviewed.\n{begin}\n{json.dumps(obj)}\n{end}\n"
+
+
+class LoopAndCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.direction = self.root / "direction.md"
+        self.direction.write_text("Implement feature X cleanly.\n", encoding="utf-8")
+        self.out_dir = self.root / "out"
+
+    def _config(self, **overrides) -> RunConfig:
+        builder = Seat("builder", "codex", "gpt-6.1-sol", "gpt", "builder", "/bin/codex", ("exec", "{model}", "{cwd}", "{prompt}"), "codex-jsonl")
+        reviewer = Seat("reviewer", "claude", "claude-sonnet-5-5", "claude", "review-run", "/bin/claude", ("--print", "{model}", "{prompt}"), "claude-stream")
+        kw = dict(
+            repo=self.repo,
+            direction_path=self.direction,
+            builder=builder,
+            reviewer=reviewer,
+            duration_seconds=1800,
+            review_limit_seconds=600,
+            max_repairs=2,
+            out_dir=self.out_dir,
+        )
+        kw.update(overrides)
+        return RunConfig(**kw)
+
+    def test_round0_changes_then_round1_repair_accepts(self) -> None:
+        clock = FakeClock()
+        nonces = iter(["runid000", "nonce000", "nonce111"])
+        # Sequence of git.head calls:
+        # base_head, round0 after builder, round0 before review, round0 after review,
+        # round1 after builder, round1 before review, round1 after review
+        git = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        f1 = {
+            "id": "F1", "severity": "major", "location": "a.py:5",
+            "claim": "off by one", "evidence": "test failed", "recommendation": "fix index", "requirement": 1,
+        }
+        runner = FakeRunner([
+            ExecResult(0, False, 12.0, _codex_stdout("built v1"), b""),
+            ExecResult(0, False, 8.0, _claude_stdout(_review_payload(C1, "nonce000", verdict="CHANGES", findings=[f1], req_status="not_met")), b""),
+            ExecResult(0, False, 9.0, _codex_stdout("fixed F1"), b""),
+            ExecResult(0, False, 7.0, _claude_stdout(_review_payload(C2, "nonce111", verdict="ACCEPT", prior=[{"id": "F1", "resolved": True, "reason": "fixed"}])), b""),
+        ], clock=clock)
+        buf = io.StringIO()
+        report = loop.run_loop(
+            self._config(),
+            runner=runner,
+            git_ops=git,
+            admission=LocalAdmission(stream=buf),
+            clock=clock,
+            utc_now=lambda: datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc),
+            nonce_fn=lambda: next(nonces),
+        )
+        self.assertTrue(report["accepted"])
+        self.assertEqual(report["stop_reason"], "accepted_round_1")
+        self.assertEqual(report["final_commit"], C2)
+        self.assertEqual(report["repair_rounds"], 1)
+        self.assertTrue(all(t.removed for t in git.temps))
+        self.assertTrue((self.out_dir / "report.json").is_file())
+        self.assertTrue((self.out_dir / "report.md").is_file())
+        self.assertIn("local unsigned admission", buf.getvalue())
+
+    def test_no_new_commit_on_repair_stops_immediately(self) -> None:
+        clock = FakeClock()
+        nonces = iter(["runid001", "nonce000"])
+        git = FakeGitOps([BASE, C1, C1, C1, C1])
+        f1 = {
+            "id": "F1", "severity": "major", "location": "a.py:5",
+            "claim": "broken", "evidence": "fail", "recommendation": "fix", "requirement": 1,
+        }
+        runner = FakeRunner([
+            ExecResult(0, False, 10.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 5.0, _claude_stdout(_review_payload(C1, "nonce000", verdict="CHANGES", findings=[f1], req_status="not_met")), b""),
+            ExecResult(0, False, 5.0, _codex_stdout("forgot to commit"), b""),
+        ], clock=clock)
+        report = loop.run_loop(
+            self._config(),
+            runner=runner,
+            git_ops=git,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock,
+            nonce_fn=lambda: next(nonces),
+        )
+        self.assertFalse(report["accepted"])
+        self.assertEqual(report["stop_reason"], "no_new_commit")
+        self.assertEqual(len(runner.calls), 3)
+
+    def test_live_repo_mutation_fails_closed_and_removes_scratch(self) -> None:
+        clock = FakeClock()
+        nonces = iter(["runid002", "nonce000"])
+        # status calls: after builder ([]), before review ([]), after review ([" M a.py"])
+        git = FakeGitOps([BASE, C1, C1, C1], statuses=[[], [], [" M a.py"]])
+        runner = FakeRunner([
+            ExecResult(0, False, 10.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 5.0, _claude_stdout(_review_payload(C1, "nonce000", verdict="ACCEPT")), b""),
+        ], clock=clock)
+        report = loop.run_loop(
+            self._config(),
+            runner=runner,
+            git_ops=git,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock,
+            nonce_fn=lambda: next(nonces),
+        )
+        self.assertFalse(report["accepted"])
+        self.assertEqual(report["stop_reason"], "repo_mutated")
+        self.assertTrue(git.temps[0].removed)
+
+    def test_max_repairs_exhausted_preserves_commit_and_findings(self) -> None:
+        clock = FakeClock()
+        nonces = iter(["runid003", "nonce000"])
+        git = FakeGitOps([BASE, C1, C1, C1])
+        f1 = {
+            "id": "F1", "severity": "major", "location": "a.py:5",
+            "claim": "bug", "evidence": "fail", "recommendation": "fix", "requirement": 1,
+        }
+        runner = FakeRunner([
+            ExecResult(0, False, 5.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 5.0, _claude_stdout(_review_payload(C1, "nonce000", verdict="CHANGES", findings=[f1], req_status="not_met")), b""),
+        ], clock=clock)
+        report = loop.run_loop(
+            self._config(max_repairs=0),
+            runner=runner,
+            git_ops=git,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock,
+            nonce_fn=lambda: next(nonces),
+        )
+        self.assertFalse(report["accepted"])
+        self.assertEqual(report["stop_reason"], "max_repairs_exhausted")
+        self.assertEqual(report["final_commit"], C1)
+        self.assertEqual(len(report["rounds"][0]["review"]["findings"]), 1)
+
+    def test_cli_dry_run_and_doctor_and_report(self) -> None:
+        which = lambda exe: f"/usr/bin/{exe}" if exe in ("codex", "claude") else None
+        git = FakeGitOps([BASE])
+        admit_buf = io.StringIO()
+        rc = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--dry-run"],
+            which=which,
+            git_ops=git,
+            admission=LocalAdmission(stream=admit_buf),
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("codex", admit_buf.getvalue())
+        self.assertIn("claude", admit_buf.getvalue())
+
+        doc_rc = cli.main(["doctor"], which=which)
+        self.assertEqual(doc_rc, 0)
+
+        # Invalid max-repairs returns exit 2
+        bad_rc = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--max-repairs", "99"],
+            which=which,
+            git_ops=git,
+        )
+        self.assertEqual(bad_rc, 2)
+
+    def test_failed_cleanup_blocks_accept_and_stage_failure_still_writes_report(self) -> None:
+        clock = FakeClock()
+        nonces = iter(["runid004", "nonce000"])
+        git = FakeGitOps([BASE, C1, C1, C1])
+        runner = FakeRunner([
+            ExecResult(0, False, 10.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 5.0, _claude_stdout(_review_payload(C1, "nonce000", verdict="ACCEPT")), b"", cleanup_confirmed=False),
+        ], clock=clock)
+        report = loop.run_loop(
+            self._config(),
+            runner=runner,
+            git_ops=git,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock,
+            nonce_fn=lambda: next(nonces),
+        )
+        self.assertFalse(report["accepted"])
+        self.assertEqual(report["stop_reason"], "review_cleanup_failed")
+        self.assertFalse(report["rounds"][0]["review"]["scratch_removed"])
+
+        # Budget exhausted right after builder must NOT grant extra review time.
+        clock2 = FakeClock()
+        nonces2 = iter(["runid005", "nonce000"])
+        git2 = FakeGitOps([BASE, C1])
+        runner2 = FakeRunner([ExecResult(0, False, 59.0, _codex_stdout("built"), b"")], clock=clock2)
+        rep2 = loop.run_loop(
+            self._config(duration_seconds=60, out_dir=self.root / "out2"),
+            runner=runner2,
+            git_ops=git2,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock2,
+            nonce_fn=lambda: next(nonces2),
+        )
+        self.assertFalse(rep2["accepted"])
+        self.assertEqual(rep2["stop_reason"], "budget_exhausted")
+        self.assertTrue((self.root / "out2" / "report.json").is_file())
+
+        # Post-build staging refusal still finalizes report.json & report.md.
+        from sortie_kit.models import Refused
+
+        class FailingStageGit(FakeGitOps):
+            def stage_review(self, handle, **kwargs):
+                raise Refused("export refused for test")
+
+        clock3 = FakeClock()
+        rep3 = loop.run_loop(
+            self._config(out_dir=self.root / "out3"),
+            runner=FakeRunner([ExecResult(0, False, 5.0, _codex_stdout("built"), b"")], clock=clock3),
+            git_ops=FailingStageGit([BASE, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock3,
+            nonce_fn=lambda: "runid006",
+        )
+        self.assertFalse(rep3["accepted"])
+        self.assertEqual(rep3["stop_reason"], "stage_or_setup_failed")
+        self.assertTrue((self.root / "out3" / "report.json").is_file())
+
+    def test_report_masking_cleanup_and_budget_guards(self) -> None:
+        # 1. Disclosed/not_checked ACCEPT prints visibly in report.md and sets counts in report.json.
+        clock = FakeClock()
+        nonces = iter(["runid100", "nonce100"])
+        git = FakeGitOps([BASE, C1, C1, C1])
+        begin, end = review.make_markers("nonce100")
+        rev_obj = {
+            "schema": REVIEW_SCHEMA, "verdict": "ACCEPT",
+            "target": {"kind": "commit", "commit": C1},
+            "requirements": [
+                {"asked": "core logic", "status": "met", "where": "a.py:1"},
+                {"asked": "socket test", "status": "disclosed", "where": "sandbox blocked bind"},
+            ],
+            "findings": [], "prior": [],
+            "runs": [{"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+            "examined": ["change.patch"], "not_examined": [],
+        }
+        admit_buf = io.StringIO()
+        prog_buf = io.StringIO()
+        secret_seat = Seat(
+            "builder", "codex", "gpt-6.1-sol", "gpt", "builder", "/bin/codex",
+            ("exec", "--password", "hunter2secret", "--api-key", "plainsecret99", "{model}", "{prompt}"), "codex-jsonl",
+        )
+        # Build a claim where a secret spans the -12000 boundary.
+        boundary_claim = ("x" * 50 + "\n") * 10 + "password=BOUNDARYSECRET99\n" + ("y" * 11990)
+        rep = loop.run_loop(
+            self._config(builder=secret_seat, setup_cmd="echo hi --token plainsecret99", out_dir=self.root / "out_disc"),
+            runner=FakeRunner([
+                ExecResult(0, False, 5.0, _codex_stdout(boundary_claim), b""),
+                ExecResult(0, False, 1.0, b"setup ok", b""),
+                ExecResult(0, False, 4.0, _claude_stdout(f"{begin}\n{json.dumps(rev_obj)}\n{end}\n"), b""),
+            ], clock=clock),
+            git_ops=git,
+            admission=LocalAdmission(stream=admit_buf),
+            clock=clock,
+            nonce_fn=lambda: next(nonces),
+            progress=prog_buf,
+        )
+        self.assertTrue(rep["accepted"])
+        self.assertEqual(rep["accepted_disclosed"], 1)
+        md = (self.root / "out_disc" / "report.md").read_text(encoding="utf-8")
+        self.assertIn("ACCEPTED (1 disclosed)", md)
+        self.assertIn("socket test", md)
+        # LocalAdmission printed masked setup_cmd; report.json masked split-flag argv_template; boundary-cut claim masked.
+        self.assertIn("setup_cmd:", admit_buf.getvalue())
+        self.assertNotIn("plainsecret99", admit_buf.getvalue())
+        rep_json_text = (self.root / "out_disc" / "report.json").read_text(encoding="utf-8")
+        self.assertNotIn("hunter2secret", rep_json_text)
+        self.assertNotIn("plainsecret99", rep_json_text)
+        self.assertNotIn("BOUNDARYSECRET99", git.staged_calls[0]["builder_claim_text"])
+        self.assertIn("[sortie] round 0: builder", prog_buf.getvalue())
+        # Reusing occupied --out containing report.json is refused.
+        from sortie_kit.models import Refused
+        with self.assertRaises(Refused):
+            loop.run_loop(
+                self._config(out_dir=self.root / "out_disc"),
+                runner=FakeRunner([]),
+                git_ops=FakeGitOps([BASE]),
+                admission=LocalAdmission(stream=io.StringIO()),
+                progress=io.StringIO(),
+            )
+
+        # 2. Repair-builder timeout labels stop_reason as builder_timeout (not no_new_commit).
+        clock2 = FakeClock()
+        nonces2 = iter(["runid101", "nonce101"])
+        f1 = {"id": "F1", "severity": "major", "location": "a.py:1", "claim": "bug", "evidence": "fail", "recommendation": "fix", "requirement": 1}
+        rep2 = loop.run_loop(
+            self._config(out_dir=self.root / "out_bto"),
+            runner=FakeRunner([
+                ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(_review_payload(C1, "nonce101", verdict="CHANGES", findings=[f1], req_status="not_met")), b""),
+                ExecResult(-15, True, 100.0, b'{"type":"tool_progress"}\n', b""),
+            ], clock=clock2),
+            git_ops=FakeGitOps([BASE, C1, C1, C1, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock2,
+            nonce_fn=lambda: next(nonces2),
+            progress=io.StringIO(),
+        )
+        self.assertEqual(rep2["stop_reason"], "builder_timeout")
+        # Raw JSONL stream heartbeat should NOT be dumped as builder_error_tail.
+        self.assertEqual(rep2["rounds"][1]["builder_error_tail"], [])
+
+        # 3. Unconfirmed scratch removal refuses ACCEPT.
+        clock3 = FakeClock()
+        nonces3 = iter(["runid102", "nonce102"])
+        rep3 = loop.run_loop(
+            self._config(out_dir=self.root / "out_sfail"),
+            runner=FakeRunner([
+                ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(_review_payload(C1, "nonce102", verdict="ACCEPT")), b""),
+            ], clock=clock3),
+            git_ops=FakeGitOps([BASE, C1, C1, C1], remove_ok=False),
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock3,
+            nonce_fn=lambda: next(nonces3),
+            progress=io.StringIO(),
+        )
+        self.assertFalse(rep3["accepted"])
+        self.assertEqual(rep3["stop_reason"], "scratch_cleanup_failed")
+        self.assertIn("replaced", rep3["rounds"][0]["review"]["scratch_remove_error"])
+
+        # 4. Malformed report.json (syntax or nested AttributeError) returns exit 2 cleanly in `sortie report`.
+        bad_dir = self.root / "bad_rep"
+        bad_dir.mkdir()
+        (bad_dir / "report.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(cli.main(["report", str(bad_dir)]), 2)
+        bad_dir2 = self.root / "bad_rep2"
+        bad_dir2.mkdir()
+        (bad_dir2 / "report.json").write_text(json.dumps({"accepted": True, "rounds": [{"round": 0, "review": "bad"}]}), encoding="utf-8")
+        self.assertEqual(cli.main(["report", str(bad_dir2)]), 2)
+
+        # 5. KeyboardInterrupt during review still records round + final_commit + scratch_removed=False.
+        class InterruptRunner:
+            def __init__(self) -> None:
+                self.n = 0
+            def run(self, argv, *, cwd, timeout_seconds, env=None):
+                self.n += 1
+                if self.n == 1:
+                    return ExecResult(0, False, 5.0, _codex_stdout("v1"), b"")
+                raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            loop.run_loop(
+                self._config(out_dir=self.root / "out_kb"),
+                runner=InterruptRunner(),
+                git_ops=FakeGitOps([BASE, C1, C1]),
+                admission=LocalAdmission(stream=io.StringIO()),
+                clock=FakeClock(),
+                nonce_fn=lambda: "kb000001",
+                progress=io.StringIO(),
+            )
+        kb_rep = json.loads((self.root / "out_kb" / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(kb_rep["stop_reason"], "interrupted")
+        self.assertEqual(kb_rep["final_commit"], C1)
+        self.assertEqual(kb_rep["rounds_completed"], 1)
+        self.assertFalse(kb_rep["rounds"][0]["review"]["scratch_removed"])
+
+    def test_preflight_export_bounds_and_cleanup_budget_and_caveat_warnings(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+
+        which = lambda exe: f"/usr/bin/{exe}" if exe in ("codex", "claude") else None
+        msg = "baseline commit 000000000000 has 32,100 files (275.7 MiB), exceeding export limit (20,000 files / 256 MiB)"
+
+        # 1. Oversized baseline refuses before admission, runner, or --out creation (normal AND --dry-run).
+        for extra_flag in ([], ["--dry-run"]):
+            out_dir = self.root / ("out_pre_dry" if extra_flag else "out_pre")
+            git = FakeGitOps([BASE], bounds_error=msg)
+            runner = FakeRunner([])
+            admit_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = cli.main(
+                    ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--out", str(out_dir), *extra_flag],
+                    which=which, runner=runner, git_ops=git, admission=LocalAdmission(stream=admit_buf),
+                )
+            self.assertEqual(rc, 2)
+            self.assertEqual(admit_buf.getvalue(), "")
+            self.assertEqual(runner.calls, [])
+            self.assertFalse(out_dir.exists())
+            self.assertIn("32,100 files (275.7 MiB)", err_buf.getvalue())
+
+        # 2. Cleanup budget tracks remaining run deadline without overrunning (0.5s left -> 0.5s cleanup budget).
+        clock_tight = FakeClock()
+        nonces_tight = iter(["runid200", "nonce200"])
+        git_tight = FakeGitOps([BASE, C1, C1, C1])
+        runner_tight = FakeRunner([
+            ExecResult(0, False, 40.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 19.5, _claude_stdout(_review_payload(C1, "nonce200", verdict="ACCEPT")), b""),
+        ], clock=clock_tight)
+        rep_tight = loop.run_loop(
+            self._config(duration_seconds=60, out_dir=self.root / "out_tight"),
+            runner=runner_tight, git_ops=git_tight, admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock_tight, nonce_fn=lambda: next(nonces_tight), progress=io.StringIO(),
+        )
+        self.assertTrue(rep_tight["accepted"])
+        self.assertAlmostEqual(git_tight.temps[0].last_remove_seconds, 0.5)
+
+        # 2b. When < 0.05s remains (0.04s left), skip remove(), close handle once, and fail closed without overrunning.
+        clock_over = FakeClock()
+        nonces_over = iter(["runid200b", "nonce200b"])
+        git_over = FakeGitOps([BASE, C1, C1, C1])
+        runner_over = FakeRunner([
+            ExecResult(0, False, 40.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 19.96, _claude_stdout(_review_payload(C1, "nonce200b", verdict="ACCEPT")), b""),
+        ], clock=clock_over)
+        rep_over = loop.run_loop(
+            self._config(duration_seconds=60, out_dir=self.root / "out_over"),
+            runner=runner_over, git_ops=git_over, admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock_over, nonce_fn=lambda: next(nonces_over), progress=io.StringIO(),
+        )
+        self.assertFalse(rep_over["accepted"])
+        self.assertEqual(rep_over["stop_reason"], "scratch_cleanup_failed")
+        self.assertIsNone(git_over.temps[0].last_remove_seconds)
+        self.assertEqual(git_over.temps[0].closed, 1)
+        self.assertIn("budget exhausted", rep_over["rounds"][0]["review"]["scratch_remove_error"])
+
+        # 3. Repair-round ACCEPT warning lists ONLY accepting round caveats before '## Round 0',
+        #    and CLI warns on stderr ONLY for accepted runs with caveats (exit still 0).
+        begin0, end0 = review.make_markers("n201a")
+        begin1, end1 = review.make_markers("n201b")
+        r0_obj = {
+            "schema": REVIEW_SCHEMA, "verdict": "CHANGES", "target": {"kind": "commit", "commit": C1},
+            "requirements": [
+                {"asked": "core logic", "status": "not_met", "where": "a.py:1"},
+                {"asked": "round0 only caveat", "status": "not_checked", "where": "old check"},
+            ],
+            "findings": [{"id": "F1", "severity": "major", "location": "a.py:1", "claim": "bug", "evidence": "fail", "recommendation": "fix", "requirement": 1}],
+            "prior": [], "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "fail", "why": ""}],
+            "examined": ["change.patch"], "not_examined": [],
+        }
+        r1_obj = {
+            "schema": REVIEW_SCHEMA, "verdict": "ACCEPT", "target": {"kind": "commit", "commit": C2},
+            "requirements": [
+                {"asked": "core logic", "status": "met", "where": "a.py:1"},
+                {"asked": "contract suite pass", "status": "not_checked", "where": "sandbox denied bind"},
+            ],
+            "findings": [], "prior": [{"id": "F1", "resolved": True, "reason": "fixed"}],
+            "runs": [{"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+            "examined": ["change.patch"], "not_examined": ["generic no-push reminder"],
+        }
+        clock_cav = FakeClock()
+        nonces_cav = iter(["runid201", "n201a", "n201b"])
+        git_cav = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        runner_cav = FakeRunner([
+            ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+            ExecResult(0, False, 4.0, _claude_stdout(f"{begin0}\n{json.dumps(r0_obj)}\n{end0}\n"), b""),
+            ExecResult(0, False, 5.0, _codex_stdout("v2"), b""),
+            ExecResult(0, False, 4.0, _claude_stdout(f"{begin1}\n{json.dumps(r1_obj)}\n{end1}\n"), b""),
+        ], clock=clock_cav)
+        out_cav = self.root / "out_cav"
+        rep_cav = loop.run_loop(
+            self._config(out_dir=out_cav), runner=runner_cav, git_ops=git_cav,
+            admission=LocalAdmission(stream=io.StringIO()), clock=clock_cav,
+            nonce_fn=lambda: next(nonces_cav), progress=io.StringIO(),
+        )
+        self.assertTrue(rep_cav["accepted"])
+        self.assertEqual(git_cav.temps[0].last_remove_seconds, 30.0)
+        md_cav = (out_cav / "report.md").read_text(encoding="utf-8")
+        before_r0 = md_cav.split("## Round 0", 1)[0]
+        self.assertIn("WARNING: Accepted with unchecked or disclosed requirements", before_r0)
+        self.assertIn("contract suite pass", before_r0)
+        self.assertNotIn("round0 only caveat", before_r0)
+        self.assertIn("- Not examined: generic no-push reminder", md_cav)
+
+        # Saved report without top-level caveat counts still falls back to accepting round.
+        legacy = dict(rep_cav)
+        legacy.pop("accepted_not_checked", None)
+        legacy.pop("accepted_disclosed", None)
+        legacy_md = loop.render_report_md(legacy)
+        self.assertIn("ACCEPTED (1 not_checked)", legacy_md)
+        self.assertIn("contract suite pass", legacy_md.split("## Round 0", 1)[0])
+
+        # CLI stderr warns ONLY on accepted run with caveats (exit 0), not on an end-to-end clean ACCEPT.
+        orig_run = loop.run_loop
+        try:
+            loop.run_loop = lambda cfg, **kw: rep_cav  # type: ignore[assignment]
+            out_s, err_s = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_s), redirect_stderr(err_s):
+                rc1 = cli.main(["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol"], which=which)
+            self.assertEqual(rc1, 0)
+            self.assertIn("sortie: warning: accepted with 1 not_checked, 0 disclosed", err_s.getvalue())
+
+            clean_rounds = [dict(rep_cav["rounds"][-1], review=dict(rep_cav["rounds"][-1]["review"], requirements=[{"asked": "core logic", "status": "met", "where": "a.py:1"}]))]
+            clean_rep = dict(rep_cav, accepted_not_checked=0, accepted_disclosed=0, rounds=clean_rounds)
+            loop.run_loop = lambda cfg, **kw: clean_rep  # type: ignore[assignment]
+            out_s2, err_s2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_s2), redirect_stderr(err_s2):
+                rc2 = cli.main(["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol"], which=which)
+            self.assertEqual(rc2, 0)
+            self.assertNotIn("WARNING:", out_s2.getvalue())
+            self.assertNotIn("sortie: warning:", err_s2.getvalue())
+        finally:
+            loop.run_loop = orig_run  # type: ignore[assignment]
