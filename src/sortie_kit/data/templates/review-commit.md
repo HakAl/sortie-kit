@@ -12,7 +12,7 @@ $TIME_LIMIT
 - `brief.md`: the developer's direction and requirements for this task.
 - `change.patch`: the full diff from the base commit to the candidate commit.
 - `candidate/`: exported snapshot of the candidate commit (no `.git` directory).
-- `evidence/HOST.md`: host-recorded Git metadata (live branch, base/candidate SHAs, commit list from base to candidate, diff stats, working tree status).
+- `evidence/HOST.md`: host-recorded Git metadata (live branch, base/candidate SHAs, commit list from base to candidate with builder-written subjects, diff stats, working tree status).
 - `evidence/builder-claim.md`: optional masked tail of the builder's final output.
 - `runs/` and `tmp/`: empty directories for your own temporary files if running commands.
 

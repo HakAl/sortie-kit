@@ -2,7 +2,7 @@
 
 Placed under /tmp (e.g. /private/tmp/sortie-XXXXXXXX on macOS, ~28 bytes) so tests
 that bind AF_UNIX sockets (103-byte limit) or expect to run outside any Git checkout
-work reliably. Every operation inside the directory goes through its open dir_fd.
+work reliably. Core staging and removal inside the directory go through its open dir_fd.
 """
 from __future__ import annotations
 

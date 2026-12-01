@@ -290,6 +290,62 @@ class RealOsIntegrationTests(unittest.TestCase):
         self.assertEqual(br, "detached")
         self.assertEqual([subj for _, subj in (commits or [])], ["task 1: add helper", "task 2: wire add"])
 
+    def test_throwaway_repos_real_git_config_commit_override_and_cleanup(self) -> None:
+        repo = self.root / "repo_throwaway"
+        base = _init_repo(repo)
+        scratch = temp_dir.make_temp_dir(repo)
+        scratch_path = Path(scratch.path)
+        try:
+            self.assertTrue(loop.RealGitOps().init_throwaway_repos(scratch, timeout=10.0))
+            export.stage_review_copy(
+                scratch, repo=repo, base_commit=base, candidate_commit=base,
+                direction_text="test", review_md_text="review", host_md_text="host",
+            )
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            fake_home = self.root / "fake_home"
+            fake_home.mkdir()
+            (fake_home / ".gitconfig").write_text(
+                "[commit]\n\tgpgsign = true\n[user]\n\tname = GlobalWrong\n\temail = wrong@localhost\n",
+                encoding="utf-8",
+            )
+            clean_env["HOME"] = str(fake_home)
+            clean_env["GIT_TERMINAL_PROMPT"] = "0"
+
+            for name in ("r1", "r2", "r3"):
+                rdir = scratch_path / "repos" / name
+                self.assertTrue((rdir / ".git").is_dir())
+                # Empty (no commits), fixed branch 'main', no remotes, no hooks.
+                rev = subprocess.run(["git", "-C", str(rdir), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True, env=clean_env)
+                self.assertNotEqual(rev.returncode, 0)
+                sym = subprocess.run(["git", "-C", str(rdir), "symbolic-ref", "--short", "HEAD"], check=True, capture_output=True, text=True, env=clean_env)
+                self.assertEqual(sym.stdout.strip(), "main")
+                rem = subprocess.run(["git", "-C", str(rdir), "remote", "-v"], check=True, capture_output=True, text=True, env=clean_env)
+                self.assertEqual(rem.stdout.strip(), "")
+                hooks_dir = rdir / ".git" / "hooks"
+                self.assertEqual(list(hooks_dir.iterdir()) if hooks_dir.exists() else [], [])
+                # Exact local config values written by host.
+                for key, expected in (
+                    ("user.name", "sortie-review"),
+                    ("user.email", "sortie@localhost"),
+                    ("commit.gpgsign", "false"),
+                    ("tag.gpgsign", "false"),
+                    ("core.hooksPath", "/dev/null"),
+                ):
+                    val = subprocess.run(["git", "-C", str(rdir), "config", "--local", "--get", key], check=True, capture_output=True, text=True, env=clean_env)
+                    self.assertEqual(val.stdout.strip(), expected)
+
+            # git add + git commit works in r1 with GIT_* unset and HOME global commit.gpgsign=true.
+            r1 = scratch_path / "repos" / "r1"
+            (r1 / "sample.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(r1), "add", "sample.txt"], check=True, capture_output=True, text=True, env=clean_env)
+            subprocess.run(["git", "-C", str(r1), "commit", "-qm", "throwaway commit"], check=True, capture_output=True, text=True, env=clean_env)
+            author = subprocess.run(["git", "-C", str(r1), "log", "-1", "--format=%an <%ae>"], check=True, capture_output=True, text=True, env=clean_env)
+            self.assertEqual(author.stdout.strip(), "sortie-review <sortie@localhost>")
+        finally:
+            removed = scratch.remove()
+        self.assertTrue(removed)
+        self.assertFalse(scratch_path.exists())
+
     def test_host_git_disables_filters_and_outdir_handles_symlinks_and_tmp(self) -> None:
         from sortie_kit import report as report_mod
 
@@ -373,6 +429,22 @@ class RealOsIntegrationTests(unittest.TestCase):
         _, commits_rep = git_ops.git_branch_and_commits(repo, c3, signed_sha)
         self.assertFalse(marker.exists(), "host git log executed repo-local gpg.program after replace")
         self.assertEqual(commits_rep, [(signed_sha, "signed commit")])
+        # Legacy .git/info/grafts cannot hide an intermediate commit from host git log.
+        after_signed = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=f"tree {tree}\nparent {signed_sha}\nauthor T <t@localhost> 1700000003 +0000\ncommitter T <t@localhost> 1700000003 +0000\n\nafter signed\n",
+            text=True, check=True, capture_output=True, timeout=10,
+        ).stdout.strip()
+        (repo / ".git" / "info" / "grafts").write_text(f"{after_signed} {c3}\n", encoding="utf-8")
+        plain_grafted = _git(repo, "-c", "log.showSignature=false", "rev-list", f"{c3}..{after_signed}").splitlines()
+        self.assertEqual(plain_grafted, [after_signed])
+        _, commits_graft = git_ops.git_branch_and_commits(repo, c3, after_signed)
+        self.assertEqual(commits_graft, [(signed_sha, "signed commit"), (after_signed, "after signed")])
+        # Failing host git call must preserve 'fatal:' and not be truncated by grafts deprecation advice.
+        with self.assertRaises(Refused) as bad_ctx:
+            git_ops.git_run(repo, ["log", "-1", "f" * 40])
+        self.assertIn("fatal:", str(bad_ctx.exception))
+        self.assertNotIn("grafts", str(bad_ctx.exception).lower())
 
         # OutDir refuses direct symlink, deep symlink a/b/c/d, preserves pre-existing mode, and allows /tmp/<name>.
         victim = self.root / "victim_dir"

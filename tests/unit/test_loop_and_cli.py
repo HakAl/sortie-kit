@@ -65,6 +65,8 @@ class FakeGitOps:
         self.temps: list[FakeTemp] = []
         self.staged_calls: list[dict] = []
         self.bounds_calls: list[tuple[str, float]] = []
+        self.throwaway_calls: list[float] = []
+        self.throwaway_ok = True
         self.remove_ok = remove_ok
         self.bounds_error = bounds_error
 
@@ -93,6 +95,10 @@ class FakeGitOps:
 
     def branch_and_commits(self, repo: Path, base: str, candidate: str, *, timeout: float = 5.0) -> tuple[str | None, list[tuple[str, str]] | None]:
         return None, None
+
+    def init_throwaway_repos(self, handle, *, timeout: float = 5.0) -> bool:
+        self.throwaway_calls.append(timeout)
+        return self.throwaway_ok
 
     def make_temp(self, repo: Path) -> FakeTemp:
         t = FakeTemp(
@@ -1172,3 +1178,90 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertTrue(res2["accepted"])
         self.assertEqual(git2.meta_timeouts, [])
         self.assertAlmostEqual(git2.staged_calls[0]["seconds"], 5.0, places=3)
+
+    def test_throwaway_repos_executable_readonly_failure_and_helper(self) -> None:
+        from sortie_kit import git_ops
+        from sortie_kit.models import Refused
+
+        # 1. Executable staging calls init_throwaway_repos; on success HOST.md has no unavailable line.
+        clock = FakeClock()
+        nonces = iter(["run-tr-1", "n-tr-1"])
+        git_exec = FakeGitOps([BASE, C1, C1])
+        runner = FakeRunner([
+            ExecResult(0, False, 5.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 2.0, _claude_stdout(_review_payload(C1, "n-tr-1", verdict="ACCEPT")), b""),
+        ], clock=clock)
+        res = loop.run_loop(
+            self._config(out_dir=self.root / "out-tr-1"), runner=runner, git_ops=git_exec,
+            admission=LocalAdmission(stream=io.StringIO()), clock=clock, nonce_fn=lambda: next(nonces),
+        )
+        self.assertTrue(res["accepted"])
+        self.assertEqual(len(git_exec.throwaway_calls), 1)
+        self.assertNotIn("Throwaway Git repositories: unavailable", git_exec.staged_calls[0]["host_md_text"])
+        self.assertIn("repos/r1", git_exec.staged_calls[0]["review_md_text"])
+
+        # 2. Failure to create throwaway repos records unavailable line in HOST.md and omits repos/r1 from REVIEW.md.
+        clock2 = FakeClock()
+        nonces2 = iter(["run-tr-2", "n-tr-2"])
+        git_fail = FakeGitOps([BASE, C1, C1])
+        git_fail.throwaway_ok = False
+        runner2 = FakeRunner([
+            ExecResult(0, False, 5.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 2.0, _claude_stdout(_review_payload(C1, "n-tr-2", verdict="ACCEPT")), b""),
+        ], clock=clock2)
+        res2 = loop.run_loop(
+            self._config(out_dir=self.root / "out-tr-2"), runner=runner2, git_ops=git_fail,
+            admission=LocalAdmission(stream=io.StringIO()), clock=clock2, nonce_fn=lambda: next(nonces2),
+        )
+        self.assertTrue(res2["accepted"])
+        self.assertEqual(len(git_fail.throwaway_calls), 1)
+        self.assertIn("- Throwaway Git repositories: unavailable", git_fail.staged_calls[0]["host_md_text"])
+        self.assertNotIn("repos/r1", git_fail.staged_calls[0]["review_md_text"])
+        self.assertIn("No throwaway Git repository is available", git_fail.staged_calls[0]["review_md_text"])
+
+        # 3. Read-only staging does NOT call init_throwaway_repos and emits no unavailable line.
+        clock3 = FakeClock()
+        nonces3 = iter(["run-tr-3", "n-tr-3"])
+        git_ro = FakeGitOps([BASE, C1, C1])
+        ro_reviewer = Seat("reviewer", "claude", "claude-sonnet-5-5", "claude", "review-read", "/bin/claude", ("--print", "{model}", "{prompt}"), "claude-stream")
+        ro_payload = _review_payload(C1, "n-tr-3", verdict="ACCEPT")
+        ro_obj = json.loads(ro_payload.split("\n")[2])
+        ro_obj["runs"] = []
+        b_m, e_m = review.make_markers("n-tr-3")
+        ro_text = f"Reviewed.\n{b_m}\n{json.dumps(ro_obj)}\n{e_m}\n"
+        runner3 = FakeRunner([
+            ExecResult(0, False, 5.0, _codex_stdout("built"), b""),
+            ExecResult(0, False, 2.0, _claude_stdout(ro_text), b""),
+        ], clock=clock3)
+        res3 = loop.run_loop(
+            self._config(out_dir=self.root / "out-tr-3", reviewer=ro_reviewer), runner=runner3, git_ops=git_ro,
+            admission=LocalAdmission(stream=io.StringIO()), clock=clock3, nonce_fn=lambda: next(nonces3),
+        )
+        self.assertTrue(res3["accepted"])
+        self.assertEqual(git_ro.throwaway_calls, [])
+        self.assertNotIn("Throwaway Git repositories", git_ro.staged_calls[0]["host_md_text"])
+
+        # 4. git_ops.init_throwaway_repos cleans up partial repos on failure and respects 0 timeout.
+        orig_git_run = git_ops.git_run
+        try:
+            scratch_a = self.root / "tr-zero"
+            scratch_a.mkdir()
+            calls: list[list[str]] = []
+            git_ops.git_run = lambda repo, args, **kw: (calls.append(args), (b"", False))[1]  # type: ignore[assignment]
+            self.assertFalse(git_ops.init_throwaway_repos(scratch_a, timeout=0.0))
+            self.assertEqual(calls, [])
+            self.assertFalse((scratch_a / "repos").exists())
+
+            scratch_b = self.root / "tr-partial"
+            scratch_b.mkdir()
+            def _fail_r2(repo, args, **kw):
+                if repo.name == "r2":
+                    raise Refused("r2 failed")
+                (repo / ".git").mkdir()
+                (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+                return b"", False
+            git_ops.git_run = _fail_r2  # type: ignore[assignment]
+            self.assertFalse(git_ops.init_throwaway_repos(scratch_b, timeout=5.0))
+            self.assertFalse((scratch_b / "repos").exists())
+        finally:
+            git_ops.git_run = orig_git_run  # type: ignore[assignment]

@@ -77,14 +77,26 @@ def render_repair_prompt(
 def render_review_prompt(
     *, commit: str, nonce: str, executable: bool,
     prior_findings: list[dict[str, Any]] | None = None, review_limit_seconds: float | None = None,
+    throwaway_repos: bool = True,
 ) -> str:
     begin, end = make_markers(nonce)
     if executable:
+        git_clause = (
+            "For a check that needs a real Git repository, use `repos/r1` to `repos/r3` (empty, "
+            "writable, yours to commit in; `git worktree add` works after a first commit). "
+            "When code under review must be exercised against a Git repository to show behavior, run it in `repos/`; judging that by reading alone is `not_checked`."
+            if throwaway_repos else
+            "No throwaway Git repository is available; when code under review must be exercised "
+            "against a Git repository to show behavior, mark that requirement `not_checked`."
+        )
         mode_rules = (
             "- `candidate/` is a disposable scratch copy of the candidate commit. You SHOULD run "
             "the project's tests and targeted counterexamples inside `candidate/` (using `tmp/` for "
-            "temporary files). Do not modify anything outside this review directory, do not commit, "
-            "push, use the network, or start another agent."
+            "temporary files). Do not modify anything outside this review directory, do not commit to "
+            "the live repository, push, use the network, or start another agent.\n"
+            "- `candidate/` is not a Git repository and `git init` may be denied by the sandbox. "
+            "Facts in `evidence/HOST.md` (live branch, commit list, working tree state) were read by the host "
+            f"and can be cited for requirements about the builder's commits and tree without running Git. {git_clause}"
         )
         verify_step = (
             "Run the project's test suite and targeted edge-case checks inside `candidate/` "

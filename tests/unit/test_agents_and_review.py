@@ -125,7 +125,7 @@ class ReviewContractTests(unittest.TestCase):
         self.assertIn("explicitly requested deliverable", prompt)
         self.assertIn("incidental procedural reminders", prompt)
         self.assertIn("live branch", prompt)
-        self.assertIn("commit list from base to candidate", prompt)
+        self.assertIn("commit list from base to candidate with builder-written subjects", prompt)
         self.assertIn("candidate/", prompt)
         self.assertIn("10m 0s", prompt)
         self.assertIn("===BEGIN-SORTIE-REVIEW-deadbeef===", prompt)
@@ -134,8 +134,28 @@ class ReviewContractTests(unittest.TestCase):
         self.assertNotIn("```", between)
         self.assertIn("the verdict is `UNVERIFIED`", prompt)
         self.assertIn("Record at least one attempt.", prompt)
+        self.assertIn("do not commit to the live repository", prompt)
+        self.assertIn("repos/r1", prompt)
+        self.assertIn("repos/r3", prompt)
+        self.assertIn("yours to commit in", prompt)
+        self.assertIn("git worktree add` works after a first commit", prompt)
+        self.assertIn("without running Git", prompt)
+        self.assertIn("run it in `repos/`; judging that by reading alone is `not_checked`", prompt)
+        no_repo_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, review_limit_seconds=600, throwaway_repos=False,
+        )
+        self.assertNotIn("repos/r1", no_repo_prompt)
+        self.assertIn("No throwaway Git repository is available", no_repo_prompt)
+        self.assertIn("without running Git", no_repo_prompt)
+        self.assertIn("mark that requirement `not_checked`", no_repo_prompt)
         ro_prompt = review.render_review_prompt(commit=COMMIT, nonce="deadbeef", executable=False, review_limit_seconds=600)
         self.assertNotIn("UNVERIFIED", ro_prompt)
+        self.assertNotIn("repos/r1", ro_prompt)
+        self.assertNotIn("No throwaway Git repository is available", ro_prompt)
+        self.assertNotIn("yours to commit in", ro_prompt)
+        self.assertNotIn("without running Git", ro_prompt)
+        self.assertNotIn("git worktree add", ro_prompt)
+        self.assertNotIn("git init", ro_prompt)
 
     def test_repair_prompt_preserves_requirement_indices_and_forbids_external_agents(self) -> None:
         rev = {

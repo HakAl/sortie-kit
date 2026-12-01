@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 
 from .models import Refused
@@ -18,6 +19,7 @@ SAFE_GIT_PAIRS: tuple[tuple[str, str], ...] = (
     ("diff.external", ""),
     ("core.autocrlf", "false"),
     ("log.showSignature", "false"),
+    ("advice.graftFileDeprecated", "false"),
 )
 
 
@@ -26,7 +28,7 @@ def git_env(extra_pairs: tuple[tuple[str, str], ...] = ()) -> dict[str, str]:
     pairs = SAFE_GIT_PAIRS + extra_pairs
     env.update(
         GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1",
-        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_COUNT=str(len(pairs)),
+        GIT_GRAFT_FILE="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_COUNT=str(len(pairs)),
     )
     for idx, (key, val) in enumerate(pairs):
         env[f"GIT_CONFIG_KEY_{idx}"] = key
@@ -162,3 +164,24 @@ def git_branch_and_commits(
         except Refused:
             pass
     return branch, commits
+
+
+THROWAWAY_CONFIG = b"[core]\n\thooksPath = /dev/null\n[user]\n\tname = sortie-review\n\temail = sortie@localhost\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgSign = false\n"
+
+
+def init_throwaway_repos(root: Path, *, timeout: float = 5.0) -> bool:
+    deadline, repos_dir = time.monotonic() + timeout, root / "repos"
+    try:
+        repos_dir.mkdir(mode=0o700)
+        for name in ("r1", "r2", "r3"):
+            if (rem := deadline - time.monotonic()) <= 0:
+                raise Refused("throwaway repo budget exhausted")
+            rdir = repos_dir / name
+            rdir.mkdir(mode=0o700)
+            git_run(rdir, ["init", "-q", "--template=", "-b", "main"], timeout=rem)
+            with os.fdopen(os.open(rdir / ".git" / "config", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW), "ab") as fh:
+                fh.write(THROWAWAY_CONFIG)
+        return True
+    except (Refused, OSError):
+        shutil.rmtree(repos_dir, ignore_errors=True)
+        return False

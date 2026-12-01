@@ -20,6 +20,7 @@ def _clean_review_env(tmp_path: str) -> dict[str, str]:
 def _host_md(
     base: str, candidate: str, dirty: list[str], diff_stats: dict[str, int], mode: str,
     branch: str | None = None, commits: list[tuple[str, str]] | None = None,
+    throwaway_repos: bool | None = None,
 ) -> str:
     wt = "clean" if not dirty else f"dirty ({len(dirty)} path(s))"
     branch_val = f"`{mask.mask_line(branch, max_len=200)}`" if branch else "unavailable"
@@ -29,7 +30,8 @@ def _host_md(
         f"- Live branch: {branch_val}",
         f"- Review mode: `{mode}`", f"- Live working tree after builder turn: {wt}",
         f"- Diff summary: +{diff_stats.get('lines_added', 0)}/-{diff_stats.get('lines_deleted', 0)} "
-        f"lines across {diff_stats.get('files_touched', 0)} file(s)", "",
+        f"lines across {diff_stats.get('files_touched', 0)} file(s)",
+        *(["- Throwaway Git repositories: unavailable"] if throwaway_repos is False else []), "",
         "## Commits from base to candidate (oldest first; subjects are builder-written)",
     ]
     if commits is None:
@@ -152,11 +154,6 @@ def run_review_phase(
 
     nonce = nonce_fn()
     begin_m, end_m = review.make_markers(nonce)
-    review_md = review.render_review_prompt(
-        commit=head_cur, nonce=nonce, executable=executable_review,
-        prior_findings=prior_findings, review_limit_seconds=min(float(config.review_limit_seconds), stage_budget),
-    )
-    host_md = _host_md(base_head, head_cur, dirty_paths, diff_stats, config.reviewer.mode, branch=branch, commits=commits)
     claim_text = _mask_multiline(b_unwrapped.answer or "")
 
     scratch: Any = None
@@ -165,11 +162,18 @@ def run_review_phase(
     phase_stop: str | None = None
     try:
         scratch = git.make_temp(repo)
+        repos_ok = (git.init_throwaway_repos(scratch, timeout=rb) if (rb := min(5.0, _remaining() - MIN_PHASE_BUDGET_SECONDS)) > 0 else False) if executable_review else None
+        review_md = review.render_review_prompt(
+            commit=head_cur, nonce=nonce, executable=executable_review,
+            prior_findings=prior_findings, review_limit_seconds=min(float(config.review_limit_seconds), stage_budget),
+            throwaway_repos=bool(repos_ok),
+        )
+        host_md = _host_md(base_head, head_cur, dirty_paths, diff_stats, config.reviewer.mode, branch=branch, commits=commits, throwaway_repos=repos_ok)
         staged = git.stage_review(
             scratch, repo=repo, base_commit=base_head, candidate_commit=head_cur,
             direction_text=direction_text, review_md_text=review_md, host_md_text=host_md,
             builder_claim_text=claim_text, allow_incomplete=not executable_review,
-            seconds=min(60.0, stage_budget),
+            seconds=min(60.0, max(0.1, _remaining())),
         )
         if executable_review and config.setup_cmd:
             setup_budget = min(300.0, _remaining())
@@ -195,7 +199,7 @@ def run_review_phase(
             if executable_review and config.setup_cmd:
                 updated_md = review.render_review_prompt(
                     commit=head_cur, nonce=nonce, executable=executable_review,
-                    prior_findings=prior_findings, review_limit_seconds=rev_budget,
+                    prior_findings=prior_findings, review_limit_seconds=rev_budget, throwaway_repos=bool(repos_ok),
                 )
                 _refresh_review_md(scratch, updated_md)
             if hasattr(scratch, "unreplaced"):
