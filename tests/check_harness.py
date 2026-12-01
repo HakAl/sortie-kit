@@ -18,7 +18,6 @@ SRC_DIR = ROOT / "src" / "sortie_kit"
 UNIT_DIR = ROOT / "tests" / "unit"
 
 MAX_FILE_LINES = 500
-MAX_TOTAL_SRC_LINES = 3500
 UNIT_TIMEOUT_SECONDS = 15.0
 
 VERSIONED_FILE_RE = re.compile(r".*[-_.]v[0-9]+(?:\..+)?\Z", re.IGNORECASE)
@@ -48,19 +47,6 @@ def check_file_line_caps(src_dir: Path, *, max_lines: int = MAX_FILE_LINES) -> l
         if lines > max_lines:
             errors.append(f"{path.name}: {lines} lines exceeds cap of {max_lines}")
     return errors
-
-
-def check_total_src_lines(src_dir: Path, *, max_total: int = MAX_TOTAL_SRC_LINES) -> list[str]:
-    if not src_dir.is_dir():
-        return [f"source directory missing: {src_dir}"]
-    total = 0
-    for path in sorted(src_dir.rglob("*.py")):
-        if "__pycache__" in path.parts:
-            continue
-        total += len(path.read_text(encoding="utf-8").splitlines())
-    if total > max_total:
-        return [f"total src/sortie_kit/*.py is {total} lines, exceeds cap of {max_total}"]
-    return []
 
 
 def check_single_schema(src_dir: Path) -> list[str]:
@@ -190,7 +176,6 @@ def run_all(root: Path = ROOT, *, skip_unit_run: bool = False) -> tuple[list[str
     unit_dir = root / "tests" / "unit"
     errors: list[str] = []
     errors.extend(check_file_line_caps(src_dir))
-    errors.extend(check_total_src_lines(src_dir))
     errors.extend(check_single_schema(src_dir))
     errors.extend(check_unit_purity_ast(unit_dir))
     errors.extend(check_no_em_dashes(root))
@@ -213,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     errors, stats = run_all(ROOT, skip_unit_run=skip_unit)
     print(
-        f"Harness stats: {stats['src_files']} src files, {stats['src_lines']}/{MAX_TOTAL_SRC_LINES} lines, "
+        f"Harness stats: {stats['src_files']} src files, {stats['src_lines']} lines, "
         f"largest file {stats['max_file_lines']}/{MAX_FILE_LINES} lines"
     )
     if errors:

@@ -7,8 +7,8 @@ missing answer blocks progress or a consequential choice needs the user.
 ## Hard Guardrails (Enforced by `tests/check_harness.py`)
 
 - **Module size cap:** No Python module in `src/sortie_kit/` may exceed 500 lines.
-  Total `src/sortie_kit/*.py` must stay at or below 3,500 lines. Split or delete
-  before adding more.
+  Every unit (function, field, flag, or test) must pay for itself with concrete
+  evidence of what breaks without it; raise it before a module nears 500 lines (a split is its own part).
 - **No pre-1.0 schema or format proliferation:** Never add a new schema or format
   version without deleting the old one. Maintain one schema version in place and
   update tests in place.

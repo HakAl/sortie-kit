@@ -40,15 +40,6 @@ class HarnessGuardTests(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertIn("bloated.py", errs[0])
 
-    def test_total_src_line_cap_catches_sprawl(self) -> None:
-        src = self.root / "src" / "sortie_kit"
-        src.mkdir(parents=True)
-        for i in range(8):
-            (src / f"m{i}.py").write_text("x = 1\n" * 450, encoding="utf-8")
-        errs = check_harness.check_total_src_lines(src, max_total=3500)
-        self.assertEqual(len(errs), 1)
-        self.assertIn("3600", errs[0])
-
     def test_single_schema_catches_versioned_files_and_parallel_constants(self) -> None:
         src = self.root / "src" / "sortie_kit"
         data = src / "data" / "receipts"

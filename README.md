@@ -32,6 +32,8 @@ python3 -m venv .venv
   --max-repairs 2
 ```
 
+Because the exported review tree has no `.git` directory, any `--setup-cmd` whose tool reads the project version from Git must supply it explicitly (for example `COMPOSER_ROOT_VERSION` or `SETUPTOOLS_SCM_PRETEND_VERSION`).
+
 Exit codes:
 - `0`: candidate commit accepted (or `--dry-run` / `doctor` / `report` succeeded)
 - `1`: run ended without acceptance (e.g. `max_repairs_exhausted`, `no_commit`, `review_timeout`; the commit and structured findings are kept in `report.json` and `report.md`)

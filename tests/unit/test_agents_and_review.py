@@ -58,17 +58,45 @@ class AgentTests(unittest.TestCase):
         # Read-only codex profile must pass --skip-git-repo-check for non-git scratch dirs.
         ro = agents.load_profile("codex")["review_argv"]
         self.assertIn("--skip-git-repo-check", ro)
-        # All headless claude modes must isolate from global settings and MCP servers.
+        # All headless claude modes must isolate from global settings, MCP servers, and background tasks.
+        def _flag_span(args: list[str], flag: str) -> list[str]:
+            i = args.index(flag) + 1
+            out: list[str] = []
+            while i < len(args) and not args[i].startswith("--"):
+                out.append(args[i])
+                i += 1
+            return out
+
         cl = agents.load_profile("claude")
-        for key in ("headless_argv", "review_argv", "review_run_argv"):
-            self.assertIn("--setting-sources=", cl[key], key)
-            self.assertIn("--strict-mcp-config", cl[key], key)
-            s_idx = cl[key].index("--settings")
-            self.assertEqual(json.loads(cl[key][s_idx + 1])["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1", key)
-        self.assertIn("dontAsk", cl["headless_argv"])
-        self.assertTrue(any("blockWritesOutsideWorkingDirectories" in a for a in cl["headless_argv"]))
-        self.assertTrue(any("useAutoModeDuringPlan" in a for a in cl["review_argv"]))
-        self.assertIn("Bash", cl["review_argv"])  # explicitly disallowed in read-only mode
+        expected_modes = {"headless_argv": "dontAsk", "review_argv": "plan", "review_run_argv": "dontAsk"}
+        expected_sandbox = {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True}
+        for key, mode in expected_modes.items():
+            args = cl[key]
+            self.assertIn("--setting-sources=", args, key)
+            self.assertIn("--strict-mcp-config", args, key)
+            self.assertNotIn("--mcp-config", args, key)
+            self.assertEqual(args[args.index("--permission-mode") + 1], mode, key)
+            self.assertEqual(args[args.index("--permission-prompts") + 1], "none", key)
+            settings = json.loads(args[args.index("--settings") + 1])
+            self.assertEqual(settings["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1", key)
+            disallowed = set(_flag_span(args, "--disallowedTools"))
+            allowed = set(_flag_span(args, "--tools")) | set(_flag_span(args, "--allowedTools"))
+            for forbidden in ("Agent", "WebFetch", "WebSearch"):
+                self.assertIn(forbidden, disallowed, (key, forbidden))
+                self.assertNotIn(forbidden, allowed, (key, forbidden))
+            if key == "headless_argv":
+                self.assertEqual(settings["sandbox"], expected_sandbox)
+                self.assertIs(settings["permissions"]["blockWritesOutsideWorkingDirectories"], True)
+            elif key == "review_argv":
+                self.assertIs(settings["useAutoModeDuringPlan"], False)
+                for ro_forbidden in ("Bash", "Edit", "Write"):
+                    self.assertIn(ro_forbidden, disallowed, ro_forbidden)
+                    self.assertNotIn(ro_forbidden, allowed, ro_forbidden)
+            elif key == "review_run_argv":
+                self.assertEqual(settings["sandbox"], expected_sandbox)
+                for rr_forbidden in ("Edit", "Write"):
+                    self.assertIn(rr_forbidden, disallowed, rr_forbidden)
+                    self.assertNotIn(rr_forbidden, allowed, rr_forbidden)
 
 
 class ReviewContractTests(unittest.TestCase):
@@ -102,6 +130,29 @@ class ReviewContractTests(unittest.TestCase):
         # Ensure template has no fenced ```json block inside markers.
         between = prompt.split("===BEGIN-SORTIE-REVIEW-deadbeef===")[1].split("===END-SORTIE-REVIEW-deadbeef===")[0]
         self.assertNotIn("```", between)
+
+    def test_repair_prompt_preserves_requirement_indices_and_forbids_external_agents(self) -> None:
+        rev = {
+            "verdict": "CHANGES",
+            "findings": [{
+                "id": "F1", "severity": "major", "location": "a.py:10",
+                "claim": "shared bug", "evidence": "probe failed",
+                "recommendation": "fix both", "requirement": [2, 3],
+            }],
+            "prior": [],
+            "requirements": [
+                {"asked": "first ok", "status": "met", "where": "a.py:1"},
+                {"asked": "second unmet", "status": "not_met", "where": "a.py:10"},
+                {"asked": "third unmet", "status": "not_met", "where": "a.py:20"},
+            ],
+            "runs": [],
+        }
+        prompt = review.render_repair_prompt("Implement feature.", round_num=1, prior_commit=COMMIT, review_record=rev)
+        self.assertIn("Do not contact external agents, external review services, or MCP tools", prompt)
+        block = prompt.split("```json\n", 1)[1].split("\n```", 1)[0]
+        payload = json.loads(block)
+        self.assertEqual([r["index"] for r in payload["unmet_requirements"]], [2, 3])
+        self.assertEqual([r["asked"] for r in payload["unmet_requirements"]], ["second unmet", "third unmet"])
 
     def test_parse_review_masks_command_summary_and_why_for_unmade_run(self) -> None:
         # Regression: secrets in command, summary, AND why ("could not run") must be masked.
@@ -193,11 +244,22 @@ class ReviewContractTests(unittest.TestCase):
             review.parse_review(t6, begin_marker=b6, end_marker=e6, expected_commit=COMMIT)
         self.assertIn("[3]", str(ctx_uncov.exception))
 
-        # Invalid list forms ([], duplicates, bool, referencing met req in list) must fail.
-        for bad_req in ([], [1, 1], [True], [1, 99], [1, 2]):
+        # Scalar int requirement is preserved as exact int (not wrapped into a list).
+        t_scalar, b_scalar, e_scalar = self._wrap(self._valid_obj(
+            verdict="CHANGES",
+            requirements=[{"asked": "single req", "status": "not_met", "where": "a.py:1"}],
+            findings=[{**f_shared, "requirement": 1}],
+        ))
+        parsed_scalar = review.parse_review(t_scalar, begin_marker=b_scalar, end_marker=e_scalar, expected_commit=COMMIT)
+        self.assertIs(type(parsed_scalar["findings"][0]["requirement"]), int)
+        self.assertEqual(parsed_scalar["findings"][0]["requirement"], 1)
+
+        # Invalid scalar/list forms (True, [], duplicates, [True], out-of-range, blocking ref to met or not_checked) fail.
+        for bad_req in (True, [], [1, 1], [True], [1, 99], [1, 2], 3, [1, 3]):
             reqs_chk = [
                 {"asked": "unmet", "status": "not_met", "where": "a.py:1"},
                 {"asked": "already met", "status": "met", "where": "a.py:2"},
+                {"asked": "unchecked", "status": "not_checked", "where": "a.py:3"},
             ]
             tb, bb, eb = self._wrap(self._valid_obj(
                 verdict="CHANGES",

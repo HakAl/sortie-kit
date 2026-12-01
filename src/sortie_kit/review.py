@@ -50,7 +50,11 @@ def render_repair_prompt(
         "verdict": review_record.get("verdict"),
         "findings": review_record.get("findings") or [],
         "unresolved_prior": [p for p in (review_record.get("prior") or []) if not p.get("resolved")],
-        "unmet_requirements": [r for r in (review_record.get("requirements") or []) if r.get("status") == "not_met"],
+        "unmet_requirements": [
+            {**r, "index": idx}
+            for idx, r in enumerate(review_record.get("requirements") or [], 1)
+            if isinstance(r, dict) and r.get("status") == "not_met"
+        ],
         "reviewer_runs": review_record.get("runs") or [],
     }
     findings_json = json.dumps(payload, indent=2)
@@ -61,7 +65,8 @@ def render_repair_prompt(
         "- Fix every valid `blocker` and `major` finding (and straightforward `minor` items).\n"
         "- Re-run the relevant tests and verify your fixes.\n"
         "- Do not undo working behavior that already satisfies the direction.\n"
-        "- Leave the working tree clean and commit your updated work on the current branch.\n\n"
+        "- Leave the working tree clean and commit your updated work on the current branch.\n"
+        "- Do not contact external agents, external review services, or MCP tools; `sortie run` runs independent review automatically after you commit.\n\n"
         "## Review Findings\n\n"
         f"```json\n{findings_json}\n```\n\n"
         "## Original Direction\n\n"

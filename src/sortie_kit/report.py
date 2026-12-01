@@ -8,6 +8,7 @@ import secrets
 import stat
 from typing import Any
 
+from .mask import mask_line
 from .models import Refused, format_duration
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -167,10 +168,72 @@ def _accepting_caveats(report: dict[str, Any]) -> tuple[int, int, list[dict[str,
     return nc, disc, items
 
 
+def final_review_summary(
+    rounds: list[dict[str, Any]], *, accepted: bool, final_commit: str | None = None
+) -> dict[str, Any] | None:
+    """Summarize unresolved prior findings, unmet requirements, and resolved prior IDs for a non-ACCEPT final review."""
+    if accepted or not rounds:
+        return None
+    last_commit = rounds[-1].get("commit") if isinstance(rounds[-1], dict) else None
+    if final_commit is not None and last_commit != final_commit:
+        return None
+    target_commit = final_commit if final_commit is not None else last_commit
+    for rnd in reversed(rounds):
+        if not isinstance(rnd, dict):
+            continue
+        rev = rnd.get("review")
+        if not isinstance(rev, dict) or not rev:
+            continue
+        if rnd.get("commit") != target_commit or not rev.get("valid") or rev.get("verdict") == "ACCEPT":
+            return None
+        unresolved_prior = [
+            {
+                "id": mask_line(str(p.get("id") or ""), max_len=100),
+                "reason": mask_line(str(p.get("reason") or ""), max_len=2000),
+            }
+            for p in (rev.get("prior") or [])
+            if isinstance(p, dict) and not p.get("resolved")
+        ]
+        resolved_prior = [
+            mask_line(str(p.get("id") or ""), max_len=100)
+            for p in (rev.get("prior") or [])
+            if isinstance(p, dict) and p.get("resolved")
+        ]
+        unmet_requirements = [
+            {
+                "index": idx,
+                "asked": mask_line(str(req.get("asked") or ""), max_len=500),
+                "where": mask_line(str(req.get("where") or ""), max_len=500),
+            }
+            for idx, req in enumerate(rev.get("requirements") or [], 1)
+            if isinstance(req, dict) and req.get("status") == "not_met"
+        ]
+        return {
+            "round": rnd.get("round"),
+            "verdict": rev.get("verdict"),
+            "unresolved_prior": unresolved_prior,
+            "resolved_prior": resolved_prior,
+            "unmet_requirements": unmet_requirements,
+        }
+    return None
+
+
 def render_report_md(report: dict[str, Any]) -> str:
     nc, disc, caveat_items = _accepting_caveats(report)
     caveats = ([f"{nc} not_checked"] if nc else []) + ([f"{disc} disclosed"] if disc else [])
-    outcome = (f"ACCEPTED ({', '.join(caveats)})" if caveats else "ACCEPTED") if report["accepted"] else "NOT ACCEPTED"
+    summary = final_review_summary(
+        report.get("rounds") or [], accepted=bool(report.get("accepted")), final_commit=report.get("final_commit")
+    )
+    if report["accepted"]:
+        outcome = f"ACCEPTED ({', '.join(caveats)})" if caveats else "ACCEPTED"
+    else:
+        rem = []
+        if summary:
+            if summary["unresolved_prior"]:
+                rem.append(f"{len(summary['unresolved_prior'])} unresolved prior")
+            if summary["unmet_requirements"]:
+                rem.append(f"{len(summary['unmet_requirements'])} not_met")
+        outcome = f"NOT ACCEPTED ({', '.join(rem)})" if rem else "NOT ACCEPTED"
     lines = [
         f"# sortie-kit Report: {outcome}", "",
         f"- Run ID: `{report['run_id']}`",
@@ -192,6 +255,22 @@ def render_report_md(report: dict[str, Any]) -> str:
         lines.append(f"> WARNING: Accepted with unchecked or disclosed requirements ({', '.join(caveats)}):")
         for req in caveat_items:
             lines.append(f"> - [{req['status']}] {req['asked']} ({req.get('where') or 'no location'})")
+        lines.append("")
+    if not report["accepted"] and summary and (
+        summary["unresolved_prior"] or summary["unmet_requirements"] or summary["resolved_prior"]
+    ):
+        lines.append(f"## Final Review Summary (Round {summary['round']}: {summary['verdict']})")
+        if summary["unresolved_prior"]:
+            lines.append("- Unresolved prior findings:")
+            for item in summary["unresolved_prior"]:
+                lines.append(f"  - `{item['id']}`: {item['reason']}")
+        if summary["unmet_requirements"]:
+            lines.append("- Unmet requirements:")
+            for req in summary["unmet_requirements"]:
+                lines.append(f"  - #{req['index']} {req['asked']} ({req['where'] or 'no location'})")
+        if summary["resolved_prior"]:
+            resolved_ids = ", ".join(f"`{fid}`" for fid in summary["resolved_prior"])
+            lines.append(f"- Resolved prior findings in final round: {resolved_ids}")
         lines.append("")
     if report.get("host_error"):
         lines.extend([f"> Host error: `{report['host_error']}`", ""])

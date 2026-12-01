@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from sortie_kit import cli, loop, review
+from sortie_kit import cli, loop, mask, review
 from sortie_kit.models import REVIEW_SCHEMA, ExecResult, LocalAdmission, RunConfig, Seat
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -653,3 +653,234 @@ class LoopAndCliTests(unittest.TestCase):
             self.assertNotIn("sortie: warning:", err_s2.getvalue())
         finally:
             loop.run_loop = orig_run  # type: ignore[assignment]
+
+    def test_non_accept_final_review_summary_in_json_and_md_masked(self) -> None:
+        # Reproduce max_repairs_exhausted where final round has findings=[], F1 resolved, F2 unresolved, req #2 not_met.
+        clock = FakeClock()
+        nonces = iter(["runid300", "n300a", "n300b"])
+        git = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        b0, e0 = review.make_markers("n300a")
+        b1, e1 = review.make_markers("n300b")
+        f1 = {"id": "F1", "severity": "major", "location": "a.py:1", "claim": "bug1", "evidence": "e1", "recommendation": "r1", "requirement": 1}
+        f2 = {"id": "F2", "severity": "major", "location": "b.py:2", "claim": "bug2", "evidence": "e2", "recommendation": "r2", "requirement": 2}
+        r0_obj = {
+            "schema": REVIEW_SCHEMA, "verdict": "CHANGES",
+            "target": {"kind": "commit", "commit": C1},
+            "requirements": [
+                {"asked": "req one", "status": "not_met", "where": "a.py:1"},
+                {"asked": "req two", "status": "not_met", "where": "b.py:2"},
+            ],
+            "findings": [f1, f2], "prior": [],
+            "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "2 fail", "why": ""}],
+            "examined": ["change.patch"], "not_examined": [],
+        }
+        r1_obj = {
+            "schema": REVIEW_SCHEMA, "verdict": "CHANGES",
+            "target": {"kind": "commit", "commit": C2},
+            "requirements": [
+                {"asked": "req one", "status": "met", "where": "a.py:1"},
+                {"asked": "req two", "status": "not_met", "where": "b.py:22 Authorization: Bearer A1b2C3d4E5f6G7h8J9k0"},
+            ],
+            "findings": [],
+            "prior": [
+                {"id": "F1", "resolved": True, "reason": "fixed in a.py"},
+                {"id": "F2", "resolved": False, "reason": "still fails with Authorization: Bearer Z9y8X7w6V5u4T3s2R1q0"},
+            ],
+            "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "1 fail", "why": ""}],
+            "examined": ["change.patch"], "not_examined": [],
+        }
+        out_dir = self.root / "out_non_accept"
+        rep = loop.run_loop(
+            self._config(max_repairs=1, out_dir=out_dir),
+            runner=FakeRunner([
+                ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(f"{b0}\n{json.dumps(r0_obj)}\n{e0}\n"), b""),
+                ExecResult(0, False, 5.0, _codex_stdout("v2"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(f"{b1}\n{json.dumps(r1_obj)}\n{e1}\n"), b""),
+            ], clock=clock),
+            git_ops=git,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock,
+            nonce_fn=lambda: next(nonces),
+            progress=io.StringIO(),
+        )
+        self.assertFalse(rep["accepted"])
+        self.assertEqual(rep["stop_reason"], "max_repairs_exhausted")
+        summary = rep["final_review_summary"]
+        self.assertIsNotNone(summary)
+        disk_rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk_rep["final_review_summary"], summary)
+        self.assertEqual(summary["round"], 1)
+        self.assertEqual(summary["verdict"], "CHANGES")
+        self.assertEqual(summary["resolved_prior"], ["F1"])
+        self.assertEqual(len(summary["unresolved_prior"]), 1)
+        self.assertEqual(summary["unresolved_prior"][0]["id"], "F2")
+        self.assertIn("still fails with", summary["unresolved_prior"][0]["reason"])
+        self.assertIn(mask.LEFT_OUT, summary["unresolved_prior"][0]["reason"])
+        self.assertNotIn("Z9y8X7w6V5u4T3s2R1q0", summary["unresolved_prior"][0]["reason"])
+        self.assertEqual(len(summary["unmet_requirements"]), 1)
+        self.assertEqual(summary["unmet_requirements"][0]["index"], 2)
+        self.assertEqual(summary["unmet_requirements"][0]["asked"], "req two")
+        self.assertIn("b.py:22", summary["unmet_requirements"][0]["where"])
+        self.assertIn(mask.LEFT_OUT, summary["unmet_requirements"][0]["where"])
+        self.assertNotIn("A1b2C3d4E5f6G7h8J9k0", summary["unmet_requirements"][0]["where"])
+
+        md = (out_dir / "report.md").read_text(encoding="utf-8")
+        before_r0 = md.split("## Round 0", 1)[0]
+        self.assertIn("NOT ACCEPTED (1 unresolved prior, 1 not_met)", before_r0)
+        self.assertIn("Final Review Summary (Round 1: CHANGES)", before_r0)
+        self.assertIn("`F2`: still fails with", before_r0)
+        self.assertIn("#2 req two (b.py:22", before_r0)
+        self.assertIn("Resolved prior findings in final round: `F1`", before_r0)
+        self.assertNotIn("A1b2C3d4E5f6G7h8J9k0", md)
+        self.assertNotIn("Z9y8X7w6V5u4T3s2R1q0", md)
+
+        # Direct render_report_md also masks raw unmasked secrets in prior/requirements.
+        from sortie_kit import report as report_mod
+        raw_rep = dict(rep, rounds=[{
+            "round": 1, "commit": C2, "builder_exit": 0, "builder_timed_out": False, "builder_seconds": 1.0,
+            "review": {
+                "valid": True, "verdict": "CHANGES", "elapsed_seconds": 1.0, "runs": [],
+                "prior": [{"id": "F2", "resolved": False, "reason": "Authorization: Bearer Q1w2E3r4T5y6U7i8O9p0"}],
+                "requirements": [{"asked": "req", "status": "not_met", "where": "Authorization: Bearer M1n2B3v4C5x6Z7a8S9d0"}],
+                "findings": [],
+            },
+        }])
+        raw_md = report_mod.render_report_md(raw_rep)
+        self.assertIn("Final Review Summary (Round 1: CHANGES)", raw_md)
+        self.assertIn(mask.LEFT_OUT, raw_md)
+        self.assertNotIn("Q1w2E3r4T5y6U7i8O9p0", raw_md)
+        self.assertNotIn("M1n2B3v4C5x6Z7a8S9d0", raw_md)
+
+        # Accepted runs, invalid final reviews, and ACCEPT verdicts (e.g. scratch_cleanup_failed) return None.
+        self.assertIsNone(report_mod.final_review_summary(rep["rounds"], accepted=True, final_commit=C2))
+        invalid_rounds = list(rep["rounds"]) + [{"round": 2, "commit": C2, "review": {"valid": False, "verdict": None, "error": "review timed out"}}]
+        self.assertIsNone(report_mod.final_review_summary(invalid_rounds, accepted=False, final_commit=C2))
+        accept_failed_cleanup = [{
+            "round": 1, "commit": C2,
+            "review": {
+                "valid": True, "verdict": "ACCEPT",
+                "prior": [{"id": "F1", "resolved": True, "reason": "fixed"}],
+                "requirements": [{"asked": "req one", "status": "met", "where": "a.py:1"}],
+            },
+        }]
+        self.assertIsNone(report_mod.final_review_summary(accept_failed_cleanup, accepted=False, final_commit=C2))
+
+    def test_final_review_summary_requires_matching_final_commit(self) -> None:
+        # Repair round commits C2 then times out without a review -> summary must be None and plain NOT ACCEPTED.
+        clock = FakeClock()
+        nonces = iter(["runid301", "n301a"])
+        git = FakeGitOps([BASE, C1, C1, C1, C2])
+        b0, e0 = review.make_markers("n301a")
+        f1 = {"id": "F1", "severity": "major", "location": "a.py:1", "claim": "bug1", "evidence": "e1", "recommendation": "r1", "requirement": 1}
+        r0_obj = {
+            "schema": REVIEW_SCHEMA, "verdict": "CHANGES",
+            "target": {"kind": "commit", "commit": C1},
+            "requirements": [{"asked": "req one", "status": "not_met", "where": "a.py:1"}],
+            "findings": [f1], "prior": [],
+            "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "1 fail", "why": ""}],
+            "examined": ["change.patch"], "not_examined": [],
+        }
+        out_to = self.root / "out_c2_timeout"
+        rep_to = loop.run_loop(
+            self._config(max_repairs=1, out_dir=out_to),
+            runner=FakeRunner([
+                ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(f"{b0}\n{json.dumps(r0_obj)}\n{e0}\n"), b""),
+                ExecResult(-15, True, 100.0, b"", b""),
+            ], clock=clock),
+            git_ops=git,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock,
+            nonce_fn=lambda: next(nonces),
+            progress=io.StringIO(),
+        )
+        self.assertEqual(rep_to["stop_reason"], "builder_timeout")
+        self.assertEqual(rep_to["final_commit"], C2)
+        self.assertIsNone(rep_to["final_review_summary"])
+        disk_to = json.loads((out_to / "report.json").read_text(encoding="utf-8"))
+        self.assertIsNone(disk_to["final_review_summary"])
+        md_to = (out_to / "report.md").read_text(encoding="utf-8")
+        self.assertIn("# sortie-kit Report: NOT ACCEPTED\n", md_to)
+        self.assertNotIn("Final Review Summary", md_to)
+
+        # Repair round makes no new commit (still C1) -> retains round 0's summary of C1.
+        clock2 = FakeClock()
+        nonces2 = iter(["runid302", "n302a"])
+        git2 = FakeGitOps([BASE, C1, C1, C1, C1])
+        b2, e2 = review.make_markers("n302a")
+        out_same = self.root / "out_c1_no_new"
+        rep_same = loop.run_loop(
+            self._config(max_repairs=1, out_dir=out_same),
+            runner=FakeRunner([
+                ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(f"{b2}\n{json.dumps(r0_obj)}\n{e2}\n"), b""),
+                ExecResult(0, False, 5.0, _codex_stdout("no change"), b""),
+            ], clock=clock2),
+            git_ops=git2,
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock2,
+            nonce_fn=lambda: next(nonces2),
+            progress=io.StringIO(),
+        )
+        self.assertEqual(rep_same["stop_reason"], "no_new_commit")
+        self.assertEqual(rep_same["final_commit"], C1)
+        self.assertIsNotNone(rep_same["final_review_summary"])
+        self.assertEqual(rep_same["final_review_summary"]["round"], 0)
+        self.assertEqual(rep_same["final_review_summary"]["unmet_requirements"][0]["index"], 1)
+        md_same = (out_same / "report.md").read_text(encoding="utf-8")
+        self.assertIn("NOT ACCEPTED (1 not_met)", md_same)
+        self.assertIn("Final Review Summary (Round 0: CHANGES)", md_same)
+
+        # Direct call where final_commit advanced before round append or branch reset -> returns None.
+        from sortie_kit import report as report_mod
+        from sortie_kit.models import Refused
+        self.assertIsNone(report_mod.final_review_summary(rep_same["rounds"][:1], accepted=False, final_commit=C2))
+        reset_rounds = list(rep_same["rounds"][:1]) + [{"round": 1, "commit": BASE}]
+        self.assertIsNone(report_mod.final_review_summary(reset_rounds, accepted=False, final_commit=C1))
+
+        # Pre-append host_error after Round 1 commits C2: rounds still ends at C1, so both loop.py and
+        # render_report_md must pass final_commit=C2 to avoid attributing C1's review to C2.
+        class FailOnC2Status(FakeGitOps):
+            def __init__(self, heads: list[str]) -> None:
+                super().__init__(heads)
+                self.last_head = ""
+
+            def head(self, repo: Path, *, timeout: float = 30.0) -> str:
+                self.last_head = super().head(repo, timeout=timeout)
+                return self.last_head
+
+            def status(self, repo: Path) -> list[str]:
+                if self.last_head == C2:
+                    raise Refused("status failed after C2 commit")
+                return super().status(repo)
+
+        clock3 = FakeClock()
+        nonces3 = iter(["runid303", "n303a"])
+        b3, e3 = review.make_markers("n303a")
+        out_pre = self.root / "out_c2_pre_append"
+        rep_pre = loop.run_loop(
+            self._config(max_repairs=1, out_dir=out_pre),
+            runner=FakeRunner([
+                ExecResult(0, False, 5.0, _codex_stdout("v1"), b""),
+                ExecResult(0, False, 4.0, _claude_stdout(f"{b3}\n{json.dumps(r0_obj)}\n{e3}\n"), b""),
+                ExecResult(0, False, 5.0, _codex_stdout("v2"), b""),
+            ], clock=clock3),
+            git_ops=FailOnC2Status([BASE, C1, C1, C1, C2]),
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=clock3,
+            nonce_fn=lambda: next(nonces3),
+            progress=io.StringIO(),
+        )
+        self.assertEqual(rep_pre["stop_reason"], "host_error")
+        self.assertEqual(rep_pre["final_commit"], C2)
+        self.assertEqual(len(rep_pre["rounds"]), 1)
+        self.assertEqual(rep_pre["rounds"][-1]["commit"], C1)
+        disk_pre = json.loads((out_pre / "report.json").read_text(encoding="utf-8"))
+        self.assertIsNone(disk_pre["final_review_summary"])
+        md_pre = (out_pre / "report.md").read_text(encoding="utf-8")
+        self.assertIn("# sortie-kit Report: NOT ACCEPTED\n", md_pre)
+        self.assertNotIn("Final Review Summary", md_pre)
+        rendered_pre = report_mod.render_report_md(disk_pre)
+        self.assertIn("# sortie-kit Report: NOT ACCEPTED\n", rendered_pre)
+        self.assertNotIn("Final Review Summary", rendered_pre)

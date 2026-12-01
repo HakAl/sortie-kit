@@ -473,6 +473,7 @@ def run_loop(
                 "base_head": base_head, "final_commit": final_commit,
                 "accepted": accepted, "accepted_not_checked": accepted_not_checked,
                 "accepted_disclosed": accepted_disclosed, "stop_reason": stop_reason or "unknown",
+                "final_review_summary": report_mod.final_review_summary(rounds, accepted=accepted, final_commit=final_commit),
                 "host_error": host_error, "admission": admit_record,
                 "builder": config.builder.to_dict(), "reviewer": config.reviewer.to_dict(),
                 "same_family_review": config.same_family_review,

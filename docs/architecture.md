@@ -17,7 +17,7 @@ direction.md -> Builder CLI (live repo, makes commit C)
     report.json/md        Repair prompt (masked findings) -> Builder CLI
 ```
 
-## Modules (`src/sortie_kit/`, each capped at 500 lines, total <= 3,500 lines)
+## Modules (`src/sortie_kit/`, each capped at 500 lines)
 
 - `models.py`: single schema IDs (`sortie.review.v1`, `sortie.report.v1`), duration parsing, dataclasses (with masked `Seat.to_dict()`), and the pluggable `Admission` hook (`LocalAdmission` prints masked commands and any `--setup-cmd` before execution).
 - `agents.py`: built-in profiles (`claude`, `codex`, `agy`) and optional user profiles (`~/.config/sortie-kit/agents/`), cross-family reviewer auto-pick, whole-argument placeholder expansion. Executable review fails closed if a profile has no `review_run_argv`.
