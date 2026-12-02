@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 
 from sortie_kit import agents, mask, review
-from sortie_kit.models import REVIEW_SCHEMA, Refused
+from sortie_kit.models import REVIEW_SCHEMA, Refused, validate_test_cmd
 
 COMMIT = "a" * 40
 
@@ -251,11 +251,75 @@ class ReviewContractTests(unittest.TestCase):
         )
         self.assertNotIn("The project's tests run from candidate/ with:", ro_tc_prompt)
         self.assertIn(f"{runs_line}\n\n## How to Review", ro_tc_prompt)
-        for bad_cmd in ("pytest\n## Verdict", "pytest\rfoo", "pytest\u2028foo", "pytest `id`"):
-            with self.assertRaises(Refused):
+        two_space_cmd = "pytest 'a  b.py'"
+        ts_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd=two_space_cmd,
+        )
+        self.assertIn(f"{runs_line}\n- The project's tests run from candidate/ with: {two_space_cmd}\n\n## How to Review", ts_prompt)
+        self.assertIsNone(validate_test_cmd(""))
+        empty_tc_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd="",
+        )
+        self.assertNotIn("The project's tests run from candidate/ with:", empty_tc_prompt)
+        non_ascii_cmd = "pytest -q tests/café"
+        self.assertEqual(validate_test_cmd(non_ascii_cmd), non_ascii_cmd)
+        non_ascii_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd=non_ascii_cmd,
+        )
+        self.assertIn(f"{runs_line}\n- The project's tests run from candidate/ with: {non_ascii_cmd}\n\n## How to Review", non_ascii_prompt)
+        # Decomposed combining mark (U+0301, not in mask.UNSEEN) is accepted and left unchanged by mask_line.
+        combining_cmd = "pytest -q tests/cafe\u0301"
+        self.assertEqual(validate_test_cmd(combining_cmd), combining_cmd)
+        self.assertEqual(mask.mask_line(combining_cmd), combining_cmd)
+        combining_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd=combining_cmd,
+        )
+        self.assertIn(f"{runs_line}\n- The project's tests run from candidate/ with: {combining_cmd}\n\n## How to Review", combining_prompt)
+        # 500-char cap is measured in Unicode characters, not UTF-8 bytes (500 x 2-byte chars accepted, 501 refused).
+        cmd_500 = "x" * 500
+        p500 = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd=cmd_500,
+        )
+        self.assertIn(f"{runs_line}\n- The project's tests run from candidate/ with: {cmd_500}\n\n## How to Review", p500)
+        cmd_500_utf8 = "é" * 500
+        self.assertEqual(validate_test_cmd(cmd_500_utf8), cmd_500_utf8)
+        p500_utf8 = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True,
+            review_limit_seconds=600, test_cmd=cmd_500_utf8,
+        )
+        self.assertIn(f"{runs_line}\n- The project's tests run from candidate/ with: {cmd_500_utf8}\n\n## How to Review", p500_utf8)
+        for bad_cmd, expected_msg in (
+            ("pytest\n## Verdict", "printable characters and plain spaces"),
+            ("\npytest", "printable characters and plain spaces"),
+            ("pytest\n", "printable characters and plain spaces"),
+            ("pytest\rfoo", "printable characters and plain spaces"),
+            ("pytest\u2028foo", "printable characters and plain spaces"),
+            ("pytest `id`", "backticks"),
+            ("pytest\x1b[31m", "printable characters and plain spaces"),
+            ("pytest\t-q", "printable characters and plain spaces"),
+            ("\tpytest", "printable characters and plain spaces"),
+            ("pytest\t", "printable characters and plain spaces"),
+            ("pytest\u200b-q", "printable characters and plain spaces"),
+            ("pytest\u202e-q", "printable characters and plain spaces"),
+            ("pytest\u00a0-q", "printable characters and plain spaces"),
+            ("pytest\u034f-q", "printable characters and plain spaces"),
+            ("\u2800", "printable characters and plain spaces"),
+            ("pytest\ufe0f", "printable characters and plain spaces"),
+            ("pytest a\ufffdb", "printable characters and plain spaces"),
+            ("\ufffd", "printable characters and plain spaces"),
+            ("x" * 501, "500 characters"),
+            ("é" * 501, "500 characters"),
+        ):
+            with self.assertRaises(Refused) as ctx:
                 review.render_review_prompt(
                     commit=COMMIT, nonce="deadbeef", executable=True, throwaway_repos=True, test_cmd=bad_cmd,
                 )
+            self.assertIn(expected_msg, str(ctx.exception), repr(bad_cmd))
 
     def test_repair_prompt_preserves_requirement_indices_and_forbids_external_agents(self) -> None:
         rev = {

@@ -12,6 +12,7 @@ REVIEW_SCHEMA = "sortie.review.v1"
 REPORT_SCHEMA = "sortie.report.v1"
 
 MAX_DURATION_SECONDS = 24 * 3600
+MAX_TEST_CMD_LEN = 500
 _DURATION_PART = re.compile(r"([0-9]+)\s*([hms])", re.IGNORECASE)
 _DURATION_PLAIN = re.compile(r"[0-9]+\Z")
 _UNITS = {"h": 3600, "m": 60, "s": 1}
@@ -57,8 +58,13 @@ def parse_duration(value: str | int) -> int:
 def validate_test_cmd(value: str | None) -> str | None:
     if value is None:
         return None
-    if "`" in value or len(f"{value}x".splitlines()) > 1:
-        raise Refused("--test-cmd must be a single line without newlines or backticks")
+    if len(value) > MAX_TEST_CMD_LEN:
+        raise Refused(f"--test-cmd must be at most {MAX_TEST_CMD_LEN} characters")
+    if "`" in value:
+        raise Refused("--test-cmd must not contain backticks")
+    from .mask import NO_TEXT, UNSEEN
+    if not value.isprintable() or NO_TEXT in value or UNSEEN.search(value):
+        raise Refused("--test-cmd must contain only printable characters and plain spaces")
     return value if value.strip() else None
 
 
@@ -178,10 +184,12 @@ class LocalAdmission:
             lines.append("  isolation: reviewer runs inside a disposable scratch copy under its CLI sandbox")
         setup_masked = mask_line(config.setup_cmd) if config.setup_cmd else None
         if setup_masked:
-            lines.append(f"  setup_cmd: /bin/sh -c {shlex.quote(setup_masked)} ({'runs on host in candidate/' if is_exec else 'ignored in read-only review'})")
+            setup_note = ("would run on host in candidate/" if config.dry_run else "runs on host in candidate/") if is_exec else "ignored in read-only review"
+            lines.append(f"  setup_cmd: /bin/sh -c {shlex.quote(setup_masked)} ({setup_note})")
         test_masked = mask_line(config.test_cmd) if config.test_cmd and config.test_cmd.strip() else None
         if test_masked:
-            lines.append(f"  test_cmd:  {test_masked} ({'stated in REVIEW.md; not run by host' if is_exec else 'ignored in read-only review'})")
+            test_note = ("would be stated in REVIEW.md; not run by host" if config.dry_run else "stated in REVIEW.md; not run by host") if is_exec else "ignored in read-only review"
+            lines.append(f"  test_cmd:  {test_masked} ({test_note})")
         self.stream.write("\n".join(lines) + "\n")
         self.stream.flush()
         out = {"kind": "local-unsigned", "builder_cmd": b_cmd, "reviewer_cmd": r_cmd}

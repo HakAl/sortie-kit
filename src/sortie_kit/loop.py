@@ -9,7 +9,7 @@ import time
 from typing import Any, Callable, Protocol, TextIO
 
 from . import agents, export, git_ops, mask, report as report_mod, review, review_phase, temp_dir, usage
-from .models import REPORT_SCHEMA, Admission, LocalAdmission, Refused, RunConfig, format_duration
+from .models import REPORT_SCHEMA, Admission, LocalAdmission, Refused, RunConfig, format_duration, validate_test_cmd
 from .runner import Runner, SubprocessRunner
 
 MIN_PHASE_BUDGET_SECONDS = 5.0
@@ -102,6 +102,7 @@ def run_loop(
     run_exec = runner or SubprocessRunner()
     git = git_ops or RealGitOps()
     admit = admission or LocalAdmission()
+    validate_test_cmd(config.test_cmd)
 
     repo = config.repo.resolve()
     direction_path = config.direction_path.resolve()

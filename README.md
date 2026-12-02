@@ -13,6 +13,8 @@ No driver seat, no plan review, no multi-version schema history.
 
 ## Quickstart
 
+`direction.md` is a Markdown file you write telling the builder what to change and how to check it; `sortie run` also copies it into each review as `brief.md`, and the reviewer judges the commit against it. Make it checkable by stating the behaviour you want, the cases that matter, and the command that runs the tests.
+
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
@@ -32,7 +34,7 @@ python3 -m venv .venv
   --max-repairs 2
 ```
 
-Executable review judges best when the project's tests can run inside `candidate/`. Because `candidate/` is an export of committed files without untracked directories such as `.venv` or `node_modules` (and without `.git`), use `--setup-cmd` to prepare it and `--test-cmd` to tell the reviewer how to run the tests (the host states `--test-cmd` in `REVIEW.md` and does not run it). `--test-cmd` is written into `REVIEW.md` verbatim, unmasked, and sent to the reviewer model (it is masked only in the printed admission summary and in `report.json`), so do not put secrets in it. Because the reviewer runs the command inside its own sandbox, pass a command that works there (offline, with no writes outside the review directory); `sortie-kit` does not check that it does:
+Executable review judges best when the project's tests can run inside `candidate/`. Because `candidate/` is an export of committed files without untracked directories such as `.venv` or `node_modules` (and without `.git`), use `--setup-cmd` to prepare it and `--test-cmd` to tell the reviewer how to run the tests (the host states `--test-cmd` in `REVIEW.md` and does not run it). `--test-cmd` must be at most 500 characters of printable text and plain spaces, with no backticks. It is written into `REVIEW.md` verbatim, unmasked, and sent to the reviewer model (it is masked only in the printed admission summary and in `report.json`), so do not put secrets in it. Because the reviewer runs the command inside its own sandbox, pass a command that works there (offline, with no writes outside the review directory); `sortie-kit` does not check that it does:
 
 ```sh
 .venv/bin/sortie run /path/to/repo direction.md \

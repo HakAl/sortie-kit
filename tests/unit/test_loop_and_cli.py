@@ -1272,8 +1272,24 @@ class LoopAndCliTests(unittest.TestCase):
 
         which = lambda exe: f"/usr/bin/{exe}" if exe in ("codex", "claude") else None
 
-        # 1. Refusal at CLI parsing for newline, CR, Unicode line separator, and backtick (no git/runner calls).
-        for bad in ("pytest\nnext", "pytest\rnext", "pytest\u2028next", "pytest `id`"):
+        # 1. Refusal at CLI parsing for non-printable/UNSEEN/NO_TEXT chars, backticks, and >500 chars.
+        for bad, expected_reason in (
+            ("pytest\nnext", "printable characters and plain spaces"),
+            ("\npytest", "printable characters and plain spaces"),
+            ("pytest\n", "printable characters and plain spaces"),
+            ("pytest\rnext", "printable characters and plain spaces"),
+            ("pytest\u2028next", "printable characters and plain spaces"),
+            ("pytest `id`", "backticks"),
+            ("pytest\x1b[2K", "printable characters and plain spaces"),
+            ("pytest\t-q", "printable characters and plain spaces"),
+            ("\tpytest", "printable characters and plain spaces"),
+            ("pytest\t", "printable characters and plain spaces"),
+            ("pytest\u200b-q", "printable characters and plain spaces"),
+            ("pytest\u00a0-q", "printable characters and plain spaces"),
+            ("pytest\u034f-q", "printable characters and plain spaces"),
+            ("pytest a\ufffdb", "printable characters and plain spaces"),
+            ("a" * 501, "500 characters"),
+        ):
             git_bad = FakeGitOps([BASE])
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
@@ -1284,6 +1300,7 @@ class LoopAndCliTests(unittest.TestCase):
             self.assertEqual(rc, 2, repr(bad))
             self.assertIn("sortie: refused:", err_buf.getvalue())
             self.assertIn("--test-cmd", err_buf.getvalue())
+            self.assertIn(expected_reason, err_buf.getvalue(), repr(bad))
             self.assertEqual(git_bad.staged_calls, [])
 
         # 2. End-to-end CLI -> RunConfig -> LocalAdmission (masked) -> REVIEW.md (initial + post-setup refresh) -> report.json.
@@ -1362,11 +1379,14 @@ class LoopAndCliTests(unittest.TestCase):
         # Admission output and report.json record masked setup_cmd/test_cmd and state accurately what runs.
         admit_text = admit_buf.getvalue()
         setup_lines_exec = [ln for ln in admit_text.splitlines() if ln.strip().startswith("setup_cmd:")]
+        test_lines_exec = [ln for ln in admit_text.splitlines() if ln.strip().startswith("test_cmd:")]
         self.assertEqual(len(setup_lines_exec), 1)
-        self.assertIn("runs on host in candidate/", setup_lines_exec[0])
+        self.assertIn("(runs on host in candidate/)", setup_lines_exec[0])
+        self.assertNotIn("would run", setup_lines_exec[0])
         self.assertNotIn("ignored in read-only review", setup_lines_exec[0])
-        self.assertIn("test_cmd:", admit_text)
-        self.assertIn("stated in REVIEW.md; not run by host", admit_text)
+        self.assertEqual(len(test_lines_exec), 1)
+        self.assertIn("(stated in REVIEW.md; not run by host)", test_lines_exec[0])
+        self.assertNotIn("would be stated", test_lines_exec[0])
         self.assertNotIn("plainsecret99", admit_text)
         self.assertIn("--effort xhigh", admit_text)
         rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
@@ -1397,11 +1417,13 @@ class LoopAndCliTests(unittest.TestCase):
         setup_lines_ro = [ln for ln in admit_ro_text.splitlines() if ln.strip().startswith("setup_cmd:")]
         test_lines_ro = [ln for ln in admit_ro_text.splitlines() if ln.strip().startswith("test_cmd:")]
         self.assertEqual(len(setup_lines_ro), 1)
-        self.assertIn("ignored in read-only review", setup_lines_ro[0])
+        self.assertIn("(ignored in read-only review)", setup_lines_ro[0])
         self.assertNotIn("runs on host", setup_lines_ro[0])
+        self.assertNotIn("would", setup_lines_ro[0])
         self.assertEqual(len(test_lines_ro), 1)
-        self.assertIn("ignored in read-only review", test_lines_ro[0])
+        self.assertIn("(ignored in read-only review)", test_lines_ro[0])
         self.assertNotIn("stated in REVIEW.md", test_lines_ro[0])
+        self.assertNotIn("would", test_lines_ro[0])
         self.assertIn("--effort xhigh", admit_ro_text)
         ro_seat = Seat("reviewer", "claude", "claude-sonnet-5-5", "claude", "review-read", "/usr/bin/claude", ("--effort", "xhigh", "{prompt}"), "claude-stream")
         admit_rec_ro = LocalAdmission(stream=io.StringIO()).authorize(
@@ -1409,3 +1431,74 @@ class LoopAndCliTests(unittest.TestCase):
         )
         self.assertNotIn("setup_cmd", admit_rec_ro)
         self.assertNotIn("test_cmd", admit_rec_ro)
+
+        # 4. Executable --dry-run: summary lines use prospective wording ("would ...").
+        admit_dry = io.StringIO()
+        rc_dry = cli.main(
+            [
+                "run", str(self.repo), str(self.direction),
+                "--builder", "codex:gpt-6.1-sol",
+                "--setup-cmd", "ln -s /prepared/.venv .venv",
+                "--test-cmd", ".venv/bin/pytest -q", "--dry-run",
+            ],
+            which=which, git_ops=FakeGitOps([BASE]), admission=LocalAdmission(stream=admit_dry),
+        )
+        self.assertEqual(rc_dry, 0)
+        dry_text = admit_dry.getvalue()
+        setup_lines_dry = [ln for ln in dry_text.splitlines() if ln.strip().startswith("setup_cmd:")]
+        test_lines_dry = [ln for ln in dry_text.splitlines() if ln.strip().startswith("test_cmd:")]
+        self.assertEqual(len(setup_lines_dry), 1)
+        self.assertIn("(would run on host in candidate/)", setup_lines_dry[0])
+        self.assertNotIn("(runs on host in candidate/)", setup_lines_dry[0])
+        self.assertEqual(len(test_lines_dry), 1)
+        self.assertIn("(would be stated in REVIEW.md; not run by host)", test_lines_dry[0])
+        self.assertNotIn("(stated in REVIEW.md; not run by host)", test_lines_dry[0])
+
+        # 5. Programmatic RunConfig with invalid test_cmd: refused in preflight before Git, admission, or builder.
+        from sortie_kit.models import Refused
+
+        class _SpyGit(FakeGitOps):
+            def __init__(self, heads: list[str]) -> None:
+                super().__init__(heads)
+                self.git_calls: list[str] = []
+
+            def head(self, repo: Path, *, timeout: float = 30.0) -> str:
+                self.git_calls.append("head")
+                return super().head(repo, timeout=timeout)
+
+            def check_export_bounds(self, repo: Path, commit: str, *, timeout: float = 15.0) -> tuple[int, int]:
+                self.git_calls.append("check_export_bounds")
+                return super().check_export_bounds(repo, commit, timeout=timeout)
+
+        prog_runner = FakeRunner([])
+        prog_git = _SpyGit([BASE])
+        prog_admit_buf = io.StringIO()
+        with self.assertRaises(Refused) as ctx_prog:
+            loop.run_loop(
+                self._config(test_cmd="x\ny"),
+                runner=prog_runner, git_ops=prog_git, admission=LocalAdmission(stream=prog_admit_buf),
+            )
+        self.assertIn("printable characters and plain spaces", str(ctx_prog.exception))
+        self.assertEqual(prog_runner.calls, [])
+        self.assertEqual(prog_admit_buf.getvalue(), "")
+        self.assertEqual(prog_git.git_calls, [])
+        self.assertEqual(prog_git.staged_calls, [])
+
+        class _CustomAdmit:
+            def __init__(self) -> None:
+                self.called = False
+
+            def authorize(self, cfg: RunConfig) -> dict:
+                self.called = True
+                return {"kind": "custom"}
+
+        custom_admit = _CustomAdmit()
+        custom_runner = FakeRunner([])
+        with self.assertRaises(Refused) as ctx_custom:
+            loop.run_loop(
+                self._config(test_cmd="pytest\x1b[31m"),
+                runner=custom_runner, git_ops=FakeGitOps([BASE]), admission=custom_admit,
+            )
+        self.assertIn("printable characters and plain spaces", str(ctx_custom.exception))
+        self.assertEqual(custom_runner.calls, [])
+        self.assertFalse(custom_admit.called)
