@@ -22,7 +22,29 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((builder.agent, builder.family, builder.mode), ("codex", "gpt", "builder"))
         reviewer, same = agents.resolve_reviewer(None, builder, executable_review=True, which=which)
         self.assertFalse(same)
-        self.assertEqual((reviewer.agent, reviewer.family, reviewer.mode), ("claude", "claude", "review-run"))
+        self.assertEqual(
+            (reviewer.agent, reviewer.model, reviewer.family, reviewer.mode),
+            ("claude", "claude-opus-5-5", "claude", "review-run"),
+        )
+        # Explicit bare "claude" reviewer also uses Opus in both executable and read-only modes; auto-pick uses Opus too.
+        rev_bare, same_bare = agents.resolve_reviewer("claude", builder, executable_review=True, which=which)
+        self.assertFalse(same_bare)
+        self.assertEqual((rev_bare.agent, rev_bare.model, rev_bare.mode), ("claude", "claude-opus-5-5", "review-run"))
+        rev_bare_ro, same_bare_ro = agents.resolve_reviewer("claude", builder, executable_review=False, which=which)
+        self.assertFalse(same_bare_ro)
+        self.assertEqual((rev_bare_ro.agent, rev_bare_ro.model, rev_bare_ro.mode), ("claude", "claude-opus-5-5", "review-read"))
+        rev_ro, same_ro = agents.resolve_reviewer(None, builder, executable_review=False, which=which)
+        self.assertFalse(same_ro)
+        self.assertEqual((rev_ro.agent, rev_ro.model, rev_ro.mode), ("claude", "claude-opus-5-5", "review-read"))
+        # Explicit --reviewer claude:claude-sonnet-5-5 remains selectable.
+        rev_sonnet, same_sonnet = agents.resolve_reviewer(
+            "claude:claude-sonnet-5-5", builder, executable_review=True, which=which
+        )
+        self.assertFalse(same_sonnet)
+        self.assertEqual((rev_sonnet.agent, rev_sonnet.model, rev_sonnet.mode), ("claude", "claude-sonnet-5-5", "review-run"))
+        # Builder default for bare "claude" stays Sonnet (not changed to Opus).
+        cl_builder = agents.resolve_builder("claude", which=which)
+        self.assertEqual((cl_builder.agent, cl_builder.model, cl_builder.mode), ("claude", "claude-sonnet-5-5", "builder"))
 
     def test_executable_reviewer_fails_closed_for_agy_profile(self) -> None:
         which = _fake_which({"codex", "agy"})

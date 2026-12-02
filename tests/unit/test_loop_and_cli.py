@@ -1394,6 +1394,7 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn("test_cmd", rep["admission"])
         self.assertNotIn("plainsecret99", rep["admission"]["test_cmd"])
         self.assertIn(mask.LEFT_OUT, rep["admission"]["test_cmd"])
+        self.assertEqual(rep["reviewer"]["model"], "claude-opus-5-5")
         self.assertIn("--effort", rep["reviewer"]["argv_template"])
         self.assertEqual(
             rep["reviewer"]["argv_template"][rep["reviewer"]["argv_template"].index("--effort") + 1],

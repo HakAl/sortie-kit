@@ -48,7 +48,7 @@
     "claude-sonnet-5-5": "claude",
     "claude-haiku-5-5": "claude"
   },
-  "default_model": null,
+  "default_model": "claude-sonnet-5-5",
   "unlisted_family": "claude",
   "review_argv": [
     "--print",
@@ -84,7 +84,7 @@
     "xhigh",
     "{prompt}"
   ],
-  "review_model": "claude-sonnet-5-5",
+  "review_model": "claude-opus-5-5",
   "headless_output": "claude-stream",
   "review_output": "claude-stream",
   "review_run_argv": [
