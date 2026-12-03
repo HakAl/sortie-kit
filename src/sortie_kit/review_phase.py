@@ -59,11 +59,11 @@ def _mask_multiline(text: str, limit: int = MAX_CLAIM_CHARS) -> str:
     return "\n".join(mask.mask_line(line, max_len=500) for line in lines if line.strip())
 
 
-def _empty_review(error: str, *, elapsed: float = 0.0, cleanup: bool = True, scratch_removed: bool = True) -> dict[str, Any]:
+def _empty_review(error: str, *, cleanup: bool = True) -> dict[str, Any]:
     return {
-        "valid": False, "mutated_live_repo": False, "verdict": None,
-        "elapsed_seconds": elapsed, "cleanup_confirmed": cleanup, "pipe_drained": True,
-        "scratch_removed": scratch_removed, "usage": usage.none_record("not_ended"),
+        "valid": False, "mutated_live_repo": False, "launched": False, "verdict": None,
+        "elapsed_seconds": 0.0, "cleanup_confirmed": cleanup, "pipe_drained": True,
+        "scratch_removed": False, "usage": usage.none_record("not_ended"),
         "error": mask.mask_line(error, max_len=300),
         "requirements": [], "findings": [], "prior": [], "runs": [], "examined": [], "not_examined": [],
     }
@@ -93,14 +93,12 @@ def _evaluate_review(
     elif not r_res.pipe_drained or r_res.stdout_truncated:
         rev_error = "reviewer output incomplete or truncated"
     elif r_res.exit_code != 0:
-        tail = mask.mask_tail(r_res.stderr or r_res.stdout)
-        rev_error = f"reviewer exited {r_res.exit_code}" + (f": {tail[-1]}" if tail else "")
+        rev_error = f"reviewer exited {r_res.exit_code}"
     elif mutated:
         rev_error = "live repository changed while review was running"
     elif r_unwrapped.answer is None:
         why = r_unwrapped.why or "missing_answer"
-        words = mask.mask_line(r_unwrapped.words, max_len=200) if r_unwrapped.words else ""
-        rev_error = f"could not unwrap reviewer output ({why})" + (f": {words}" if words else "")
+        rev_error = f"could not unwrap reviewer output ({why})"
     else:
         try:
             parsed = review.parse_review(
@@ -111,11 +109,11 @@ def _evaluate_review(
             rev_error = mask.mask_line(str(exc), max_len=300)
     valid = (parsed is not None) and (rev_error is None) and not mutated
     return {
-        "valid": valid, "mutated_live_repo": mutated,
+        "valid": valid, "mutated_live_repo": mutated, "launched": True,
         "verdict": parsed["verdict"] if parsed else None,
         "elapsed_seconds": r_res.elapsed_seconds,
         "cleanup_confirmed": r_res.cleanup_confirmed, "pipe_drained": r_res.pipe_drained,
-        "usage": r_unwrapped.record, "error": rev_error,
+        "scratch_removed": False, "usage": r_unwrapped.record, "error": rev_error,
         "requirements": parsed["requirements"] if parsed else [],
         "findings": parsed["findings"] if parsed else [],
         "prior": parsed["prior"] if parsed else [],
@@ -208,6 +206,7 @@ def run_review_phase(
             cli_prompt = review.render_reviewer_cli_prompt(staged["path"], executable=executable_review)
             r_argv = agents.render_argv(config.reviewer, prompt=cli_prompt, cwd=Path(staged["path"]))
             _emit(progress, f"[sortie] round {rnd}: reviewer ({config.reviewer.agent}:{config.reviewer.model}, {config.reviewer.mode}, limit {format_duration(rev_budget)})...")
+            rev_entry["launched"] = True
             r_res = run_exec.run(
                 r_argv, cwd=Path(staged["path"]), timeout_seconds=rev_budget,
                 env=_clean_review_env(staged["tmp_path"]),
@@ -215,11 +214,22 @@ def run_review_phase(
             add_review_seconds(r_res.elapsed_seconds)
             if not r_res.cleanup_confirmed:
                 keep_scratch_alive = True
-            mutated = (git.head(repo), git.status(repo)) != live_before
-            out.write_bytes(f"round-{rnd}-review.stdout.log", r_res.stdout)
-            out.write_bytes(f"round-{rnd}-review.stderr.log", r_res.stderr)
-            r_unwrapped = usage.unwrap(config.reviewer.output_form, r_res.stdout)
+            r_unwrapped = usage.unwrap(config.reviewer.output_form, r_res.stdout, skip_models=config.reviewer.skip_model_names)
+            rev_entry["usage"] = r_unwrapped.record
             reviewer_usages.append(r_unwrapped.record)
+            git_failed = False
+            try:
+                mutated = (git.head(repo), git.status(repo)) != live_before
+            except BaseException:
+                git_failed = True
+                raise
+            finally:
+                try:
+                    out.write_bytes(f"round-{rnd}-review.stdout.log", r_res.stdout)
+                    out.write_bytes(f"round-{rnd}-review.stderr.log", r_res.stderr)
+                except OSError:
+                    if not git_failed:
+                        raise
             rev_entry = _evaluate_review(
                 r_res, r_unwrapped, mutated=mutated, begin_m=begin_m, end_m=end_m,
                 head_cur=head_cur, prior_findings=prior_findings, executable_review=executable_review,
@@ -227,11 +237,18 @@ def run_review_phase(
             _emit(progress, f"[sortie] round {rnd}: reviewer done ({rev_entry['verdict'] or rev_entry['error']}, {format_duration(r_res.elapsed_seconds)}, {len(rev_entry['runs'])} runs)")
     except KeyboardInterrupt:
         keep_scratch_alive = True
+        rev_entry["cleanup_confirmed"] = False
+        rev_entry["error"] = "review interrupted before completion"
         raise
     except Refused as exc:
         phase_stop = "stage_or_setup_failed"
-        rev_entry = _empty_review(str(exc), cleanup=not keep_scratch_alive)
+        rev_entry["cleanup_confirmed"] = not keep_scratch_alive
+        rev_entry["error"] = mask.mask_line(str(exc), max_len=300)
+    except Exception as exc:
+        rev_entry["error"] = mask.mask_line(f"{type(exc).__name__}: {exc}", max_len=300)
+        raise
     finally:
+        rnd_record["review"] = rev_entry
         scratch_why: str | None = None
         if scratch is None:
             scratch_removed = True
@@ -254,5 +271,4 @@ def run_review_phase(
         rev_entry["scratch_removed"] = scratch_removed
         if scratch_why:
             rev_entry["scratch_remove_error"] = scratch_why
-        rnd_record["review"] = rev_entry
     return phase_stop

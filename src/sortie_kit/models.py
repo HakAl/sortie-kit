@@ -80,6 +80,16 @@ def format_duration(seconds: float) -> str:
     return f"{seconds:.1f}s" if seconds < 10 else f"{secs}s"
 
 
+def extract_effort(argv_template: tuple[str, ...]) -> str:
+    """Return the --effort value passed in argv_template, or 'not set' when absent."""
+    from .mask import mask_line
+    for idx, item in enumerate(argv_template):
+        val = argv_template[idx + 1] if (item == "--effort" and idx + 1 < len(argv_template) and not argv_template[idx + 1].startswith("-")) else (item.split("=", 1)[1] if item.startswith("--effort=") else "")
+        if val:
+            return mask_line(val, max_len=64)
+    return "not set"
+
+
 @dataclass(frozen=True)
 class Seat:
     """Resolved CLI configuration for a builder or reviewer seat."""
@@ -91,6 +101,21 @@ class Seat:
     executable: str
     argv_template: tuple[str, ...]
     output_form: str | None = None
+    model_resolution: str | None = None
+    model_is_alias: bool = False
+    known_aliases: tuple[str, ...] = ()
+
+    @property
+    def effort(self) -> str:
+        return extract_effort(self.argv_template)
+
+    @property
+    def is_alias(self) -> bool:
+        return self.model_is_alias or self.model_resolution == "alias"
+
+    @property
+    def skip_model_names(self) -> tuple[str, ...]:
+        return self.known_aliases or ((self.model,) if self.is_alias else ())
 
     def display_argv(self) -> str:
         """Human-readable command line with placeholders left intact (no prompt secrets)."""
@@ -107,11 +132,15 @@ class Seat:
             else:
                 masked_argv.append(mask_line(item))
                 mask_next = bool(FLAG_SECRET.fullmatch(f"{item} "))
-        return {
-            "role": self.role, "agent": self.agent, "model": self.model, "family": self.family,
+        out: dict[str, Any] = {
+            "role": self.role, "provider": self.agent, "agent": self.agent,
+            "model": self.model, "effort": self.effort, "family": self.family,
             "mode": self.mode, "executable": self.executable,
             "argv_template": masked_argv, "output_form": self.output_form,
         }
+        if self.model_resolution is not None:
+            out["model_resolution"] = mask_line(self.model_resolution, max_len=160)
+        return out
 
 
 @dataclass(frozen=True)
@@ -166,13 +195,17 @@ class LocalAdmission:
         from .mask import mask_line
         b_cmd = mask_line(config.builder.display_argv())
         r_cmd = mask_line(config.reviewer.display_argv())
+        res_method = mask_line(config.reviewer.model_resolution, max_len=160) if config.reviewer.model_resolution else None
+        res_label = res_method or "not recorded"
+        r_effort = config.reviewer.effort
         lines = [
             "sortie-kit v2 (local unsigned admission)",
             f"  repo:      {config.repo}",
             f"  direction: {config.direction_path}",
             f"  builder:   {config.builder.agent}:{config.builder.model} ({config.builder.family})",
             f"             {b_cmd}",
-            f"  reviewer:  {config.reviewer.agent}:{config.reviewer.model} ({config.reviewer.family}, {config.reviewer.mode})",
+            f"  reviewer:  provider={config.reviewer.agent}, model={config.reviewer.model}, "
+            f"effort={r_effort}, resolution={res_label} ({config.reviewer.family}, {config.reviewer.mode})",
             f"             {r_cmd}",
             f"  budget:    {format_duration(config.duration_seconds)} total, "
             f"{format_duration(config.review_limit_seconds)}/review, max_repairs={config.max_repairs}",
@@ -192,7 +225,13 @@ class LocalAdmission:
             lines.append(f"  test_cmd:  {test_masked} ({test_note})")
         self.stream.write("\n".join(lines) + "\n")
         self.stream.flush()
-        out = {"kind": "local-unsigned", "builder_cmd": b_cmd, "reviewer_cmd": r_cmd}
+        out: dict[str, Any] = {
+            "kind": "local-unsigned", "builder_cmd": b_cmd, "reviewer_cmd": r_cmd,
+            "reviewer_provider": config.reviewer.agent, "reviewer_model": config.reviewer.model,
+            "reviewer_effort": r_effort,
+        }
+        if res_method is not None:
+            out["reviewer_model_resolution"] = res_method
         if setup_masked and is_exec:
             out["setup_cmd"] = setup_masked
         if test_masked and is_exec:

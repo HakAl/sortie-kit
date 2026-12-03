@@ -1394,7 +1394,13 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn("test_cmd", rep["admission"])
         self.assertNotIn("plainsecret99", rep["admission"]["test_cmd"])
         self.assertIn(mask.LEFT_OUT, rep["admission"]["test_cmd"])
-        self.assertEqual(rep["reviewer"]["model"], "claude-opus-5-5")
+        self.assertEqual(rep["reviewer"]["model"], "opus")
+        self.assertEqual(rep["reviewer"]["model_resolution"], "alias")
+        self.assertEqual(rep["reviewer"]["effort"], "xhigh")
+        self.assertNotIn("outcome", rep["reviewer"])
+        self.assertNotIn("override_hint", rep["reviewer"])
+        self.assertEqual(rep["reviewer"]["model_id_status"], "alias opus, id not observed")
+        self.assertNotIn("observed_model", rep["reviewer"])
         self.assertIn("--effort", rep["reviewer"]["argv_template"])
         self.assertEqual(
             rep["reviewer"]["argv_template"][rep["reviewer"]["argv_template"].index("--effort") + 1],
@@ -1503,3 +1509,576 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn("printable characters and plain spaces", str(ctx_custom.exception))
         self.assertEqual(custom_runner.calls, [])
         self.assertFalse(custom_admit.called)
+
+    def test_reviewer_resolution_dry_run_ran_and_observed_model_persistence(self) -> None:
+        which = lambda exe: f"/usr/bin/{exe}" if exe in {"claude", "codex", "agy"} else None
+
+        def _cl_stream(text: str, *, init_m: str | None = None, asst_m: str | None = None, mu: dict | None = None) -> bytes:
+            rows = []
+            if init_m is not None:
+                rows.append({"type": "system", "subtype": "init", "model": init_m})
+            if asst_m is not None:
+                rows.append({"type": "assistant", "message": {"model": asst_m, "usage": {"input_tokens": 10, "output_tokens": 5}}})
+            res: dict = {"type": "result", "subtype": "success", "is_error": False, "result": text, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            if mu is not None:
+                res["modelUsage"] = mu
+            rows.append(res)
+            return ("\n".join(json.dumps(r) for r in rows) + "\n").encode()
+
+        # 1. Dry-run prints effective provider, model, effort, resolution with zero API calls.
+        for label, extra_args, exp in (
+            ("alias", ["--builder", "codex:gpt-6.1-sol"], ("claude", "opus", "xhigh", "alias")),
+            ("pin-codex", ["--builder", "claude"], ("codex", "gpt-6.1-sol", "not set", "pin")),
+            ("pin-agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], ("agy", "gemini-4-hydrogen-high", "not set", "pin")),
+            ("explicit", ["--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5"], ("claude", "claude-sonnet-5-5", "xhigh", "explicit")),
+        ):
+            buf = io.StringIO()
+            rc = cli.main(
+                ["run", str(self.repo), str(self.direction), *extra_args, "--dry-run"],
+                which=which, git_ops=FakeGitOps([BASE]), admission=LocalAdmission(stream=buf),
+            )
+            self.assertEqual(rc, 0, label)
+            txt = buf.getvalue()
+            self.assertIn(f"provider={exp[0]}", txt, label)
+            self.assertIn(f"model={exp[1]}", txt, label)
+            self.assertIn(f"effort={exp[2]}", txt, label)
+            self.assertIn(f"resolution={exp[3]}", txt, label)
+
+        class _NonceRunner:
+            def __init__(self, git_obj: FakeGitOps, handlers: list) -> None:
+                self.git_obj = git_obj
+                self.handlers = list(handlers)
+                self.calls: list[dict] = []
+
+            def run(self, argv: list[str], *, cwd: Path, timeout_seconds: float, env=None) -> ExecResult:
+                self.calls.append({"argv": argv, "cwd": cwd, "timeout": timeout_seconds, "env": env})
+                fn = self.handlers.pop(0)
+                if callable(fn):
+                    md = self.git_obj.staged_calls[-1]["review_md_text"]
+                    nonce = md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    return fn(nonce)
+                return fn
+
+        # 2. Live run (no --reviewer): alias opus with concrete observed id in assistant (echoed "opus" in init skipped).
+        out_obs = self.root / "out-obs"
+        g_obs = FakeGitOps([BASE, C1, C1, C1])
+        r_obs = _NonceRunner(g_obs, [
+            ExecResult(0, False, 3.0, _codex_stdout("done"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, n), init_m="opus", asst_m="claude-opus-5-5"), b""),
+        ])
+        rc_obs = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--out", str(out_obs)],
+            which=which, runner=r_obs, git_ops=g_obs, admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rc_obs, 0)
+        rep_obs = json.loads((out_obs / "report.json").read_text(encoding="utf-8"))
+        md_obs = (out_obs / "report.md").read_text(encoding="utf-8")
+        self.assertEqual(rep_obs["reviewer"]["provider"], "claude")
+        self.assertEqual(rep_obs["reviewer"]["model"], "opus")
+        self.assertEqual(rep_obs["reviewer"].get("observed_model"), "claude-opus-5-5")
+        self.assertEqual(rep_obs["reviewer"].get("observed_models"), ["claude-opus-5-5"])
+        self.assertEqual(rep_obs["reviewer"].get("observed_models_by_round"), [{"round": 0, "models": ["claude-opus-5-5"]}])
+        self.assertEqual(rep_obs["reviewer"]["effort"], "xhigh")
+        self.assertEqual(rep_obs["reviewer"]["model_resolution"], "alias")
+        self.assertNotIn("outcome", rep_obs["reviewer"])
+        self.assertNotIn("override_hint", rep_obs["reviewer"])
+        self.assertIn("observed=`claude-opus-5-5`", md_obs)
+        self.assertIn("effort=`xhigh`", md_obs)
+        self.assertIn("resolution=`alias`", md_obs)
+        self.assertNotIn("Reviewer outcome:", md_obs)
+
+        # 3. Explicit --reviewer claude:sonnet echoing "sonnet" only -> reports "alias sonnet, id not observed"; builder alias filtering too (R3-m4).
+        out_son = self.root / "out-son"
+        g_son = FakeGitOps([BASE, C1, C1, C1])
+        r_son = _NonceRunner(g_son, [
+            ExecResult(0, False, 2.0, _cl_stream("done", init_m="opus", asst_m="opus"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, n), init_m="sonnet", asst_m="sonnet"), b""),
+        ])
+        rc_son = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "claude:opus", "--reviewer", "claude:sonnet", "--allow-same-family", "--out", str(out_son)],
+            which=which, runner=r_son, git_ops=g_son, admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rc_son, 0)
+        rep_son = json.loads((out_son / "report.json").read_text(encoding="utf-8"))
+        md_son = (out_son / "report.md").read_text(encoding="utf-8")
+        self.assertNotIn("observed_model", rep_son["reviewer"])
+        self.assertNotIn("observed_model", rep_son["rounds"][0]["builder_usage"])
+        self.assertEqual(rep_son["reviewer"]["model_id_status"], "alias sonnet, id not observed")
+        self.assertIn("alias sonnet, id not observed", md_son)
+
+        # 4. Multi-round persistence: R0 observes claude-opus-5-5 (CHANGES), R1 exits 1 with no id -> R0 id preserved, fixed host error, override_hint + round-1 log paths!
+        out_mr1 = self.root / "out-mr1"
+        f1 = {"id": "F1", "severity": "major", "location": "a.py:1", "claim": "bug", "evidence": "fail", "recommendation": "fix", "requirement": 1}
+        g_mr1 = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        r_mr1 = _NonceRunner(g_mr1, [
+            ExecResult(0, False, 2.0, _codex_stdout("v1"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, n, verdict="CHANGES", findings=[f1], req_status="not_met"), asst_m="claude-opus-5-5"), b""),
+            ExecResult(0, False, 2.0, _codex_stdout("v2"), b""),
+            ExecResult(1, False, 1.0, b"", b"[claude-code:unrecognized_model] unknown model opus\n"),
+        ])
+        rc_mr1 = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--out", str(out_mr1)],
+            which=which, runner=r_mr1, git_ops=g_mr1, admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rc_mr1, 1)
+        rep_mr1 = json.loads((out_mr1 / "report.json").read_text(encoding="utf-8"))
+        md_mr1 = (out_mr1 / "report.md").read_text(encoding="utf-8")
+        self.assertEqual(rep_mr1["stop_reason"], "review_invalid")
+        self.assertNotIn("outcome", rep_mr1["reviewer"])
+        self.assertEqual(rep_mr1["reviewer"].get("observed_model"), "claude-opus-5-5")
+        self.assertEqual(rep_mr1["reviewer"].get("observed_models_by_round"), [{"round": 0, "models": ["claude-opus-5-5"]}])
+        self.assertEqual(rep_mr1["reviewer"].get("model_id_status"), "round 0: claude-opus-5-5; round 1: id not observed")
+        self.assertEqual(rep_mr1["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override")
+        exp_mr1_logs = [str(out_mr1.resolve() / "round-1-review.stdout.log"), str(out_mr1.resolve() / "round-1-review.stderr.log")]
+        self.assertEqual(rep_mr1["reviewer"].get("override_hint_logs"), exp_mr1_logs)
+        self.assertEqual(rep_mr1["rounds"][1]["review"]["error"], "reviewer exited 1")
+        self.assertNotIn("CLI output:", md_mr1)
+        self.assertIn("(round 0: claude-opus-5-5; round 1: id not observed)", md_mr1)
+        self.assertIn(f"- Reviewer override: pass --reviewer AGENT:MODEL to override (logs: `{exp_mr1_logs[0]}`, `{exp_mr1_logs[1]}`)", md_mr1)
+
+        # 5a. Multi-round persistence: R0 observes claude-opus-5-5 (CHANGES), R1 emits assistant model claude-opus-5-6 then times out -> both ids preserved, no override_hint!
+        out_mr2 = self.root / "out-mr2"
+        g_mr2 = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        partial_asst = (json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-6", "content": "checking"}}) + "\n").encode()
+        r_mr2 = _NonceRunner(g_mr2, [
+            ExecResult(0, False, 2.0, _codex_stdout("v1"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, n, verdict="CHANGES", findings=[f1], req_status="not_met"), asst_m="claude-opus-5-5"), b""),
+            ExecResult(0, False, 2.0, _codex_stdout("v2"), b""),
+            ExecResult(None, True, 600.0, partial_asst, b""),
+        ])
+        rc_mr2 = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--out", str(out_mr2)],
+            which=which, runner=r_mr2, git_ops=g_mr2, admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rc_mr2, 1)
+        rep_mr2 = json.loads((out_mr2 / "report.json").read_text(encoding="utf-8"))
+        md_mr2 = (out_mr2 / "report.md").read_text(encoding="utf-8")
+        self.assertEqual(rep_mr2["stop_reason"], "review_timeout")
+        self.assertEqual(rep_mr2["reviewer"].get("observed_models_by_round"), [{"round": 0, "models": ["claude-opus-5-5"]}, {"round": 1, "models": ["claude-opus-5-6"]}])
+        self.assertNotIn("override_hint", rep_mr2["reviewer"])
+        self.assertIn("(round 0: claude-opus-5-5; round 1: claude-opus-5-6)", md_mr2)
+
+        # 5b. Multi-round: R0 observes claude-opus-5-5, R1 times out with NO observed id -> review_timeout + fixed host error + override_hint & logs.
+        out_mr2b = self.root / "out-mr2b"
+        g_mr2b = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        r_mr2b = _NonceRunner(g_mr2b, [
+            ExecResult(0, False, 2.0, _codex_stdout("v1"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, n, verdict="CHANGES", findings=[f1], req_status="not_met"), asst_m="claude-opus-5-5"), b""),
+            ExecResult(0, False, 2.0, _codex_stdout("v2"), b""),
+            ExecResult(None, True, 600.0, b"", b""),
+        ])
+        rc_mr2b = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--out", str(out_mr2b)],
+            which=which, runner=r_mr2b, git_ops=g_mr2b, admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rc_mr2b, 1)
+        rep_mr2b = json.loads((out_mr2b / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep_mr2b["stop_reason"], "review_timeout")
+        self.assertEqual(rep_mr2b["reviewer"]["model_id_status"], "round 0: claude-opus-5-5; round 1: id not observed")
+        self.assertEqual(rep_mr2b["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override")
+        self.assertEqual(rep_mr2b["rounds"][1]["review"]["error"], "review timed out")
+
+        # 5c. R2-m4: R0 observes claude-opus-5-5 (CHANGES), R1 completes (ACCEPT) with NO observed id -> report.md keeps round attribution & no override_hint!
+        out_mr2c = self.root / "out-mr2c"
+        g_mr2c = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        r_mr2c = _NonceRunner(g_mr2c, [
+            ExecResult(0, False, 2.0, _codex_stdout("v1"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, n, verdict="CHANGES", findings=[f1], req_status="not_met"), asst_m="claude-opus-5-5"), b""),
+            ExecResult(0, False, 2.0, _codex_stdout("v2"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C2, n, verdict="ACCEPT", prior=[{"id": "F1", "resolved": True, "reason": "fixed"}])), b""),
+        ])
+        rc_mr2c = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--out", str(out_mr2c)],
+            which=which, runner=r_mr2c, git_ops=g_mr2c, admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rc_mr2c, 0)
+        rep_mr2c = json.loads((out_mr2c / "report.json").read_text(encoding="utf-8"))
+        md_mr2c = (out_mr2c / "report.md").read_text(encoding="utf-8")
+        self.assertEqual(rep_mr2c["reviewer"].get("observed_models_by_round"), [{"round": 0, "models": ["claude-opus-5-5"]}])
+        self.assertEqual(rep_mr2c["reviewer"]["model_id_status"], "round 0: claude-opus-5-5; round 1: id not observed")
+        self.assertNotIn("override_hint", rep_mr2c["reviewer"])
+        self.assertIn("(round 0: claude-opus-5-5; round 1: id not observed)", md_mr2c)
+
+        # 5d. Multi-round distinct observed ids + multiple ids within one round (R3-m2): Markdown renders all!
+        out_mr3 = self.root / "out-mr3"
+        g_mr3 = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        r_mr3 = _NonceRunner(g_mr3, [
+            ExecResult(0, False, 2.0, _codex_stdout("v1"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, n, verdict="CHANGES", findings=[f1], req_status="not_met"), asst_m="claude-opus-5-5"), b""),
+            ExecResult(0, False, 2.0, _codex_stdout("v2"), b""),
+            lambda n: ExecResult(0, False, 2.0, _cl_stream(_review_payload(C2, n, verdict="ACCEPT", prior=[{"id": "F1", "resolved": True, "reason": "fixed"}]), asst_m="claude-opus-5-6"), b""),
+        ])
+        rc_mr3 = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--out", str(out_mr3)],
+            which=which, runner=r_mr3, git_ops=g_mr3, admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rc_mr3, 0)
+        rep_mr3 = json.loads((out_mr3 / "report.json").read_text(encoding="utf-8"))
+        md_mr3 = (out_mr3 / "report.md").read_text(encoding="utf-8")
+        self.assertEqual(rep_mr3["reviewer"].get("observed_models_by_round"), [{"round": 0, "models": ["claude-opus-5-5"]}, {"round": 1, "models": ["claude-opus-5-6"]}])
+        self.assertEqual(rep_mr3["reviewer"]["model_id_status"], "round 0: claude-opus-5-5; round 1: claude-opus-5-6")
+        self.assertIn("(round 0: claude-opus-5-5; round 1: claude-opus-5-6)", md_mr3)
+        self.assertIn("observed_model=`claude-opus-5-5`", md_mr3)
+        self.assertIn("observed_model=`claude-opus-5-6`", md_mr3)
+
+        # 6. Credential-shaped observed_model is masked across builder usage, reviewer usage, report.json, and report.md.
+        fake_pat = "gh" + "p_" + "Xy1Za2Bc3De4Fg5Hi6Jk7Lm8No9Pq0Rs1Tu2"
+        out_sec = self.root / "out-sec"
+        nonces_sec = iter(["runsec00", "nonsec00"])
+        r_sec = FakeRunner([
+            ExecResult(0, False, 2.0, _cl_stream("built", asst_m=fake_pat), b""),
+            ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, "nonsec00"), asst_m=fake_pat), b""),
+        ])
+        cfg_sec = self._config(
+            out_dir=out_sec,
+            builder=Seat("builder", "claude", "claude-sonnet-5-5", "claude", "builder", "/bin/claude", ("--print", "{model}", "{prompt}"), "claude-stream"),
+            reviewer=Seat("reviewer", "claude", "opus", "claude", "review-run", "/bin/claude", ("--print", "{model}", "--effort", "xhigh", "{prompt}"), "claude-stream", model_resolution="alias", model_is_alias=True, known_aliases=("opus", "sonnet", "haiku")),
+            same_family_review=True,
+        )
+        loop.run_loop(cfg_sec, runner=r_sec, git_ops=FakeGitOps([BASE, C1, C1, C1]), admission=LocalAdmission(stream=io.StringIO()), nonce_fn=lambda: next(nonces_sec))
+        raw_json = (out_sec / "report.json").read_text(encoding="utf-8")
+        raw_md = (out_sec / "report.md").read_text(encoding="utf-8")
+        self.assertNotIn(fake_pat, raw_json)
+        self.assertNotIn(fake_pat, raw_md)
+        self.assertIn(mask.LEFT_OUT, raw_json)
+
+        # 6b. R4 m1: builder observed model rendered in report.md alongside reviewer observed model.
+        out_bmd = self.root / "out-bmd"
+        nonces_bmd = iter(["runbmd00", "nonbmd00"])
+        r_bmd = FakeRunner([
+            ExecResult(0, False, 2.0, _cl_stream("built", asst_m="claude-sonnet-5-5"), b""),
+            ExecResult(0, False, 2.0, _cl_stream(_review_payload(C1, "nonbmd00"), asst_m="claude-opus-5-5"), b""),
+        ])
+        cfg_bmd = self._config(
+            out_dir=out_bmd,
+            builder=Seat("builder", "claude", "claude-sonnet-5-5", "claude", "builder", "/bin/claude", ("--print", "{model}", "{prompt}"), "claude-stream"),
+            reviewer=Seat("reviewer", "claude", "opus", "claude", "review-run", "/bin/claude", ("--print", "{model}", "--effort", "xhigh", "{prompt}"), "claude-stream", model_resolution="alias", model_is_alias=True, known_aliases=("opus", "sonnet", "haiku", "opusplan")),
+            same_family_review=True,
+        )
+        loop.run_loop(cfg_bmd, runner=r_bmd, git_ops=FakeGitOps([BASE, C1, C1, C1]), admission=LocalAdmission(stream=io.StringIO()), nonce_fn=lambda: next(nonces_bmd))
+        md_bmd = (out_bmd / "report.md").read_text(encoding="utf-8")
+        self.assertIn("observed_model=`claude-sonnet-5-5`", md_bmd)
+        self.assertIn("observed_model=`claude-opus-5-5`", md_bmd)
+
+        # 7. Defense-in-depth alias filter in _reviewer_report_dict skips echoed aliases (including case/[1m] variants) even if injected directly.
+        d = loop._reviewer_report_dict(
+            cfg_sec,
+            rounds=[{"round": 0, "review": {"valid": True, "launched": True, "usage": {"observed_model": "Opus[1m]"}}}],
+        )
+        self.assertNotIn("observed_model", d)
+        self.assertEqual(d["model_id_status"], "alias opus, id not observed")
+
+    def test_failed_review_facts_fixed_errors_override_hint_and_host_errors(self) -> None:
+        which = lambda exe: f"/usr/bin/{exe}" if exe in {"claude", "codex", "agy"} else None
+
+        # 1. Failed Claude alias (rc=1 + is_error: true): fixed host error, no CLI output embedded, override_hint + round-0 log paths.
+        out_cl = self.root / "out-fail-cl"
+        err_stream = (
+            json.dumps({"type": "system", "subtype": "init", "model": "opus"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": "There's an issue with the selected model (opus)."}) + "\n"
+        ).encode()
+        r_cl = FakeRunner([
+            ExecResult(0, False, 2.0, _codex_stdout("built"), b""),
+            ExecResult(1, False, 1.0, err_stream, b"[claude-code:unrecognized_model] unrecognized model opus\n"),
+        ])
+        rc_cl = cli.main(
+            ["run", str(self.repo), str(self.direction), "--builder", "codex:gpt-6.1-sol", "--out", str(out_cl)],
+            which=which, runner=r_cl, git_ops=FakeGitOps([BASE, C1, C1, C1]), admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rc_cl, 1)
+        rep_cl = json.loads((out_cl / "report.json").read_text(encoding="utf-8"))
+        md_cl = (out_cl / "report.md").read_text(encoding="utf-8")
+        self.assertEqual(rep_cl["stop_reason"], "review_invalid")
+        self.assertNotIn("outcome", rep_cl["reviewer"])
+        self.assertNotIn("observed_model", rep_cl["reviewer"])
+        self.assertEqual(rep_cl["reviewer"]["model_id_status"], "alias opus, id not observed")
+        self.assertEqual(rep_cl["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override")
+        exp_cl_logs = [str(out_cl.resolve() / "round-0-review.stdout.log"), str(out_cl.resolve() / "round-0-review.stderr.log")]
+        self.assertEqual(rep_cl["reviewer"].get("override_hint_logs"), exp_cl_logs)
+        self.assertEqual(rep_cl["rounds"][0]["review"]["error"], "reviewer exited 1")
+        self.assertNotIn("CLI output:", md_cl)
+        self.assertIn(f"- Reviewer override: pass --reviewer AGENT:MODEL to override (logs: `{exp_cl_logs[0]}`, `{exp_cl_logs[1]}`)", md_cl)
+        self.assertNotIn("did not respond", md_cl)
+
+        # 2. Failed agy/codex pins record fixed host error + override_hint + log paths.
+        for label, extra_args, err_b in (
+            ("agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-hydrogen-high' was not found\n"),
+            ("codex", ["--builder", "claude"], b"Error: model not found\n"),
+        ):
+            out_pin = self.root / f"out-pin-{label}"
+            r_pin = FakeRunner([ExecResult(0, False, 2.0, _claude_stdout("built"), b""), ExecResult(1, False, 1.0, b"", err_b)])
+            rc_pin = cli.main(
+                ["run", str(self.repo), str(self.direction), *extra_args, "--out", str(out_pin)],
+                which=which, runner=r_pin, git_ops=FakeGitOps([BASE, C1, C1, C1]), admission=LocalAdmission(stream=io.StringIO()),
+            )
+            self.assertEqual(rc_pin, 1, label)
+            rep_pin = json.loads((out_pin / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_pin["stop_reason"], "review_invalid", label)
+            self.assertEqual(rep_pin["reviewer"]["model_id_status"], "id not observed", label)
+            self.assertEqual(rep_pin["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override", label)
+            self.assertEqual(rep_pin["rounds"][0]["review"]["error"], "reviewer exited 1", label)
+
+        # 3. Host spawn error, exit-0 not_success, cleanup failure, and timeout use fixed host error strings with no CLI output.
+        out_spawn = self.root / "out-spawn"
+        rep_spawn = loop.run_loop(
+            self._config(out_dir=out_spawn),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("built"), b""), ExecResult(None, False, 0.1, b"", b"", error="No such file or directory")]),
+            git_ops=FakeGitOps([BASE, C1, C1, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rep_spawn["stop_reason"], "review_invalid")
+        self.assertEqual(rep_spawn["rounds"][0]["review"]["error"], "reviewer failed to start: No such file or directory")
+        self.assertEqual(rep_spawn["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override")
+
+        out_ex0 = self.root / "out-exit0"
+        rep_ex0 = loop.run_loop(
+            self._config(out_dir=out_ex0),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("built"), b""), ExecResult(0, False, 1.0, err_stream, b"")]),
+            git_ops=FakeGitOps([BASE, C1, C1, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rep_ex0["stop_reason"], "review_invalid")
+        self.assertEqual(rep_ex0["rounds"][0]["review"]["error"], "could not unwrap reviewer output (not_success)")
+        self.assertEqual(rep_ex0["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override")
+
+        out_cf = self.root / "out-cf"
+        rep_cf = loop.run_loop(
+            self._config(out_dir=out_cf),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("built"), b""), ExecResult(1, False, 1.0, b"", b"FATAL: secret leak\n", cleanup_confirmed=False)]),
+            git_ops=FakeGitOps([BASE, C1, C1, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rep_cf["stop_reason"], "review_cleanup_failed")
+        self.assertEqual(rep_cf["rounds"][0]["review"]["error"], "reviewer process cleanup not confirmed")
+
+        # 4. Genuine assistant id preserved on error_max_turns result -> observed_model present, NO override_hint!
+        r3m2_stream = (
+            json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": "checking"}}) + "\n"
+            + json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True, "result": "Reached max turns", "usage": {"input_tokens": 10, "output_tokens": 5}}) + "\n"
+        ).encode()
+        out_r3m2 = self.root / "out-r3m2"
+        rep_r3m2 = loop.run_loop(
+            self._config(out_dir=out_r3m2),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("built"), b""), ExecResult(0, False, 1.0, r3m2_stream, b"")]),
+            git_ops=FakeGitOps([BASE, C1, C1, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rep_r3m2["stop_reason"], "review_invalid")
+        self.assertEqual(rep_r3m2["reviewer"].get("observed_models"), ["claude-opus-5-5"])
+        self.assertNotIn("override_hint", rep_r3m2["reviewer"])
+        self.assertNotIn("override_hint_logs", rep_r3m2["reviewer"])
+
+        # 5. Scratch cleanup failure with no observed id adds override_hint and log paths.
+        out_sc = self.root / "out-scratch-accept"
+        sc_nonces = iter(["runsc000", "nonsc000"])
+        rep_sc = loop.run_loop(
+            self._config(out_dir=out_sc),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("built"), b""), ExecResult(0, False, 1.0, _claude_stdout(_review_payload(C1, "nonsc000", verdict="ACCEPT")), b"")]),
+            git_ops=FakeGitOps([BASE, C1, C1, C1], remove_ok=False),
+            admission=LocalAdmission(stream=io.StringIO()),
+            nonce_fn=lambda: next(sc_nonces),
+        )
+        self.assertEqual(rep_sc["stop_reason"], "scratch_cleanup_failed")
+        self.assertEqual(rep_sc["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override")
+        self.assertEqual(
+            rep_sc["reviewer"].get("override_hint_logs"),
+            [str(out_sc.resolve() / "round-0-review.stdout.log"), str(out_sc.resolve() / "round-0-review.stderr.log")],
+        )
+
+        # 6. Post-launch Git Refused preserves raw logs and observed_model; host OSError records exception; no_commit has no override_hint.
+        from sortie_kit.models import Refused
+
+        class _PostLaunchRefusedGit(FakeGitOps):
+            def __init__(self) -> None:
+                super().__init__([BASE, C1, C1])
+                self._count = 0
+
+            def head(self, repo: Path, *, timeout: float = 30.0) -> str:
+                self._count += 1
+                if self._count == 4:
+                    raise Refused("git head failed after review")
+                return super().head(repo, timeout=timeout)
+
+        obs_stream = (
+            json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 10, "output_tokens": 5}}}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "usage": {"input_tokens": 10, "output_tokens": 5}}) + "\n"
+        ).encode()
+        out_pl = self.root / "out-postlaunch"
+        rep_pl = loop.run_loop(
+            self._config(out_dir=out_pl),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("built"), b""), ExecResult(0, False, 1.0, obs_stream, b"")]),
+            git_ops=_PostLaunchRefusedGit(),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rep_pl["stop_reason"], "stage_or_setup_failed")
+        self.assertEqual(rep_pl["reviewer"].get("observed_model"), "claude-opus-5-5")
+        self.assertEqual(rep_pl["rounds"][0]["review"]["usage"].get("observed_model"), "claude-opus-5-5")
+        self.assertTrue((out_pl / "round-0-review.stdout.log").exists())
+        self.assertTrue((out_pl / "round-0-review.stderr.log").exists())
+        self.assertNotIn("override_hint", rep_pl["reviewer"])
+
+        class _HostErrRunner:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def run(self, argv: list[str], *, cwd: Path, timeout_seconds: float, env=None) -> ExecResult:
+                self.n += 1
+                if self.n == 1:
+                    return ExecResult(0, False, 2.0, _codex_stdout("v1"), b"")
+                raise OSError("disk full during review")
+
+        out_he = self.root / "out-hosterr"
+        with self.assertRaises(OSError):
+            loop.run_loop(
+                self._config(out_dir=out_he),
+                runner=_HostErrRunner(),
+                git_ops=FakeGitOps([BASE, C1, C1, C1]),
+                admission=LocalAdmission(stream=io.StringIO()),
+            )
+        rep_he = json.loads((out_he / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep_he["stop_reason"], "host_error")
+        self.assertIn("disk full", rep_he["host_error"])
+        self.assertEqual(rep_he["rounds"][0]["review"]["error"], "OSError: disk full during review")
+        self.assertTrue(rep_he["rounds"][0]["review"]["launched"])
+        self.assertEqual(rep_he["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override")
+
+        out_nc = self.root / "out-nocommit"
+        rep_nc = loop.run_loop(
+            self._config(out_dir=out_nc),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("nothing"), b"")]),
+            git_ops=FakeGitOps([BASE, BASE]),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rep_nc["stop_reason"], "no_commit")
+        self.assertNotIn("override_hint", rep_nc["reviewer"])
+
+        # 7. Unit ordering check: post-review git status check runs BEFORE writing round-0-review.{stdout,stderr}.log.
+        out_ord = self.root / "out-m1-order"
+        log_existed_at_check: list[bool] = []
+
+        class _OrderCheckGit(FakeGitOps):
+            def __init__(self) -> None:
+                super().__init__([BASE, C1, C1, C1])
+                self._status_calls = 0
+
+            def status(self, repo: Path) -> list[str]:
+                self._status_calls += 1
+                if self._status_calls == 3:
+                    log_existed_at_check.append((out_ord / "round-0-review.stdout.log").exists())
+                return super().status(repo)
+
+        ord_nonces = iter(["runord00", "nonord00"])
+        rep_ord = loop.run_loop(
+            self._config(out_dir=out_ord),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("v1"), b""), ExecResult(0, False, 1.0, _claude_stdout(_review_payload(C1, "nonord00")), b"")]),
+            git_ops=_OrderCheckGit(),
+            admission=LocalAdmission(stream=io.StringIO()),
+            nonce_fn=lambda: next(ord_nonces),
+        )
+        self.assertTrue(rep_ord["accepted"])
+        self.assertEqual(log_existed_at_check, [False])
+        self.assertTrue((out_ord / "round-0-review.stdout.log").exists())
+        self.assertTrue((out_ord / "round-0-review.stderr.log").exists())
+
+        # 8. Zero secret leak on multi-line credentials (reviewer & builder) and raw JSON timeout stdout (matches 07f61c8 masking).
+        for label, secret_msg in (
+            ("cookie_cont", "Cookie: sid=aaa1;\n sess=hunterpw9"),
+            ("password_nl", "password:\nhunterpw9"),
+            ("auth_nl", "Authorization:\n Digest hunterpw9"),
+            ("quoted_nl", 'password="abc\nhunterpw9"'),
+        ):
+            ml_stream = (json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": secret_msg}) + "\n").encode()
+            out_rsec = self.root / f"out-rsec-{label}"
+            rep_rsec = loop.run_loop(
+                self._config(out_dir=out_rsec),
+                runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("v1"), b""), ExecResult(1, False, 1.0, ml_stream, b"")]),
+                git_ops=FakeGitOps([BASE, C1, C1, C1]),
+                admission=LocalAdmission(stream=io.StringIO()),
+            )
+            self.assertEqual(rep_rsec["rounds"][0]["review"]["error"], "reviewer exited 1", label)
+            for raw_txt in ((out_rsec / "report.json").read_text(encoding="utf-8"), (out_rsec / "report.md").read_text(encoding="utf-8")):
+                self.assertNotIn("hunterpw9", raw_txt, label)
+
+            out_bsec = self.root / f"out-bsec-{label}"
+            cfg_bsec = self._config(
+                out_dir=out_bsec,
+                builder=Seat("builder", "claude", "claude-sonnet-5-5", "claude", "builder", "/bin/claude", ("--print", "{model}", "{prompt}"), "claude-stream"),
+                same_family_review=True,
+            )
+            loop.run_loop(
+                cfg_bsec,
+                runner=FakeRunner([ExecResult(1, False, 2.0, ml_stream, b"")]),
+                git_ops=FakeGitOps([BASE, BASE]),
+                admission=LocalAdmission(stream=io.StringIO()),
+            )
+            for raw_txt in ((out_bsec / "report.json").read_text(encoding="utf-8"), (out_bsec / "report.md").read_text(encoding="utf-8")):
+                self.assertNotIn("hunterpw9", raw_txt, label)
+
+        raw_json_to = (json.dumps({"type": "user", "content": "GET /\r\nCookie: a=1; sess=hunterpw9"}) + "\n").encode()
+        out_to_sec = self.root / "out-to-sec"
+        rep_to_sec = loop.run_loop(
+            self._config(out_dir=out_to_sec),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("v1"), b""), ExecResult(None, True, 600.0, raw_json_to, b"")]),
+            git_ops=FakeGitOps([BASE, C1, C1, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rep_to_sec["stop_reason"], "review_timeout")
+        self.assertEqual(rep_to_sec["rounds"][0]["review"]["error"], "review timed out")
+        for raw_txt in ((out_to_sec / "report.json").read_text(encoding="utf-8"), (out_to_sec / "report.md").read_text(encoding="utf-8")):
+            self.assertNotIn("hunterpw9", raw_txt)
+
+        # 9. Pre-launch stage_or_setup_failed, budget_exhausted, and pre-launch OSError emit NO override_hint and record real exception.
+        out_setup = self.root / "out-setup-fail"
+        rep_setup = loop.run_loop(
+            self._config(out_dir=out_setup, setup_cmd=("false",)),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("v1"), b""), ExecResult(1, False, 0.2, b"", b"setup broke\n")]),
+            git_ops=FakeGitOps([BASE, C1, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        self.assertEqual(rep_setup["stop_reason"], "stage_or_setup_failed")
+        self.assertFalse(rep_setup["rounds"][0]["review"]["launched"])
+        self.assertNotIn("override_hint", rep_setup["reviewer"])
+
+        out_bex = self.root / "out-budget-pre"
+        bex_clock = FakeClock()
+        rep_bex = loop.run_loop(
+            self._config(out_dir=out_bex, duration_seconds=1),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("v1"), b"")], clock=bex_clock),
+            git_ops=FakeGitOps([BASE, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+            clock=bex_clock,
+        )
+        self.assertEqual(rep_bex["stop_reason"], "budget_exhausted")
+        self.assertNotIn("override_hint", rep_bex["reviewer"])
+
+        class _PreLaunchOSErrGit(FakeGitOps):
+            def stage_review(self, handle, **kwargs) -> dict:
+                raise OSError("disk full before launch")
+
+        out_preos = self.root / "out-preos"
+        with self.assertRaises(OSError):
+            loop.run_loop(
+                self._config(out_dir=out_preos),
+                runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("v1"), b"")]),
+                git_ops=_PreLaunchOSErrGit([BASE, C1]),
+                admission=LocalAdmission(stream=io.StringIO()),
+            )
+        rep_preos = json.loads((out_preos / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep_preos["stop_reason"], "host_error")
+        self.assertFalse(rep_preos["rounds"][0]["review"]["launched"])
+        self.assertEqual(rep_preos["rounds"][0]["review"]["error"], "OSError: disk full before launch")
+        self.assertNotIn("override_hint", rep_preos["reviewer"])
+
+        # 10. Markdown escaping for override_hint_logs containing backticks or newlines preserves exact JSON paths and valid code spans.
+        out_bt = self.root / "out`x\nline"
+        rep_bt = loop.run_loop(
+            self._config(out_dir=out_bt),
+            runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("v1"), b""), ExecResult(1, False, 1.0, b"", b"err\n")]),
+            git_ops=FakeGitOps([BASE, C1, C1, C1]),
+            admission=LocalAdmission(stream=io.StringIO()),
+        )
+        exp_bt_stdout = str(out_bt.resolve() / "round-0-review.stdout.log")
+        self.assertEqual(rep_bt["reviewer"].get("override_hint_logs")[0], exp_bt_stdout)
+        md_bt = (out_bt / "report.md").read_text(encoding="utf-8")
+        esc_bt_stdout = exp_bt_stdout.replace("\n", "\\n")
+        self.assertIn(f"``{esc_bt_stdout}``", md_bt)

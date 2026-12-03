@@ -230,12 +230,31 @@ def final_review_summary(
     return None
 
 
+def _md_code(text: str) -> str:
+    safe = text.replace("\r", "\\r").replace("\n", "\\n")
+    ticks = "`"
+    while ticks in safe:
+        ticks += "`"
+    pad = " " if safe.startswith("`") or safe.endswith("`") else ""
+    return f"{ticks}{pad}{safe}{pad}{ticks}"
+
+
+def round_observed_models(usage_rec: Any) -> list[str]:
+    if not isinstance(usage_rec, dict):
+        return []
+    if isinstance(usage_rec.get("observed_models"), list):
+        return [m for m in usage_rec["observed_models"] if isinstance(m, str) and m]
+    obs = usage_rec.get("observed_model")
+    return [obs] if isinstance(obs, str) and obs else []
+
+
 def render_report_md(report: dict[str, Any]) -> str:
     nc, disc, caveat_items = _accepting_caveats(report)
     caveats = ([f"{nc} not_checked"] if nc else []) + ([f"{disc} disclosed"] if disc else [])
     summary = final_review_summary(
         report.get("rounds") or [], accepted=bool(report.get("accepted")), final_commit=report.get("final_commit")
     )
+    rev_info = report["reviewer"]
     if report["accepted"]:
         outcome = f"ACCEPTED ({', '.join(caveats)})" if caveats else "ACCEPTED"
     elif summary and summary.get("verdict") == "UNVERIFIED" and report.get("stop_reason") == "review_unverified":
@@ -255,11 +274,30 @@ def render_report_md(report: dict[str, Any]) -> str:
     ]
     if report.get("out_dir"):
         lines.append(f"- Output: `{report['out_dir']}`")
+    provider = rev_info.get("provider") or rev_info["agent"]
+    effort = rev_info.get("effort") or "not set"
+    res_how = rev_info.get("model_resolution") or "not recorded"
+    obs_model = rev_info.get("observed_model")
+    id_status = rev_info.get("model_id_status")
+    if obs_model and id_status == obs_model:
+        model_disp = f"`{rev_info['model']}` (observed=`{obs_model}`)" if obs_model != rev_info["model"] else f"`{rev_info['model']}` (observed)"
+    elif id_status:
+        model_disp = f"`{rev_info['model']}` ({id_status})"
+    else:
+        model_disp = f"`{rev_info['model']}`"
     lines.extend([
         f"- Stop reason: `{report['stop_reason']}` (rounds={report['rounds_completed']}, repairs={report['repair_rounds']})",
         f"- Builder: `{report['builder']['agent']}:{report['builder']['model']}` ({report['builder']['family']})",
-        f"- Reviewer: `{report['reviewer']['agent']}:{report['reviewer']['model']}` "
-        f"({report['reviewer']['family']}, {report['reviewer']['mode']})",
+        f"- Reviewer: provider=`{provider}`, model={model_disp}, effort=`{effort}`, resolution=`{res_how}` "
+        f"({rev_info['family']}, {rev_info['mode']})",
+    ])
+    if rev_info.get("override_hint"):
+        hint_line = f"- Reviewer override: {rev_info['override_hint']}"
+        hint_logs = [p for p in (rev_info.get("override_hint_logs") or []) if isinstance(p, str) and p]
+        if hint_logs:
+            hint_line += " (logs: " + ", ".join(_md_code(p) for p in hint_logs) + ")"
+        lines.append(hint_line)
+    lines.extend([
         f"- Commits: base=`{report['base_head'][:12]}` final=`{report['final_commit'][:12]}`",
         f"- Elapsed: {format_duration(report['total_elapsed_seconds'])} "
         f"(builder={format_duration(report['total_builder_seconds'])}, "
@@ -302,19 +340,23 @@ def render_report_md(report: dict[str, Any]) -> str:
         rev = rnd.get("review") or {}
         verdict = rev.get("verdict") or rev.get("error") or "no review"
         lines.append(f"## Round {rnum} (`{commit}`): {verdict}")
+        b_obs = round_observed_models(rnd.get("builder_usage"))
+        b_obs_part = f" observed_model=`{', '.join(b_obs)}`" if b_obs else ""
         lines.append(
             f"- Builder: exit={rnd['builder_exit']} timed_out={rnd['builder_timed_out']} "
-            f"elapsed={format_duration(rnd['builder_seconds'])} dirty_paths={len(rnd.get('dirty_paths') or [])}"
+            f"elapsed={format_duration(rnd['builder_seconds'])} dirty_paths={len(rnd.get('dirty_paths') or [])}{b_obs_part}"
         )
         if rnd.get("builder_error"):
             lines.append(f"- Builder error: `{rnd['builder_error']}`")
         if rnd.get("builder_error_tail"):
             lines.append(f"- Builder tail: `{rnd['builder_error_tail'][-1]}`")
         if rev:
+            r_obs = round_observed_models(rev.get("usage"))
+            obs_part = f" observed_model=`{', '.join(r_obs)}`" if r_obs else ""
             lines.append(
                 f"- Review: valid={rev.get('valid')} verdict={rev.get('verdict')} "
                 f"elapsed={format_duration(rev.get('elapsed_seconds') or 0.0)} "
-                f"runs={len(rev.get('runs') or [])}"
+                f"runs={len(rev.get('runs') or [])}{obs_part}"
             )
             if rev.get("error"):
                 lines.append(f"- Review error: `{rev['error']}`")

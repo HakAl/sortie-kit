@@ -290,6 +290,59 @@ class RealOsIntegrationTests(unittest.TestCase):
         self.assertEqual(br, "detached")
         self.assertEqual([subj for _, subj in (commits or [])], ["task 1: add helper", "task 2: wire add"])
 
+    def test_out_dir_inside_repo_accepts_without_false_repo_mutated(self) -> None:
+        import io
+        repo = self.root / "repo_out_inside"
+        _init_repo(repo)
+        direction = self.root / "dir_out_inside.md"
+        direction.write_text("Fix add(a, b).\n", encoding="utf-8")
+
+        fake_builder = self.root / "fake_builder_inside.py"
+        fake_builder.write_text(
+            "import json, os, subprocess\n"
+            "env = {**os.environ, 'GIT_AUTHOR_NAME': 'B', 'GIT_AUTHOR_EMAIL': 'b', 'GIT_COMMITTER_NAME': 'B', 'GIT_COMMITTER_EMAIL': 'b'}\n"
+            "open('app.py', 'w').write('def add(a, b):\\n    return a + b\\n')\n"
+            "subprocess.run(['git', 'add', 'app.py'], check=True, env=env)\n"
+            "subprocess.run(['git', 'commit', '-qm', 'fix add'], check=True, env=env)\n"
+            "print(json.dumps({'type': 'turn.started'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}))\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}))\n",
+            encoding="utf-8",
+        )
+        fake_reviewer = self.root / "fake_reviewer_inside.py"
+        fake_reviewer.write_text(
+            "import json, re, subprocess, sys\n"
+            "rev_md = open('REVIEW.md').read()\n"
+            "begin = re.search(r'===BEGIN-SORTIE-REVIEW-[0-9a-f]+===', rev_md).group(0)\n"
+            "end = re.search(r'===END-SORTIE-REVIEW-[0-9a-f]+===', rev_md).group(0)\n"
+            "commit = re.search(r'\"commit\": \"([0-9a-f]{40})\"', rev_md).group(1)\n"
+            "t = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'candidate'], capture_output=True, text=True)\n"
+            "payload = {\n"
+            f"  'schema': {REVIEW_SCHEMA!r}, 'verdict': 'ACCEPT',\n"
+            "  'target': {'kind': 'commit', 'commit': commit},\n"
+            "  'requirements': [{'asked': 'fix add', 'status': 'met', 'where': 'app.py:1'}],\n"
+            "  'findings': [], 'prior': [],\n"
+            "  'runs': [{'command': 'unittest', 'ran': True, 'exit_code': t.returncode, 'summary': 'ok', 'why': ''}],\n"
+            "  'examined': ['change.patch'], 'not_examined': [],\n"
+            "}\n"
+            "ans = begin + '\\n' + json.dumps(payload) + '\\n' + end\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': ans, 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+            encoding="utf-8",
+        )
+
+        out_inside = repo / "sortie-out"
+        builder_seat = Seat("builder", "codex", "fake-b", "gpt", "builder", sys.executable, (str(fake_builder), "{model}", "{prompt}"), "codex-jsonl")
+        reviewer_seat = Seat("reviewer", "claude", "fake-r", "claude", "review-run", sys.executable, (str(fake_reviewer), "{model}", "{prompt}"), "claude-stream")
+        cfg = RunConfig(
+            repo=repo, direction_path=direction, builder=builder_seat, reviewer=reviewer_seat,
+            duration_seconds=60, review_limit_seconds=30, max_repairs=0, out_dir=out_inside,
+        )
+        rep = loop.run_loop(cfg, admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO())
+        self.assertTrue(rep["accepted"], rep)
+        self.assertEqual(rep["stop_reason"], "accepted_round_0")
+        self.assertTrue((out_inside / "round-0-review.stdout.log").exists())
+        self.assertTrue((out_inside / "round-0-review.stderr.log").exists())
+
     def test_throwaway_repos_real_git_config_commit_override_and_cleanup(self) -> None:
         repo = self.root / "repo_throwaway"
         base = _init_repo(repo)

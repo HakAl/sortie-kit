@@ -23,28 +23,126 @@ class AgentTests(unittest.TestCase):
         reviewer, same = agents.resolve_reviewer(None, builder, executable_review=True, which=which)
         self.assertFalse(same)
         self.assertEqual(
-            (reviewer.agent, reviewer.model, reviewer.family, reviewer.mode),
-            ("claude", "claude-opus-5-5", "claude", "review-run"),
+            (reviewer.agent, reviewer.model, reviewer.family, reviewer.mode, reviewer.model_resolution, reviewer.effort),
+            ("claude", "opus", "claude", "review-run", "alias", "xhigh"),
         )
-        # Explicit bare "claude" reviewer also uses Opus in both executable and read-only modes; auto-pick uses Opus too.
+        self.assertTrue(reviewer.model_is_alias)
+        self.assertEqual(reviewer.known_aliases, ("opus", "sonnet", "haiku", "opusplan"))
+        from sortie_kit.models import extract_effort
+        self.assertEqual(extract_effort(("--effort=high", "{prompt}")), "high")
+        # Explicit bare "claude" reviewer also uses Opus alias in both executable and read-only modes.
         rev_bare, same_bare = agents.resolve_reviewer("claude", builder, executable_review=True, which=which)
         self.assertFalse(same_bare)
-        self.assertEqual((rev_bare.agent, rev_bare.model, rev_bare.mode), ("claude", "claude-opus-5-5", "review-run"))
+        self.assertEqual((rev_bare.agent, rev_bare.model, rev_bare.mode, rev_bare.model_resolution), ("claude", "opus", "review-run", "alias"))
         rev_bare_ro, same_bare_ro = agents.resolve_reviewer("claude", builder, executable_review=False, which=which)
         self.assertFalse(same_bare_ro)
-        self.assertEqual((rev_bare_ro.agent, rev_bare_ro.model, rev_bare_ro.mode), ("claude", "claude-opus-5-5", "review-read"))
+        self.assertEqual((rev_bare_ro.agent, rev_bare_ro.model, rev_bare_ro.mode, rev_bare_ro.model_resolution), ("claude", "opus", "review-read", "alias"))
         rev_ro, same_ro = agents.resolve_reviewer(None, builder, executable_review=False, which=which)
         self.assertFalse(same_ro)
-        self.assertEqual((rev_ro.agent, rev_ro.model, rev_ro.mode), ("claude", "claude-opus-5-5", "review-read"))
-        # Explicit --reviewer claude:claude-sonnet-5-5 remains selectable.
+        self.assertEqual((rev_ro.agent, rev_ro.model, rev_ro.mode, rev_ro.model_resolution), ("claude", "opus", "review-read", "alias"))
+        # Explicit --reviewer claude:claude-sonnet-5-5 and explicit alias claude:sonnet remain selectable.
         rev_sonnet, same_sonnet = agents.resolve_reviewer(
             "claude:claude-sonnet-5-5", builder, executable_review=True, which=which
         )
         self.assertFalse(same_sonnet)
-        self.assertEqual((rev_sonnet.agent, rev_sonnet.model, rev_sonnet.mode), ("claude", "claude-sonnet-5-5", "review-run"))
+        self.assertEqual((rev_sonnet.agent, rev_sonnet.model, rev_sonnet.mode, rev_sonnet.model_resolution), ("claude", "claude-sonnet-5-5", "review-run", "explicit"))
+        self.assertFalse(rev_sonnet.model_is_alias)
+        rev_alias, _ = agents.resolve_reviewer("claude:sonnet", builder, executable_review=True, which=which)
+        self.assertEqual((rev_alias.model, rev_alias.model_resolution, rev_alias.model_is_alias), ("sonnet", "explicit", True))
         # Builder default for bare "claude" stays Sonnet (not changed to Opus).
         cl_builder = agents.resolve_builder("claude", which=which)
-        self.assertEqual((cl_builder.agent, cl_builder.model, cl_builder.mode), ("claude", "claude-sonnet-5-5", "builder"))
+        self.assertEqual((cl_builder.agent, cl_builder.model, cl_builder.mode, cl_builder.effort, cl_builder.model_resolution), ("claude", "claude-sonnet-5-5", "builder", "not set", None))
+        self.assertEqual(cl_builder.known_aliases, ("opus", "sonnet", "haiku", "opusplan"))
+
+    def test_reviewer_model_resolution_pin_validation_and_family_conflicts(self) -> None:
+        which = _fake_which({"codex", "claude", "agy"})
+        cl_builder = agents.resolve_builder("claude", which=which)
+        codex_rev, same = agents.resolve_reviewer(None, cl_builder, executable_review=True, which=which)
+        self.assertFalse(same)
+        self.assertEqual((codex_rev.agent, codex_rev.model, codex_rev.model_resolution, codex_rev.effort), ("codex", "gpt-6.1-sol", "pin", "not set"))
+        agy_rev, same_agy = agents.resolve_reviewer("agy", cl_builder, executable_review=False, which=which)
+        self.assertFalse(same_agy)
+        self.assertEqual((agy_rev.agent, agy_rev.model, agy_rev.model_resolution, agy_rev.effort), ("agy", "gemini-4-hydrogen-high", "pin", "not set"))
+
+        # Omitting review_model_resolution defaults cleanly to pin.
+        base_profile = {
+            "version": 1, "name": "demo", "executable": "demo",
+            "headless_argv": ["{model}", "{prompt}"],
+            "review_argv": ["--model", "{model}", "{prompt}"],
+            "models": {"demo-1": "demo"}, "default_model": "demo-1",
+            "review_model": "demo-1", "unlisted_family": None,
+        }
+        validated = agents.validate_profile(dict(base_profile))
+        self.assertEqual(validated["review_model_resolution"], {"method": "pin", "aliases": ()})
+
+        # Reject list method, extra keys, bad alias/aliases/family, missing review_model, and family conflicts.
+        bad_cases = [
+            ({**base_profile, "review_model_resolution": {"method": "list"}}, "unsupported review_model_resolution method"),
+            ({**base_profile, "review_model_resolution": {"method": "pin", "extra": 1}}, "takes no extra fields"),
+            ({**base_profile, "review_model_resolution": {"method": "alias", "alias": "bad token"}}, "valid model token"),
+            ({**base_profile, "review_model_resolution": {"method": "alias", "alias": "top", "extra": 1}}, "unsupported review_model_resolution fields"),
+            ({**base_profile, "review_model_resolution": {"method": "alias", "alias": "top", "aliases": []}}, "1..32 valid model tokens"),
+            ({**base_profile, "review_model_resolution": {"method": "alias", "alias": "top", "family": "BAD!"}}, "invalid family"),
+            ({**base_profile, "review_argv": None, "review_model": None, "review_model_resolution": {"method": "pin"}}, "requires review_model"),
+            ({**base_profile, "unlisted_family": "other", "review_model_resolution": {"method": "alias", "alias": "top", "family": "demo"}}, "conflicts with unlisted_family"),
+            ({**base_profile, "models": {"demo-1": "demo", "top": "other"}, "review_model_resolution": {"method": "alias", "alias": "top", "family": "demo"}}, "conflicts with models entry"),
+            ({**base_profile, "models": {"demo-1": "demo", "fast": "other"}, "review_model_resolution": {"method": "alias", "alias": "top", "aliases": ["top", "fast"], "family": "demo"}}, "conflicts with models entry"),
+        ]
+        for prof, needle in bad_cases:
+            with self.assertRaises(Refused) as ctx:
+                agents.validate_profile(prof)
+            self.assertIn(needle, str(ctx.exception))
+
+        # _resolve_family refuses unmapped models (never guesses).
+        with self.assertRaises(Refused) as ctx_unmapped:
+            agents._resolve_family(validated, "unmapped-model", None)
+        self.assertIn("unknown model family", str(ctx_unmapped.exception))
+
+        # Same-family refusal still fires on alias-resolved models, and --family cannot spoof a known family.
+        with self.assertRaises(Refused):
+            agents.resolve_reviewer("claude", cl_builder, executable_review=True, which=which)
+        with self.assertRaises(Refused) as ctx_spoof:
+            agents.resolve_reviewer("claude", cl_builder, executable_review=True, family_override="gpt", which=which)
+        self.assertIn("conflicts with known family", str(ctx_spoof.exception))
+        same_ok, is_same = agents.resolve_reviewer(
+            "claude", cl_builder, executable_review=True, allow_same_family=True, family_override="claude", which=which
+        )
+        self.assertTrue(is_same)
+        self.assertEqual(same_ok.family, "claude")
+        unlisted_ok, _ = agents.resolve_reviewer(
+            "agy:gemini-5-new", cl_builder, executable_review=False, family_override="gemini", which=which
+        )
+        self.assertEqual(unlisted_ok.family, "gemini")
+
+        # R3-m3: --family reviewer=... on auto-pick is refused (never silently ignored).
+        with self.assertRaises(Refused) as ctx_auto:
+            agents.resolve_reviewer(None, cl_builder, executable_review=True, family_override="gpt", which=which)
+        self.assertIn("requires an explicit --reviewer", str(ctx_auto.exception))
+
+        # R3-M3 / R4-M3: explicit custom:ALIAS (primary AND secondary spellings in aliases) keeps review_model_resolution.family when unlisted_family is None.
+        import tempfile
+        scratch_dir = Path(__file__).resolve().parents[2] / ".scratch" / "tests"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch_dir) as td:
+            udir = Path(td)
+            custom_prof = {
+                **base_profile,
+                "name": "custom", "executable": "custom",
+                "review_model_resolution": {"method": "alias", "alias": "top", "aliases": ["top", "fast"], "family": "demo"},
+            }
+            (udir / "custom.json").write_text(json.dumps(custom_prof), encoding="utf-8")
+            w_custom = _fake_which({"custom"})
+            c_builder = agents.resolve_builder("custom", which=w_custom, user_dir=udir)
+            for alias_tok in ("top", "fast"):
+                with self.assertRaises(Refused) as ctx_r3m3_rev:
+                    agents.resolve_reviewer(f"custom:{alias_tok}", c_builder, executable_review=False, family_override="gpt", which=w_custom, user_dir=udir)
+                self.assertIn("conflicts with known family", str(ctx_r3m3_rev.exception), alias_tok)
+                with self.assertRaises(Refused) as ctx_r3m3_same:
+                    agents.resolve_reviewer(f"custom:{alias_tok}", c_builder, executable_review=False, which=w_custom, user_dir=udir)
+                self.assertIn("shares family", str(ctx_r3m3_same.exception), alias_tok)
+                with self.assertRaises(Refused) as ctx_r3m3_bld:
+                    agents.resolve_builder(f"custom:{alias_tok}", family_override="gpt", which=w_custom, user_dir=udir)
+                self.assertIn("conflicts with known family", str(ctx_r3m3_bld.exception), alias_tok)
 
     def test_executable_reviewer_fails_closed_for_agy_profile(self) -> None:
         which = _fake_which({"codex", "agy"})

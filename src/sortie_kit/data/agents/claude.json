@@ -84,7 +84,18 @@
     "xhigh",
     "{prompt}"
   ],
-  "review_model": "claude-opus-5-5",
+  "review_model": "opus",
+  "review_model_resolution": {
+    "method": "alias",
+    "alias": "opus",
+    "aliases": [
+      "opus",
+      "sonnet",
+      "haiku",
+      "opusplan"
+    ],
+    "family": "claude"
+  },
   "headless_output": "claude-stream",
   "review_output": "claude-stream",
   "review_run_argv": [

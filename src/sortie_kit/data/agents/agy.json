@@ -42,6 +42,9 @@
     "{model}"
   ],
   "review_model": "gemini-4-hydrogen-high",
+  "review_model_resolution": {
+    "method": "pin"
+  },
   "headless_output": "agy-json",
   "review_output": "agy-json"
 }

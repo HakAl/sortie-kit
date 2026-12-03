@@ -124,3 +124,162 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(agg["runs"], 3)
         self.assertEqual(agg["counted"], 2)
         self.assertEqual(agg["kinds"]["total"], 12445)
+
+    def test_claude_observed_model_priority_masking_error_and_alias_skip(self) -> None:
+        # 1. assistant.message.model first + clean single-result modelUsage companions; bracket suffix & multiple distinct ids kept.
+        s1 = (
+            json.dumps({"type": "system", "subtype": "init", "model": "opus"}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5[1m]", "usage": {"input_tokens": 10, "output_tokens": 5}}}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-6", "usage": {"input_tokens": 10, "output_tokens": 5}}}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "modelUsage": {"claude-haiku-5-5": {}}, "usage": {"input_tokens": 10, "output_tokens": 5}}) + "\n"
+        ).encode()
+        u1 = usage.unwrap(usage.CLAUDE_STREAM, s1, skip_models=("opus", "sonnet", "haiku"))
+        self.assertEqual(u1.record.get("observed_models"), ["claude-opus-5-5[1m]", "claude-opus-5-6", "claude-haiku-5-5"])
+        self.assertEqual(u1.record.get("observed_model"), "claude-opus-5-5[1m]")
+
+        # 2. modelUsage wins over system/init when assistant only echoed alias or had no model (single-key & multi-key kept, R3-m2).
+        s2 = (
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-haiku-5-5"}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"model": "opus", "usage": {"input_tokens": 10, "output_tokens": 5}}}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "modelUsage": {"claude-opus-5-5": {}}, "usage": {"input_tokens": 10, "output_tokens": 5}}) + "\n"
+        ).encode()
+        u2 = usage.unwrap(usage.CLAUDE_STREAM, s2, skip_models=("opus", "sonnet", "haiku"))
+        self.assertEqual(u2.record.get("observed_models"), ["claude-opus-5-5"])
+
+        s3 = (
+            json.dumps({"type": "system", "subtype": "init", "model": "sonnet"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "modelUsage": {"claude-opus-5-5": {}, "claude-haiku-5-5": {}}, "usage": {"input_tokens": 10, "output_tokens": 5}}) + "\n"
+        ).encode()
+        u3 = usage.unwrap(usage.CLAUDE_STREAM, s3, skip_models=("opus", "sonnet", "haiku"))
+        self.assertEqual(u3.record.get("observed_models"), ["claude-opus-5-5", "claude-haiku-5-5"])
+
+        # 3. system/init fallback used last (only when assistant and modelUsage have no valid non-alias id), never echoing an alias.
+        s3_init = (
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "usage": {"input_tokens": 10, "output_tokens": 5}}) + "\n"
+        ).encode()
+        self.assertEqual(usage.unwrap(usage.CLAUDE_STREAM, s3_init, skip_models=("opus", "sonnet", "haiku")).record.get("observed_model"), "claude-opus-5-5")
+        s3_alias_only = (
+            json.dumps({"type": "system", "subtype": "init", "model": "opus"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "usage": {"input_tokens": 10, "output_tokens": 5}}) + "\n"
+        ).encode()
+        self.assertNotIn("observed_model", usage.unwrap(usage.CLAUDE_STREAM, s3_alias_only, skip_models=("opus", "sonnet", "haiku")).record)
+
+        # 4. is_error: true suppresses system/init echo, while R3-M2 keeps genuine assistant id on is_error or non-success subtype.
+        s_err = (
+            json.dumps({"type": "system", "subtype": "init", "model": "bogus-model-xyz"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": "There's an issue with the selected model (bogus-model-xyz)."}) + "\n"
+        ).encode()
+        u_err = usage.unwrap(usage.CLAUDE_STREAM, s_err)
+        self.assertEqual(u_err.why, "not_success")
+        self.assertNotIn("observed_model", u_err.record)
+        self.assertIn("selected model", u_err.words or "")
+
+        for sub, is_err in (("error_max_turns", True), ("error_during_execution", False)):
+            s_r3m2 = (
+                json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": "working"}}) + "\n"
+                + json.dumps({"type": "result", "subtype": sub, "is_error": is_err, "result": "stopped", "usage": {"input_tokens": 10, "output_tokens": 5}}) + "\n"
+            ).encode()
+            u_r3m2 = usage.unwrap(usage.CLAUDE_STREAM, s_r3m2, skip_models=("opus", "sonnet", "haiku"))
+            self.assertEqual(u_r3m2.why, "not_success", sub)
+            self.assertEqual(u_r3m2.record.get("observed_models"), ["claude-opus-5-5"], sub)
+
+        # 5. Credential-shaped observed_model is masked at source (both complete and partial streams; R3-m4).
+        fake_pat = "gh" + "p_" + "Ab3Cd4Ef5Gh6Ij7Kl8Mn9Op0Qr1St2Uv3Wx4"
+        s_sec = (
+            json.dumps({"type": "assistant", "message": {"model": fake_pat, "usage": {"input_tokens": 1, "output_tokens": 1}}}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "usage": {"input_tokens": 1, "output_tokens": 1}}) + "\n"
+        ).encode()
+        u_sec = usage.unwrap(usage.CLAUDE_STREAM, s_sec)
+        self.assertNotIn(fake_pat, u_sec.record.get("observed_model", ""))
+        self.assertIn(mask.LEFT_OUT, u_sec.record.get("observed_model", ""))
+        s_sec_partial = (json.dumps({"type": "assistant", "message": {"model": fake_pat}}) + "\n").encode()
+        u_sec_p = usage.unwrap(usage.CLAUDE_STREAM, s_sec_partial)
+        self.assertNotIn(fake_pat, u_sec_p.record.get("observed_model", ""))
+        self.assertIn(mask.LEFT_OUT, u_sec_p.record.get("observed_model", ""))
+        s_alias_partial = (json.dumps({"type": "assistant", "message": {"model": "opus"}}) + "\n").encode()
+        self.assertNotIn("observed_model", usage.unwrap(usage.CLAUDE_STREAM, s_alias_partial, skip_models=("opus",)).record)
+
+        # 6. Synthetic Claude assistant error checks independently tested (error, isApiErrorMessage, <synthetic>) + non-JSON preamble & bad-UTF-8 recovery.
+        for label, bad_asst in (
+            ("error_field", {"type": "assistant", "error": "authentication_failed", "message": {"model": "claude-opus-5-5"}}),
+            ("api_err_flag", {"type": "assistant", "isApiErrorMessage": True, "message": {"model": "claude-opus-5-5"}}),
+            ("synthetic_model", {"type": "assistant", "message": {"model": "<synthetic>"}}),
+        ):
+            raw_b = (json.dumps(bad_asst) + "\n").encode()
+            self.assertNotIn("observed_model", usage.unwrap(usage.CLAUDE_STREAM, raw_b).record, label)
+
+        cl_preamble = (
+            "Warning: stray CLI banner\n"
+            + json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": "ok"}}) + "\n"
+            + '{"type":"result'
+        ).encode()
+        u_pre = usage.unwrap(usage.CLAUDE_STREAM, cl_preamble)
+        self.assertEqual(u_pre.why, "no_json")
+        self.assertIsNone(u_pre.answer)
+        self.assertEqual(u_pre.record.get("observed_models"), ["claude-opus-5-5"])
+
+        # Concrete modelUsage survives a stray non-JSON preamble line, while init-only claims are rejected on bad lines or closing_not_last.
+        cl_pre_mu = (
+            "Warning: stray banner\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "modelUsage": {"claude-opus-5-5": {}}, "usage": {"input_tokens": 1, "output_tokens": 1}}) + "\n"
+        ).encode()
+        u_pre_mu = usage.unwrap(usage.CLAUDE_STREAM, cl_pre_mu)
+        self.assertEqual(u_pre_mu.why, "no_json")
+        self.assertEqual(u_pre_mu.record.get("observed_models"), ["claude-opus-5-5"])
+
+        cl_pre_init = (
+            "Warning: stray banner\n"
+            + json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "usage": {"input_tokens": 1, "output_tokens": 1}}) + "\n"
+        ).encode()
+        u_pre_init = usage.unwrap(usage.CLAUDE_STREAM, cl_pre_init)
+        self.assertEqual(u_pre_init.why, "no_json")
+        self.assertNotIn("observed_model", u_pre_init.record)
+
+        cl_not_last = (
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "usage": {"input_tokens": 1, "output_tokens": 1}}) + "\n"
+            + json.dumps({"type": "system", "subtype": "post"}) + "\n"
+        ).encode()
+        u_not_last = usage.unwrap(usage.CLAUDE_STREAM, cl_not_last)
+        self.assertEqual(u_not_last.why, "closing_not_last")
+        self.assertNotIn("observed_model", u_not_last.record)
+
+        # 7. Alias variants (case, [1m] suffix, opusplan) filtered out; closing_twice suppresses system/init.
+        for variant in ("opus[1m]", "Opus", "OPUS[1m]", "opusplan", "opusplan[1m]"):
+            s_var = (
+                json.dumps({"type": "system", "subtype": "init", "model": variant}) + "\n"
+                + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "usage": {"input_tokens": 1, "output_tokens": 1}}) + "\n"
+            ).encode()
+            self.assertNotIn("observed_model", usage.unwrap(usage.CLAUDE_STREAM, s_var, skip_models=("opus", "sonnet", "haiku", "opusplan")).record, variant)
+
+        s_dup = (
+            json.dumps({"type": "system", "subtype": "init", "model": "bogus-model"}) + "\n"
+            + json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "modelUsage": {"bogus-mu": {}}, "usage": {"input_tokens": 1, "output_tokens": 1}}) + "\n"
+            + json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "boom"}) + "\n"
+        ).encode()
+        u_dup = usage.unwrap(usage.CLAUDE_STREAM, s_dup)
+        self.assertEqual(u_dup.why, "closing_twice")
+        self.assertNotIn("observed_model", u_dup.record)
+
+        # 8. Whole-text _first_words preserves multi-line credentials intact for mask_line (matches 07f61c8 builder_error_tail behavior).
+        for label, secret_msg in (
+            ("cookie_cont", "Cookie: sid=aaa1;\n sess=hunterpw9"),
+            ("password_nl", "password:\nhunterpw9"),
+            ("auth_nl", "Authorization:\n Digest hunterpw9"),
+            ("quoted_nl", 'password="abc\nhunterpw9"'),
+        ):
+            s_ml = (json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": secret_msg}) + "\n").encode()
+            words = usage.unwrap(usage.CLAUDE_STREAM, s_ml).words
+            masked = mask.mask_line(words, max_len=200)
+            self.assertNotIn("hunterpw9", masked, label)
+            self.assertIn(mask.LEFT_OUT, masked, label)
+
+        # 9. Direct <synthetic> check + no_utf8 bad-line recovery preserving valid assistant observed_model.
+        self.assertFalse(usage._is_claude_assistant({"type": "assistant", "message": {"model": "<synthetic>"}}))
+        cl_bad_utf8 = b"\xff\xfe\n" + (json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": "ok"}}) + "\n").encode()
+        u_bad_utf8 = usage.unwrap(usage.CLAUDE_STREAM, cl_bad_utf8)
+        self.assertEqual(u_bad_utf8.why, "no_utf8")
+        self.assertIsNone(u_bad_utf8.answer)
+        self.assertEqual(u_bad_utf8.record.get("observed_models"), ["claude-opus-5-5"])

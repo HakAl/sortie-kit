@@ -23,8 +23,8 @@ PROFILE_LIMIT = 64 * 1024
 ALLOWED_FIELDS = {
     "version", "name", "executable", "interactive_argv", "headless_argv",
     "headless_network_argv", "headless_output", "models", "default_model",
-    "unlisted_family", "review_argv", "review_model", "review_output",
-    "review_run_argv", "review_run_output",
+    "unlisted_family", "review_argv", "review_model", "review_model_resolution",
+    "review_output", "review_run_argv", "review_run_output",
 }
 
 
@@ -58,6 +58,49 @@ def _check_output_form(value: Any, field_name: str) -> str | None:
     if not isinstance(value, str) or value not in OUTPUT_FORMS:
         raise Refused(f"{field_name}: unsupported output form {value!r}")
     return value
+
+
+def _check_aliases(raw: Any, primary: str | None = None) -> tuple[str, ...]:
+    items: list[str] = []
+    if raw is not None:
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 32:
+            raise Refused("review_model_resolution aliases must be a list of 1..32 valid model tokens")
+        for a in raw:
+            if not isinstance(a, str) or not MODEL_RE.fullmatch(a):
+                raise Refused(f"invalid alias in review_model_resolution aliases: {a!r}")
+            if a not in items:
+                items.append(a)
+    if primary is not None and primary not in items:
+        items.insert(0, primary)
+    return tuple(items)
+
+
+def _check_review_resolution(value: Any, review_model: str | None) -> dict[str, Any] | None:
+    if review_model is None:
+        if value is not None:
+            raise Refused("review_model_resolution requires review_model")
+        return None
+    if value is None:
+        return {"method": "pin", "aliases": ()}
+    if not isinstance(value, dict):
+        raise Refused("review_model_resolution must be a JSON object")
+    method = value.get("method")
+    if method == "pin":
+        if set(value) - {"method", "aliases"}:
+            raise Refused("review_model_resolution pin takes no extra fields")
+        return {"method": "pin", "aliases": _check_aliases(value.get("aliases"))}
+    if method == "alias":
+        extra = set(value) - {"method", "alias", "aliases", "family"}
+        if extra:
+            raise Refused(f"unsupported review_model_resolution fields: {sorted(extra)}")
+        alias = value.get("alias")
+        if not isinstance(alias, str) or not MODEL_RE.fullmatch(alias):
+            raise Refused("review_model_resolution alias must be a valid model token")
+        fam = value.get("family")
+        if fam is not None and (not isinstance(fam, str) or not FAMILY_RE.fullmatch(fam)):
+            raise Refused("invalid family in review_model_resolution")
+        return {"method": "alias", "alias": alias, "aliases": _check_aliases(value.get("aliases"), primary=alias), "family": fam}
+    raise Refused(f"unsupported review_model_resolution method: {method!r}")
 
 
 def validate_profile(value: Any, expected_name: str | None = None) -> dict[str, Any]:
@@ -111,6 +154,15 @@ def validate_profile(value: Any, expected_name: str | None = None) -> dict[str, 
     review_run_argv = _check_template(value.get("review_run_argv"), "review_run_argv")
     if review_run_argv is not None and review_model is None:
         raise Refused("review_run_argv requires review_model")
+    review_resolution = _check_review_resolution(value.get("review_model_resolution"), review_model)
+    if review_resolution is not None:
+        res_fam = review_resolution.get("family")
+        if res_fam is not None and unlisted is not None and res_fam != unlisted:
+            raise Refused(f"review_model_resolution family {res_fam!r} conflicts with unlisted_family {unlisted!r}")
+        if review_resolution.get("method") == "alias" and res_fam is not None:
+            for al in review_resolution["aliases"]:
+                if al in models and models[al] != res_fam:
+                    raise Refused(f"review_model_resolution alias {al!r} family {res_fam!r} conflicts with models entry {models[al]!r}")
     return {
         "name": name,
         "executable": exe,
@@ -122,6 +174,7 @@ def validate_profile(value: Any, expected_name: str | None = None) -> dict[str, 
         "headless_output": _check_output_form(value.get("headless_output"), "headless_output"),
         "review_argv": review_argv,
         "review_model": review_model,
+        "review_model_resolution": review_resolution,
         "review_output": _check_output_form(value.get("review_output"), "review_output"),
         "review_run_argv": review_run_argv,
         "review_run_output": _check_output_form(value.get("review_run_output"), "review_run_output"),
@@ -167,16 +220,19 @@ def parse_seat_spec(spec: str) -> tuple[str, str | None]:
     return agent, model
 
 
-def _resolve_family(profile: dict[str, Any], model: str, override: str | None) -> str:
+def _resolve_family(
+    profile: dict[str, Any], model: str, override: str | None, *, resolution_family: str | None = None,
+) -> str:
+    known = profile["models"].get(model) or resolution_family or profile["unlisted_family"]
     if override is not None:
         fam = override.strip().lower()
         if not FAMILY_RE.fullmatch(fam):
             raise Refused(f"invalid family override: {override!r}")
+        if known is not None and fam != known:
+            raise Refused(f"family override {fam!r} conflicts with known family {known!r} for {profile['name']}:{model}")
         return fam
-    if model in profile["models"]:
-        return profile["models"][model]
-    if profile["unlisted_family"] is not None:
-        return profile["unlisted_family"]
+    if known is not None:
+        return known
     raise Refused(f"unknown model family for {profile['name']}:{model}; pass --family")
 
 
@@ -209,7 +265,10 @@ def resolve_builder(
         kind = "headless_network_argv" if network else "headless_argv"
         raise Refused(f"agent profile {agent!r} does not define {kind}")
     exe = _find_executable(profile["executable"], which)
-    family = _resolve_family(profile, chosen_model, family_override)
+    res_cfg = profile.get("review_model_resolution") or {}
+    aliases = tuple(res_cfg.get("aliases") or ())
+    res_fam = res_cfg.get("family") if res_cfg.get("method") == "alias" and chosen_model in aliases else None
+    family = _resolve_family(profile, chosen_model, family_override, resolution_family=res_fam)
     return Seat(
         role="builder",
         agent=agent,
@@ -219,6 +278,8 @@ def resolve_builder(
         executable=exe,
         argv_template=template,
         output_form=profile["headless_output"],
+        model_is_alias=chosen_model in aliases,
+        known_aliases=aliases,
     )
 
 
@@ -238,12 +299,9 @@ def resolve_reviewer(
     chosen profile does not define review_run_argv.
     """
     if spec is not None:
-        agent, model = parse_seat_spec(spec)
+        agent, explicit_model = parse_seat_spec(spec)
         profile = load_profile(agent, user_dir=user_dir)
-        chosen_model = model or profile["review_model"]
-        if not chosen_model:
-            raise Refused(f"reviewer {agent!r} has no review_model; specify {agent}:MODEL")
-        seat = _seat_for_reviewer_profile(profile, chosen_model, executable_review, family_override, which)
+        seat = _seat_for_reviewer_profile(profile, explicit_model, executable_review, family_override, which)
         same = seat.family == builder.family
         if same and not allow_same_family:
             raise Refused(
@@ -252,27 +310,25 @@ def resolve_reviewer(
             )
         return seat, same
 
-    # Auto-pick from built-in profiles: prefer other family with requested mode.
-    candidates: list[tuple[bool, Seat]] = []
+    if family_override is not None:
+        raise Refused("--family reviewer=FAMILY requires an explicit --reviewer")
+    # Auto-pick from built-in profiles: prefer first cross-family match with requested mode.
+    same_candidate: Seat | None = None
     for name in REVIEW_ORDER:
         profile = load_profile(name, user_dir=user_dir)
-        model = profile["review_model"]
-        if not model:
-            continue
         if executable_review and profile["review_run_argv"] is None:
             continue
         if not executable_review and profile["review_argv"] is None:
             continue
         if not which(profile["executable"]):
             continue
-        seat = _seat_for_reviewer_profile(profile, model, executable_review, None, which)
-        same = seat.family == builder.family
-        candidates.append((same, seat))
-    other = [seat for same, seat in candidates if not same]
-    if other:
-        return other[0], False
-    if candidates and allow_same_family:
-        return candidates[0][1], True
+        seat = _seat_for_reviewer_profile(profile, None, executable_review, None, which)
+        if seat.family != builder.family:
+            return seat, False
+        if same_candidate is None:
+            same_candidate = seat
+    if same_candidate is not None and allow_same_family:
+        return same_candidate, True
     mode_label = "executable review (review_run_argv)" if executable_review else "read-only review"
     raise Refused(
         f"no installed cross-family reviewer available for {mode_label}; "
@@ -282,7 +338,7 @@ def resolve_reviewer(
 
 def _seat_for_reviewer_profile(
     profile: dict[str, Any],
-    model: str,
+    explicit_model: str | None,
     executable_review: bool,
     family_override: str | None,
     which: Callable[[str], str | None],
@@ -303,7 +359,16 @@ def _seat_for_reviewer_profile(
         mode = "review-read"
         output_form = profile["review_output"]
     exe = _find_executable(profile["executable"], which)
-    family = _resolve_family(profile, model, family_override)
+    res_cfg = profile["review_model_resolution"]
+    aliases = tuple(res_cfg.get("aliases") or ())
+    if explicit_model is not None:
+        model, method = explicit_model, "explicit"
+        res_family = res_cfg.get("family") if res_cfg.get("method") == "alias" and model in aliases else None
+    elif res_cfg.get("method") == "alias":
+        model, method, res_family = res_cfg["alias"], "alias", res_cfg.get("family")
+    else:
+        model, method, res_family = profile["review_model"], "pin", None
+    family = _resolve_family(profile, model, family_override, resolution_family=res_family)
     return Seat(
         role="reviewer",
         agent=profile["name"],
@@ -313,6 +378,9 @@ def _seat_for_reviewer_profile(
         executable=exe,
         argv_template=template,
         output_form=output_form,
+        model_resolution=method,
+        model_is_alias=(method == "alias") or (model in aliases),
+        known_aliases=aliases,
     )
 
 

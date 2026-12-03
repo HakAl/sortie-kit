@@ -10,6 +10,8 @@ import json
 import re
 from typing import Any
 
+from .mask import mask_line
+
 TAIL = 64 * 1024
 BOUND = 10**12
 DIGITS = 17
@@ -55,6 +57,7 @@ COST = re.compile(r"[0-9]{1,7}(?:\.[0-9]{1,30})?(?:[eE][+-]?[0-9]{1,2})?\Z")
 COST_LENGTH = 40
 SURROGATE = re.compile("[\ud800-\udfff]")
 TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|["{}\[\]]', re.DOTALL)
+OBS_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}\Z")
 
 Unwrapped = namedtuple("Unwrapped", "answer record words why")
 
@@ -193,18 +196,70 @@ def _first_words(*values: Any) -> str | None:
     return None
 
 
-def _parse_lines(raw: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+def _is_claude_assistant(line: dict[str, Any]) -> bool:
+    if line.get("type") != "assistant" or line.get("error") is not None or line.get("isApiErrorMessage"):
+        return False
+    msg = line.get("message")
+    return not (isinstance(msg, dict) and msg.get("model") == "<synthetic>")
+
+
+def _filter_models(cands: list[Any], skip: frozenset[str]) -> list[str]:
+    skip_norm = frozenset(s.split("[", 1)[0].lower() for s in skip)
+    out: list[str] = []
+    for m in cands:
+        if isinstance(m, str) and m.split("[", 1)[0].lower() not in skip_norm and OBS_MODEL.fullmatch(m):
+            masked = mask_line(m, max_len=128)
+            if masked not in out:
+                out.append(masked)
+    return out
+
+
+def _observed_claude_models(
+    lines: list[dict[str, Any]], *, skip_models: frozenset[str] = frozenset(), envelope_ok: bool = True,
+) -> list[str]:
+    """Extract masked concrete model ids: assistant + clean modelUsage, else clean single-result system/init."""
+    asst = _filter_models(
+        [ln["message"].get("model") for ln in lines if _is_claude_assistant(ln) and isinstance(ln.get("message"), dict)],
+        skip_models,
+    )
+    results = [ln for ln in lines if ln.get("type") == "result"]
+    clean_single = len(results) == 1 and results[0].get("subtype") == "success" and results[0].get("is_error") is False
+    if clean_single:
+        mu = results[0].get("modelUsage")
+        from_mu = _filter_models(list(mu), skip_models) if isinstance(mu, dict) else []
+        merged = list(asst)
+        for m in from_mu:
+            if m not in merged:
+                merged.append(m)
+        if merged:
+            return merged
+        if envelope_ok and lines[-1] is results[0]:
+            return _filter_models(
+                [ln.get("model") for ln in lines if ln.get("type") == "system" and ln.get("subtype") == "init"],
+                skip_models,
+            )
+    return asst
+
+
+def _attach_observed(record: dict[str, Any], models: list[str]) -> None:
+    if models:
+        record["observed_model"] = models[0]
+        record["observed_models"] = models
+
+
+def _parse_lines(raw: bytes) -> tuple[list[dict[str, Any]], str | None]:
     items: list[dict[str, Any]] = []
+    first_why: str | None = None
     for line in bytes(raw).split(b"\n"):
         if not line.strip():
             continue
         try:
             items.append(_parse_json_object(line))
         except UnicodeError:
-            return None, "no_utf8"
+            first_why = first_why or "no_utf8"
         except ValueError:
-            return None, "no_json"
-    return items, None
+            first_why = first_why or "no_json"
+    return items, first_why
 
 
 def codex_text_usage(raw: bytes, *, wrapped: bool = False) -> dict[str, Any]:
@@ -226,7 +281,12 @@ def codex_text_usage(raw: bytes, *, wrapped: bool = False) -> dict[str, Any]:
     return {"form": CODEX_TEXT, "stated": {"total": num}}
 
 
-def unwrap(form_name: str | None, raw: bytes) -> Unwrapped:
+def unwrap(
+    form_name: str | None,
+    raw: bytes,
+    *,
+    skip_models: tuple[str, ...] | set[str] | frozenset[str] = (),
+) -> Unwrapped:
     """Extract (answer, usage_record, error_words, failure_why) from structured CLI output."""
     if form_name is None:
         text = bytes(raw).decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else ""
@@ -252,7 +312,9 @@ def unwrap(form_name: str | None, raw: bytes) -> Unwrapped:
         return Unwrapped(_clean_text(obj["response"]), record, None, None)
 
     lines, why = _parse_lines(raw)
-    if lines is None:
+    obs = _observed_claude_models(lines, skip_models=frozenset(skip_models), envelope_ok=(why is None)) if form_name == CLAUDE_STREAM else []
+    _attach_observed(nothing, obs)
+    if why is not None:
         return Unwrapped(None, nothing, None, why)
 
     closing = "result" if form_name == CLAUDE_STREAM else "turn.completed"
@@ -282,6 +344,7 @@ def unwrap(form_name: str | None, raw: bytes) -> Unwrapped:
     last = lines[-1]
     record = _record_of(form_name, last)
     if form_name == CLAUDE_STREAM:
+        _attach_observed(record, obs)
         if last.get("subtype") != "success" or last.get("is_error") is not False:
             err_words = _first_words(last.get("result")) if last.get("is_error") is True else None
             return Unwrapped(None, record, err_words, "not_success")

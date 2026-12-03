@@ -73,6 +73,67 @@ render_report_md = report_mod.render_report_md
 _emit = review_phase._emit
 
 
+def _reviewer_report_dict(
+    config: RunConfig, rounds: list[dict[str, Any]], *, out_dir: Path | None = None,
+) -> dict[str, Any]:
+    rev = config.reviewer
+    reviewer_dict = rev.to_dict()
+    alias_norm = {s.split("[", 1)[0].lower() for s in rev.skip_model_names}
+
+    rev_rounds = [r for r in rounds if isinstance(r, dict) and isinstance(r.get("review"), dict)]
+    observed_by_round: list[dict[str, Any]] = []
+    all_obs: list[str] = []
+    for rnd in rev_rounds:
+        u = rnd["review"].get("usage")
+        raw_obs = report_mod.round_observed_models(u)
+        clean: list[str] = []
+        for m in raw_obs:
+            if not (rev.is_alias and m.split("[", 1)[0].lower() in alias_norm):
+                masked = mask.mask_line(m, max_len=128)
+                if masked not in clean:
+                    clean.append(masked)
+                if masked not in all_obs:
+                    all_obs.append(masked)
+        if clean:
+            observed_by_round.append({"round": rnd.get("round"), "models": clean})
+
+    obs_by_num = {item["round"]: item["models"] for item in observed_by_round}
+    if observed_by_round:
+        reviewer_dict["observed_model"] = all_obs[0] if len(observed_by_round) == 1 else observed_by_round[-1]["models"][0]
+        reviewer_dict["observed_models"] = all_obs
+        reviewer_dict["observed_models_by_round"] = observed_by_round
+        if len(all_obs) == 1 and len(obs_by_num) == len(rev_rounds):
+            reviewer_dict["model_id_status"] = all_obs[0]
+        else:
+            parts = [
+                f"round {r.get('round')}: {', '.join(obs_by_num[r.get('round')])}" if r.get("round") in obs_by_num
+                else f"round {r.get('round')}: id not observed"
+                for r in rev_rounds
+            ]
+            reviewer_dict["model_id_status"] = "; ".join(parts)
+    else:
+        reviewer_dict["model_id_status"] = f"alias {rev.model}, id not observed" if rev.is_alias else "id not observed"
+
+    hint_rounds = [
+        r for r in rev_rounds
+        if r["review"].get("launched")
+        and (not r["review"].get("valid") or not r["review"].get("scratch_removed", True))
+        and r.get("round") not in obs_by_num
+    ]
+    if hint_rounds:
+        reviewer_dict["override_hint"] = "pass --reviewer AGENT:MODEL to override"
+        base = out_dir if out_dir is not None else config.out_dir
+        logs = [
+            str(base / name) if base is not None else name
+            for r in hint_rounds
+            if isinstance(r.get("round"), int) and not isinstance(r.get("round"), bool)
+            for name in (f"round-{r['round']}-review.stdout.log", f"round-{r['round']}-review.stderr.log")
+        ]
+        if logs:
+            reviewer_dict["override_hint_logs"] = logs
+    return reviewer_dict
+
+
 def _builder_stop_reason(rnd: int, b_res: Any, head_cur: str, base_head: str, prior_commit: str) -> str | None:
     if not b_res.cleanup_confirmed:
         return "builder_cleanup_failed"
@@ -134,7 +195,8 @@ def run_loop(
             "base_head": base_head, "final_commit": base_head,
             "accepted": False, "accepted_not_checked": 0, "accepted_disclosed": 0,
             "stop_reason": "dry_run", "admission": admit_record,
-            "builder": config.builder.to_dict(), "reviewer": config.reviewer.to_dict(),
+            "builder": config.builder.to_dict(),
+            "reviewer": _reviewer_report_dict(config, []),
             "same_family_review": config.same_family_review,
             "rounds_completed": 0, "repair_rounds": 0,
             "total_elapsed_seconds": 0.0, "total_builder_seconds": 0.0, "total_review_seconds": 0.0,
@@ -186,7 +248,7 @@ def run_loop(
                 out.write_bytes(f"round-{rnd}-builder.stderr.log", b_res.stderr)
                 total_builder_s += b_res.elapsed_seconds
 
-                b_unwrapped = usage.unwrap(config.builder.output_form, b_res.stdout)
+                b_unwrapped = usage.unwrap(config.builder.output_form, b_res.stdout, skip_models=config.builder.skip_model_names)
                 builder_usages.append(b_unwrapped.record)
                 head_cur = git.head(repo)
                 if head_cur != base_head:
@@ -232,7 +294,7 @@ def run_loop(
                 rev_entry = rnd_record["review"]
                 for cond, reason in (
                     (rev_entry["mutated_live_repo"], "repo_mutated"),
-                    (rev_entry["error"] == "review timed out", "review_timeout"),
+                    ((rev_entry.get("error") or "").startswith("review timed out"), "review_timeout"),
                     (not rev_entry["cleanup_confirmed"], "review_cleanup_failed"),
                     (not rev_entry["scratch_removed"], "scratch_cleanup_failed"),
                     (not rev_entry["valid"], "review_invalid"),
@@ -271,6 +333,7 @@ def run_loop(
             unexpected_exc = exc
         finally:
             finished_at = utc_now()
+            reviewer_dict = _reviewer_report_dict(config, rounds, out_dir=out_path)
             report: dict[str, Any] = {
                 "schema": REPORT_SCHEMA, "run_id": run_id, "dry_run": False,
                 "repo": str(repo), "direction": str(direction_path), "out_dir": str(out_path),
@@ -280,7 +343,7 @@ def run_loop(
                 "accepted_disclosed": accepted_disclosed, "stop_reason": stop_reason or "unknown",
                 "final_review_summary": report_mod.final_review_summary(rounds, accepted=accepted, final_commit=final_commit),
                 "host_error": host_error, "admission": admit_record,
-                "builder": config.builder.to_dict(), "reviewer": config.reviewer.to_dict(),
+                "builder": config.builder.to_dict(), "reviewer": reviewer_dict,
                 "same_family_review": config.same_family_review,
                 "rounds_completed": len(rounds), "repair_rounds": max(0, len(rounds) - 1),
                 "total_elapsed_seconds": round(clock() - t_start, 3),

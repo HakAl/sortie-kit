@@ -53,6 +53,9 @@
     "{prompt}"
   ],
   "review_model": "gpt-6.1-sol",
+  "review_model_resolution": {
+    "method": "pin"
+  },
   "headless_output": "codex-jsonl",
   "review_output": "codex-jsonl",
   "review_run_argv": [
