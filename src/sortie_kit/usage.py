@@ -23,6 +23,7 @@ CODEX_TEXT = "codex-text"
 CLAUDE_STREAM = "claude-stream"
 CODEX_JSONL = "codex-jsonl"
 AGY_JSON = "agy-json"
+_AGY_DENIED_ACTIONS = ("command", "write_file", "read_url", "execute_url", "download_url", "mcp", "unsandboxed")
 NAMED = (CLAUDE_STREAM, CODEX_JSONL, AGY_JSON)
 FORMS = (CODEX_TEXT,) + NAMED
 
@@ -309,7 +310,12 @@ def unwrap(
             return Unwrapped(None, record, _first_words(obj.get("error"), obj.get("message")), "not_success")
         if not isinstance(obj.get("response"), str):
             return Unwrapped(None, record, None, "no_answer")
-        return Unwrapped(_clean_text(obj["response"]), record, None, None)
+        answer = _clean_text(obj["response"])
+        denied = obj.get("denied_actions")
+        if not answer.strip() and isinstance(denied, list) and denied:
+            known = [k for a in denied if isinstance(a, dict) for k in _AGY_DENIED_ACTIONS if a.get("action") == k]
+            return Unwrapped(None, record, None, f"denied_action:{','.join(dict.fromkeys(known))}" if known else "denied_action")
+        return Unwrapped(answer, record, None, None)
 
     lines, why = _parse_lines(raw)
     obs = _observed_claude_models(lines, skip_models=frozenset(skip_models), envelope_ok=(why is None)) if form_name == CLAUDE_STREAM else []

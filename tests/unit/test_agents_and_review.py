@@ -389,6 +389,9 @@ class ReviewContractTests(unittest.TestCase):
         self.assertIn("the verdict is `UNVERIFIED`", prompt)
         self.assertIn("Record at least one attempt.", prompt)
         self.assertIn("do not commit to the live repository", prompt)
+        self.assertIn("Every command runs inside the sandbox; never ask to run one outside it or with elevated permissions.", prompt)
+        self.assertIn("record it under `runs` with `ran: false` and the error in `why`,", prompt)
+        self.assertIn("When a requirement depended on a blocked command, judging it by reading alone is `not_checked`, never `met`.", prompt)
         self.assertIn("repos/r1", prompt)
         self.assertIn("repos/r3", prompt)
         self.assertIn("yours to commit in", prompt)
@@ -408,6 +411,7 @@ class ReviewContractTests(unittest.TestCase):
             commit=COMMIT, nonce="deadbeef", executable=False, throwaway_repos=False, review_limit_seconds=600,
         )
         self.assertIn("do not use the network", ro_prompt)
+        self.assertNotIn("elevated permissions", ro_prompt)
         self.assertNotIn("UNVERIFIED", ro_prompt)
         self.assertNotIn("repos/r1", ro_prompt)
         self.assertNotIn("No throwaway Git repository is available", ro_prompt)

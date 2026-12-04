@@ -1845,6 +1845,14 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertEqual(rep_ex0["rounds"][0]["review"]["error"], "could not unwrap reviewer output (not_success)")
         self.assertEqual(rep_ex0["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override")
 
+        tok, out_den, prog_den = "gh" + "p_" + "A1b2C3d4E5f6G7h8J9k0", self.root / "out-den", io.StringIO()
+        agy_rev = Seat("reviewer", "agy", "gemini-4-neon-high", "gemini", "review-run", "/bin/agy", ("--print", "{model}", "{prompt}"), "agy-json")
+        den_raw = json.dumps({"status": "SUCCESS", "response": "", "denied_actions": [{"action": tok}]}).encode()
+        rep_den = loop.run_loop(self._config(reviewer=agy_rev, out_dir=out_den), runner=FakeRunner([ExecResult(0, False, 2.0, _codex_stdout("built"), b""), ExecResult(0, False, 1.0, den_raw, b"")]), git_ops=FakeGitOps([BASE, C1, C1, C1]), admission=LocalAdmission(stream=io.StringIO()), progress=prog_den)
+        self.assertEqual(rep_den["rounds"][0]["review"]["error"], "could not unwrap reviewer output (denied_action)")
+        for text in ((out_den / "report.json").read_text(encoding="utf-8"), (out_den / "report.md").read_text(encoding="utf-8"), prog_den.getvalue()):
+            self.assertNotIn(tok, text)
+
         out_cf = self.root / "out-cf"
         rep_cf = loop.run_loop(
             self._config(out_dir=out_cf),

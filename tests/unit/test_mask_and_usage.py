@@ -116,6 +116,21 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(bad.answer)
         self.assertEqual(bad.why, "no_json")
 
+        den = usage.unwrap(usage.AGY_JSON, json.dumps({
+            "status": "SUCCESS", "response": "", "usage": {"input_tokens": 20, "output_tokens": 5},
+            "denied_actions": [{"action": "command", "display_name": "Bash"}, {"action": PAT}],
+        }).encode())
+        self.assertIsNone(den.answer)
+        self.assertEqual(den.why, "denied_action:command")
+        self.assertEqual(den.record["stated"]["input"], 20)
+        unk = usage.unwrap(usage.AGY_JSON, json.dumps({"status": "SUCCESS", "response": "", "denied_actions": [{"action": PAT}]}).encode())
+        self.assertEqual(unk.why, "denied_action")
+        kept = usage.unwrap(usage.AGY_JSON, json.dumps({"status": "SUCCESS", "response": "OK", "denied_actions": [{"action": "command"}]}).encode())
+        self.assertEqual((kept.answer, kept.why), ("OK", None))
+        for extra in ({}, {"denied_actions": []}):
+            empty = usage.unwrap(usage.AGY_JSON, json.dumps({"status": "SUCCESS", "response": "", **extra}).encode())
+            self.assertEqual((empty.answer, empty.why), ("", None))
+
     def test_codex_text_fallback_and_sum_usage(self) -> None:
         raw = b"stuff\ntokens used\n12,345\n"
         rec = usage.codex_text_usage(raw)
