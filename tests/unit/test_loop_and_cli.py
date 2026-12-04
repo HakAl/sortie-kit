@@ -1528,8 +1528,9 @@ class LoopAndCliTests(unittest.TestCase):
         # 1. Dry-run prints effective provider, model, effort, resolution with zero API calls.
         for label, extra_args, exp in (
             ("alias", ["--builder", "codex:gpt-6.1-sol"], ("claude", "opus", "xhigh", "alias")),
-            ("pin-codex", ["--builder", "claude"], ("codex", "gpt-6.1-sol", "not set", "pin")),
-            ("pin-agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], ("agy", "gemini-4-hydrogen-high", "not set", "pin")),
+            ("pin-codex", ["--builder", "claude"], ("codex", "gpt-6.1-sol", "xhigh", "pin")),
+            ("pin-agy", ["--builder", "claude", "--reviewer", "agy"], ("agy", "gemini-4-neon-xhigh", "xhigh", "pin")),
+            ("pin-agy-ro", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], ("agy", "gemini-4-neon-xhigh", "xhigh", "pin")),
             ("explicit", ["--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5"], ("claude", "claude-sonnet-5-5", "xhigh", "explicit")),
         ):
             buf = io.StringIO()
@@ -1802,7 +1803,7 @@ class LoopAndCliTests(unittest.TestCase):
 
         # 2. Failed agy/codex pins record fixed host error + override_hint + log paths.
         for label, extra_args, err_b in (
-            ("agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-hydrogen-high' was not found\n"),
+            ("agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-neon-xhigh' was not found\n"),
             ("codex", ["--builder", "claude"], b"Error: model not found\n"),
         ):
             out_pin = self.root / f"out-pin-{label}"
@@ -2082,3 +2083,168 @@ class LoopAndCliTests(unittest.TestCase):
         md_bt = (out_bt / "report.md").read_text(encoding="utf-8")
         esc_bt_stdout = exp_bt_stdout.replace("\n", "\\n")
         self.assertIn(f"``{esc_bt_stdout}``", md_bt)
+
+    def test_every_packaged_profile_runs_identical_executable_review_path(self) -> None:
+        from sortie_kit import agents
+        which = lambda exe: f"/usr/bin/{exe}" if exe in {"claude", "codex", "agy"} else None
+
+        # Doctor reports all 3 installed profiles as executable-review capable.
+        doc_buf = io.StringIO()
+        self.assertEqual(cli._cmd_doctor(which=which, stream=doc_buf), 0)
+        self.assertIn("3 CLI(s) installed, 3 executable-review capable", doc_buf.getvalue())
+
+        def _wrap_for_form(form: str, text: str) -> bytes:
+            if form == "claude-stream":
+                return _claude_stdout(text)
+            if form == "codex-jsonl":
+                return _codex_stdout(text)
+            if form == "agy-json":
+                return json.dumps({
+                    "status": "SUCCESS", "response": text,
+                    "usage": {"input_tokens": 100, "output_tokens": 40, "total_tokens": 140},
+                }).encode()
+            raise AssertionError(f"unexpected output_form: {form!r}")
+
+        def _norm(text: str, nonce: str, stage_path: str) -> str:
+            return text.replace(nonce, "<NONCE>").replace(stage_path, "<STAGE>")
+
+        long_cmd = "python3 -m unittest discover -s candidate " + ("--verbose " * 60)
+        self.assertGreater(len(long_cmd), review.MAX_SHORT)
+
+        builtins = agents.list_builtin_names()
+        self.assertEqual(set(builtins), {"claude", "codex", "agy"})
+        snapshots: dict[str, tuple[str, str, str, dict]] = {}
+        for name in builtins:
+            prof = agents.load_profile(name)
+            self.assertIsNotNone(prof["review_run_argv"], f"{name} missing review_run_argv")
+            self.assertIsNotNone(prof["review_run_output"], f"{name} missing review_run_output")
+            builder_spec = "codex:gpt-6.1-sol" if name != "codex" else "claude:claude-sonnet-5-5"
+            out_p = self.root / f"out-parity-{name}"
+            g_p = FakeGitOps([BASE, C1, C1, C1])
+
+            class _ParityRunner:
+                def __init__(self, git_obj: FakeGitOps, b_form: str, r_form: str) -> None:
+                    self.git_obj = git_obj
+                    self.b_form = b_form
+                    self.r_form = r_form
+                    self.calls: list[dict] = []
+
+                def run(self, argv: list[str], *, cwd: Path, timeout_seconds: float, env=None) -> ExecResult:
+                    self.calls.append({"argv": argv, "cwd": cwd})
+                    if len(self.calls) == 1:
+                        return ExecResult(0, False, 2.0, _wrap_for_form(self.b_form, "built"), b"")
+                    md = self.git_obj.staged_calls[-1]["review_md_text"]
+                    nonce = md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    payload = {
+                        "schema": REVIEW_SCHEMA, "verdict": "ACCEPT",
+                        "target": {"kind": "commit", "commit": C1},
+                        "requirements": [{"asked": "implement X", "status": "met", "where": "a.py:1"}],
+                        "findings": [], "prior": [],
+                        "runs": [{"command": long_cmd, "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                        "examined": ["change.patch"], "not_examined": [],
+                    }
+                    b_m, e_m = review.make_markers(nonce)
+                    ans = f"Reviewed.\n{b_m}\n{json.dumps(payload)}\n{e_m}\n"
+                    return ExecResult(0, False, 2.0, _wrap_for_form(self.r_form, ans), b"")
+
+            b_form = "codex-jsonl" if name != "codex" else "claude-stream"
+            r_p = _ParityRunner(g_p, b_form, prof["review_run_output"])
+            admit_stream = io.StringIO()
+            rc = cli.main(
+                ["run", str(self.repo), str(self.direction), "--builder", builder_spec, "--reviewer", name, "--test-cmd", "python3 -m unittest", "--out", str(out_p)],
+                which=which, runner=r_p, git_ops=g_p, admission=LocalAdmission(stream=admit_stream),
+            )
+            self.assertEqual(rc, 0, name)
+            admit_text = admit_stream.getvalue()
+            if name == "agy":
+                self.assertIn("agy built-in web search runs outside the sandbox", admit_text)
+            else:
+                self.assertNotIn("agy built-in web search", admit_text, name)
+            rep = json.loads((out_p / "report.json").read_text(encoding="utf-8"))
+            md_rep = (out_p / "report.md").read_text(encoding="utf-8")
+            self.assertTrue(rep["accepted"], name)
+            self.assertEqual(rep["reviewer"]["mode"], "review-run", name)
+            self.assertEqual(rep["reviewer"]["effort"], "xhigh", name)
+            self.assertIn("effort=`xhigh`", md_rep, name)
+            staged = g_p.staged_calls[-1]
+            nonce = staged["review_md_text"].split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+            stage_path = g_p.temps[-1].path
+            cli_prompt = next(a for a in r_p.calls[1]["argv"] if "Conduct an independent code review" in a)
+            rev_out = rep["rounds"][0]["review"]
+            self.assertTrue(rev_out["runs"][0]["command"].endswith(" [cut]"), name)
+            self.assertLessEqual(len(rev_out["runs"][0]["command"]), review.MAX_SHORT, name)
+            norm_review = {k: rev_out[k] for k in ("valid", "verdict", "requirements", "findings", "prior", "runs", "examined", "not_examined")}
+            snapshots[name] = (
+                _norm(staged["review_md_text"], nonce, stage_path),
+                staged["host_md_text"],
+                _norm(cli_prompt, nonce, stage_path),
+                norm_review,
+            )
+
+        base_snap = snapshots["claude"]
+        for other in ("codex", "agy"):
+            self.assertEqual(snapshots[other], base_snap, f"{other} diverged from claude review path")
+
+    def test_truncated_review_fields_surface_log_path_in_report_only_not_prompts(self) -> None:
+        rel_out = Path(".scratch") / "unit-loop" / self.root.name / "out-trunc-flow"
+        abs_out = Path.cwd() / rel_out
+        g = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2])
+        long_evidence = "trace line " * 300
+        seen_builder_prompts: list[str] = []
+
+        class _TruncFlowRunner:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def run(self, argv, *, cwd, timeout_seconds, env=None):
+                self.n += 1
+                if self.n == 1:
+                    seen_builder_prompts.append(argv[-1])
+                    return ExecResult(0, False, 1.0, _codex_stdout("r0"), b"")
+                if self.n == 2:
+                    nonce = g.staged_calls[0]["review_md_text"].split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    b_m, e_m = review.make_markers(nonce)
+                    payload = {
+                        "schema": REVIEW_SCHEMA, "verdict": "CHANGES",
+                        "target": {"kind": "commit", "commit": C1},
+                        "requirements": [{"asked": "fix add", "status": "not_met", "where": "a.py:1"}],
+                        "findings": [{
+                            "id": "F1", "severity": "major", "location": "a.py:1",
+                            "claim": "wrong sum", "evidence": long_evidence,
+                            "recommendation": "return a + b", "requirement": 1,
+                        }],
+                        "prior": [],
+                        "runs": [{"command": "python3 -m unittest", "ran": True, "exit_code": 1, "summary": "FAIL", "why": ""}],
+                        "examined": ["change.patch"], "not_examined": [],
+                    }
+                    return ExecResult(0, False, 1.0, _claude_stdout(f"{b_m}\n{json.dumps(payload)}\n{e_m}"), b"")
+                if self.n == 3:
+                    seen_builder_prompts.append(argv[-1])
+                    return ExecResult(0, False, 1.0, _codex_stdout("r1"), b"")
+                nonce = g.staged_calls[1]["review_md_text"].split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                b_m, e_m = review.make_markers(nonce)
+                payload = {
+                    "schema": REVIEW_SCHEMA, "verdict": "ACCEPT",
+                    "target": {"kind": "commit", "commit": C2},
+                    "requirements": [{"asked": "fix add", "status": "met", "where": "a.py:1"}],
+                    "findings": [],
+                    "prior": [{"id": "F1", "resolved": True, "reason": "passes"}],
+                    "runs": [{"command": "python3 -m unittest", "ran": True, "exit_code": 0, "summary": "OK", "why": ""}],
+                    "examined": ["change.patch"], "not_examined": [],
+                }
+                return ExecResult(0, False, 1.0, _claude_stdout(f"{b_m}\n{json.dumps(payload)}\n{e_m}"), b"")
+
+        rep = loop.run_loop(
+            self._config(max_repairs=1, out_dir=rel_out),
+            runner=_TruncFlowRunner(), git_ops=g,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertTrue(rep["accepted"])
+        expected_log = str(abs_out / "round-0-review.stdout.log")
+        self.assertTrue(Path(expected_log).is_absolute())
+        self.assertEqual(rep["rounds"][0]["review"]["truncated_fields"], ["findings[0].evidence"])
+        self.assertEqual(rep["rounds"][1]["review"]["truncated_fields"], [])
+        md = (abs_out / "report.md").read_text(encoding="utf-8")
+        self.assertIn(f"- Review fields cut (1: findings[0].evidence); verbatim log: `{expected_log}`", md)
+        self.assertNotIn("review.stdout.log", seen_builder_prompts[1])
+        self.assertNotIn("review.stdout.log", g.staged_calls[1]["review_md_text"])

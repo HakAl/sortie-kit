@@ -204,8 +204,8 @@ def run_loop(
         }
 
     if config.out_dir is not None:
-        out_path = config.out_dir
-        out = report_mod.OutDir(out_path)
+        out = report_mod.OutDir(config.out_dir)
+        out_path = config.out_dir if config.out_dir.is_absolute() else (Path.cwd() / config.out_dir)
     else:
         common = git.common_dir(repo)
         out_path = common / "sortie" / "runs" / run_id

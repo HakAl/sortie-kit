@@ -24,7 +24,7 @@ ALLOWED_FIELDS = {
     "version", "name", "executable", "interactive_argv", "headless_argv",
     "headless_network_argv", "headless_output", "models", "default_model",
     "unlisted_family", "review_argv", "review_model", "review_model_resolution",
-    "review_output", "review_run_argv", "review_run_output",
+    "review_output", "review_run_argv", "review_run_output", "effort_in_model_name",
 }
 
 
@@ -163,6 +163,9 @@ def validate_profile(value: Any, expected_name: str | None = None) -> dict[str, 
             for al in review_resolution["aliases"]:
                 if al in models and models[al] != res_fam:
                     raise Refused(f"review_model_resolution alias {al!r} family {res_fam!r} conflicts with models entry {models[al]!r}")
+    eimn = value.get("effort_in_model_name", False)
+    if type(eimn) is not bool:
+        raise Refused("effort_in_model_name must be a boolean")
     return {
         "name": name,
         "executable": exe,
@@ -178,6 +181,7 @@ def validate_profile(value: Any, expected_name: str | None = None) -> dict[str, 
         "review_output": _check_output_form(value.get("review_output"), "review_output"),
         "review_run_argv": review_run_argv,
         "review_run_output": _check_output_form(value.get("review_run_output"), "review_run_output"),
+        "effort_in_model_name": eimn,
     }
 
 
@@ -280,6 +284,7 @@ def resolve_builder(
         output_form=profile["headless_output"],
         model_is_alias=chosen_model in aliases,
         known_aliases=aliases,
+        effort_in_model_name=profile["effort_in_model_name"],
     )
 
 
@@ -348,7 +353,7 @@ def _seat_for_reviewer_profile(
         if template is None:
             raise Refused(
                 f"profile {profile['name']!r} has no sandboxed review_run_argv; "
-                "use a sandboxed reviewer (claude, codex) or pass --reviewer-reads"
+                "use a sandboxed reviewer (claude, codex, agy) or pass --reviewer-reads"
             )
         mode = "review-run"
         output_form = profile["review_run_output"]
@@ -381,6 +386,7 @@ def _seat_for_reviewer_profile(
         model_resolution=method,
         model_is_alias=(method == "alias") or (model in aliases),
         known_aliases=aliases,
+        effort_in_model_name=profile["effort_in_model_name"],
     )
 
 

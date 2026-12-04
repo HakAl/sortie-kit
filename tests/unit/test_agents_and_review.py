@@ -59,10 +59,28 @@ class AgentTests(unittest.TestCase):
         cl_builder = agents.resolve_builder("claude", which=which)
         codex_rev, same = agents.resolve_reviewer(None, cl_builder, executable_review=True, which=which)
         self.assertFalse(same)
-        self.assertEqual((codex_rev.agent, codex_rev.model, codex_rev.model_resolution, codex_rev.effort), ("codex", "gpt-6.1-sol", "pin", "not set"))
-        agy_rev, same_agy = agents.resolve_reviewer("agy", cl_builder, executable_review=False, which=which)
+        self.assertEqual((codex_rev.agent, codex_rev.model, codex_rev.model_resolution, codex_rev.effort), ("codex", "gpt-6.1-sol", "pin", "xhigh"))
+        try:
+            agy_rev, same_agy = agents.resolve_reviewer("agy", cl_builder, executable_review=True, which=which)
+        except Refused as exc:
+            self.fail(f"agy executable reviewer must resolve cleanly: {exc}")
         self.assertFalse(same_agy)
-        self.assertEqual((agy_rev.agent, agy_rev.model, agy_rev.model_resolution, agy_rev.effort), ("agy", "gemini-4-hydrogen-high", "pin", "not set"))
+        self.assertEqual((agy_rev.agent, agy_rev.model, agy_rev.model_resolution, agy_rev.effort, agy_rev.mode), ("agy", "gemini-4-neon-xhigh", "pin", "xhigh", "review-run"))
+        agy_ro, _ = agents.resolve_reviewer("agy", cl_builder, executable_review=False, which=which)
+        self.assertEqual((agy_ro.agent, agy_ro.model, agy_ro.effort, agy_ro.mode), ("agy", "gemini-4-neon-xhigh", "xhigh", "review-read"))
+
+        # extract_effort handles --effort, Codex -c/--config model_reasoning_effort, trimming, quotes, last-wins, and -- termination.
+        from sortie_kit.models import extract_effort
+        self.assertEqual(extract_effort(("--effort", "high", "{prompt}")), "high")
+        self.assertEqual(extract_effort(("--effort=xhigh", "{prompt}")), "xhigh")
+        self.assertEqual(extract_effort(("exec", "-c", "model_reasoning_effort=xhigh", "{prompt}")), "xhigh")
+        self.assertEqual(extract_effort(("exec", "-c", 'model_reasoning_effort = "high"', "{prompt}")), "high")
+        self.assertEqual(extract_effort(("exec", "--config", "model_reasoning_effort='medium'", "{prompt}")), "medium")
+        self.assertEqual(extract_effort(("exec", "--config=model_reasoning_effort=low", "{prompt}")), "low")
+        self.assertEqual(extract_effort(("exec", "-c", "other=1", "-c", "model_reasoning_effort=low", "--config", "model_reasoning_effort=xhigh")), "xhigh")
+        self.assertEqual(extract_effort(("--effort", "low", "--effort=xhigh")), "xhigh")
+        self.assertEqual(extract_effort(("exec", "--", "--effort", "xhigh", "-c", "model_reasoning_effort=xhigh")), "not set")
+        self.assertEqual(extract_effort(("exec", "-c", "other_key=xhigh")), "not set")
 
         # Omitting review_model_resolution defaults cleanly to pin.
         base_profile = {
@@ -144,17 +162,101 @@ class AgentTests(unittest.TestCase):
                     agents.resolve_builder(f"custom:{alias_tok}", family_override="gpt", which=w_custom, user_dir=udir)
                 self.assertIn("conflicts with known family", str(ctx_r3m3_bld.exception), alias_tok)
 
-    def test_executable_reviewer_fails_closed_for_agy_profile(self) -> None:
+    def test_executable_reviewer_supports_agy_and_fails_closed_without_review_run_argv(self) -> None:
         which = _fake_which({"codex", "agy"})
         builder = agents.resolve_builder("codex:gpt-6.1-sol", which=which)
-        with self.assertRaises(Refused) as ctx:
-            agents.resolve_reviewer("agy", builder, executable_review=True, which=which)
-        self.assertIn("review_run_argv", str(ctx.exception))
-
-        # Read-only mode explicitly allows agy.
-        reviewer, same = agents.resolve_reviewer("agy", builder, executable_review=False, which=which)
+        # Packaged agy supports sandboxed executable and read-only review with gemini-4-neon-xhigh (effort=xhigh).
+        try:
+            reviewer, same = agents.resolve_reviewer("agy", builder, executable_review=True, which=which)
+            ro_agy, ro_same = agents.resolve_reviewer("agy", builder, executable_review=False, which=which)
+            med_agy, med_same = agents.resolve_reviewer("agy:gemini-4-neon-medium", builder, executable_review=True, which=which)
+        except Refused as exc:
+            self.fail(f"packaged agy profile must resolve cleanly: {exc}")
         self.assertFalse(same)
-        self.assertEqual(reviewer.mode, "review-read")
+        self.assertFalse(ro_same)
+        self.assertFalse(med_same)
+        self.assertEqual((reviewer.mode, reviewer.model, reviewer.effort, reviewer.output_form), ("review-run", "gemini-4-neon-xhigh", "xhigh", "agy-json"))
+        self.assertEqual((ro_agy.mode, ro_agy.model, ro_agy.effort, ro_agy.output_form), ("review-read", "gemini-4-neon-xhigh", "xhigh", "agy-json"))
+        self.assertEqual((med_agy.mode, med_agy.model, med_agy.effort, med_agy.output_form), ("review-run", "gemini-4-neon-medium", "medium", "agy-json"))
+        # effort_in_model_name is opt-in per profile (builder + reviewer), and LocalAdmission prints
+        # the agy web-search note for both review-run and review-read agy profiles, never for an agy builder.
+        which_all = _fake_which({"claude", "codex", "agy"})
+        codex_max_builder = agents.resolve_builder("codex:gpt-5.1-codex-max", which=which_all)
+        self.assertEqual(codex_max_builder.effort, "not set")
+        self.assertIs(codex_max_builder.effort_in_model_name, False)
+        agy_builder = agents.resolve_builder("agy:gemini-4-neon-high", which=which_all)
+        self.assertEqual(agy_builder.effort, "high")
+        self.assertIs(agy_builder.effort_in_model_name, True)
+        claude_rev, _ = agents.resolve_reviewer("claude", agy_builder, executable_review=True, which=which_all)
+        from sortie_kit.models import LocalAdmission, RunConfig, Seat
+        import io
+        self.assertEqual(Seat("builder", "custom", "custom-max", "other", "builder", "/bin/x", ("{model}", "{prompt}")).effort, "not set")
+        ro_admit = io.StringIO()
+        LocalAdmission(stream=ro_admit).authorize(RunConfig(repo=Path("/work/r"), direction_path=Path("/work/d.md"), builder=builder, reviewer=ro_agy))
+        self.assertIn("agy built-in web search runs outside the sandbox", ro_admit.getvalue())
+        ab_admit = io.StringIO()
+        LocalAdmission(stream=ab_admit).authorize(RunConfig(repo=Path("/work/r"), direction_path=Path("/work/d.md"), builder=agy_builder, reviewer=claude_rev))
+        self.assertNotIn("agy built-in web search", ab_admit.getvalue())
+
+        # Assert exact argv lists (single --settings, no extra loosening flags) for BOTH review modes of agy.
+        agy_prof = agents.load_profile("agy")
+        self.assertIs(agy_prof["effort_in_model_name"], True)
+        for form_key in ("interactive_argv", "headless_argv", "review_argv", "review_run_argv"):
+            if agy_prof.get(form_key):
+                self.assertNotIn("--dangerously-skip-permissions", agy_prof[form_key], form_key)
+        expected_ro_settings = (
+            '{"agentMode":"","enableTerminalSandbox":true,"toolPermission":"request-review",'
+            '"allowNonWorkspaceAccess":false,"permissions":{"allow":[],"ask":[],'
+            '"deny":["read_url(*)","execute_url(*)","download_url(*)","mcp(*)","unsandboxed(*)","command(*)","write_file(*)"]}}'
+        )
+        expected_run_settings = (
+            '{"agentMode":"accept-edits","enableTerminalSandbox":true,"toolPermission":"proceed-in-sandbox",'
+            '"allowNonWorkspaceAccess":false,"permissions":{"allow":[],"ask":[],'
+            '"deny":["read_url(*)","execute_url(*)","download_url(*)","mcp(*)","unsandboxed(*)"]}}'
+        )
+        self.assertEqual(
+            agy_prof["review_argv"],
+            ("--print", "{prompt}", "--sandbox", "--disable-slash-commands", "--settings", expected_ro_settings, "--output-format", "json", "--model", "{model}"),
+        )
+        self.assertEqual(
+            agy_prof["review_run_argv"],
+            ("--print", "{prompt}", "--sandbox", "--disable-slash-commands", "--settings", expected_run_settings, "--output-format", "json", "--model", "{model}"),
+        )
+        for key in ("review_argv", "review_run_argv"):
+            args = agy_prof[key]
+            self.assertEqual(args.count("--settings"), 1, key)
+            settings = json.loads(args[args.index("--settings") + 1])
+            self.assertNotIn("search_web(*)", settings["permissions"]["deny"], key)
+
+        # Custom profile without review_run_argv still fails closed, and non-bool effort_in_model_name is refused.
+        import tempfile
+        scratch_dir = Path(__file__).resolve().parents[2] / ".scratch" / "tests"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch_dir) as td:
+            udir = Path(td)
+            ro_only = {
+                "version": 1, "name": "roonly", "executable": "roonly",
+                "headless_argv": ["{model}", "{prompt}"],
+                "review_argv": ["--model", "{model}", "{prompt}"],
+                "models": {"ro-max": "other"}, "default_model": "ro-max",
+                "review_model": "ro-max", "unlisted_family": None,
+            }
+            (udir / "roonly.json").write_text(json.dumps(ro_only), encoding="utf-8")
+            with self.assertRaises(Refused) as ctx:
+                agents.resolve_reviewer("roonly", builder, executable_review=True, which=_fake_which({"codex", "roonly"}), user_dir=udir)
+            self.assertIn("review_run_argv", str(ctx.exception))
+            ro_seat, _ = agents.resolve_reviewer("roonly", builder, executable_review=False, which=_fake_which({"codex", "roonly"}), user_dir=udir)
+            self.assertEqual(ro_seat.mode, "review-read")
+            self.assertEqual(ro_seat.effort, "not set")
+            ro_bld = agents.resolve_builder("roonly:ro-max", which=_fake_which({"roonly"}), user_dir=udir)
+            self.assertEqual(ro_bld.effort, "not set")
+            for idx_b, bad_val in enumerate(("yes", 1, 0)):
+                bname = f"badeimn{idx_b}"
+                bad_eimn = {**ro_only, "name": bname, "effort_in_model_name": bad_val}
+                (udir / f"{bname}.json").write_text(json.dumps(bad_eimn), encoding="utf-8")
+                with self.assertRaises(Refused, msg=f"bad_val={bad_val!r}") as ctx_eimn:
+                    agents.load_profile(bname, user_dir=udir)
+                self.assertIn("effort_in_model_name", str(ctx_eimn.exception))
 
     def test_same_family_reviewer_refused_unless_allowed(self) -> None:
         which = _fake_which({"claude"})
@@ -221,14 +323,24 @@ class AgentTests(unittest.TestCase):
                     self.assertIn(rr_forbidden, disallowed, rr_forbidden)
                     self.assertNotIn(rr_forbidden, allowed, rr_forbidden)
         from importlib.resources import files as pkg_files
+        from sortie_kit.models import extract_effort
         raw_cl = json.loads(pkg_files("sortie_kit").joinpath("data", "agents", "claude.json").read_text(encoding="utf-8"))
         self.assertNotIn("--effort", raw_cl["interactive_argv"])
         self.assertNotIn("--effort", raw_cl["headless_argv"])
-        for other_name in ("codex", "agy"):
-            other = agents.load_profile(other_name)
-            for form in ("headless_argv", "headless_network_argv", "review_argv", "review_run_argv"):
-                if other.get(form) is not None:
-                    self.assertNotIn("--effort", other[form], (other_name, form))
+        for pname in agents.list_builtin_names():
+            prof = agents.load_profile(pname)
+            for bform in ("headless_argv", "headless_network_argv"):
+                if prof.get(bform) is not None:
+                    self.assertEqual(extract_effort(prof[bform]), "not set", (pname, bform))
+            for rform in ("review_argv", "review_run_argv"):
+                self.assertIsNotNone(prof.get(rform), (pname, rform))
+                self.assertEqual(extract_effort(prof[rform], prof["review_model"]), "xhigh", (pname, rform))
+        # Model-suffix effort fallback: used only when no CLI flag is set; plain names stay 'not set'.
+        self.assertEqual(extract_effort(("--model", "{model}"), "gemini-4-neon-xhigh"), "xhigh")
+        self.assertEqual(extract_effort(("--model", "{model}"), "gemini-4-neon-medium"), "medium")
+        self.assertEqual(extract_effort(("--model", "{model}"), "custom-model-v2"), "not set")
+        self.assertEqual(extract_effort(("--effort", "xhigh", "--model", "{model}"), "gemini-4-neon-medium"), "xhigh")
+        self.assertEqual(extract_effort(("-c", "model_reasoning_effort=xhigh"), "gpt-6.1-sol"), "xhigh")
 
 
 class ReviewContractTests(unittest.TestCase):
@@ -262,6 +374,9 @@ class ReviewContractTests(unittest.TestCase):
         self.assertIn("commit list from base to candidate with builder-written subjects", prompt)
         self.assertIn("candidate/", prompt)
         self.assertIn("10m 0s", prompt)
+        self.assertIn("Keep short fields", prompt)
+        self.assertIn("500 characters", prompt)
+        self.assertIn("2000 characters", prompt)
         self.assertIn("===BEGIN-SORTIE-REVIEW-deadbeef===", prompt)
         # Ensure template has no fenced ```json block inside markers.
         between = prompt.split("===BEGIN-SORTIE-REVIEW-deadbeef===")[1].split("===END-SORTIE-REVIEW-deadbeef===")[0]
@@ -287,6 +402,7 @@ class ReviewContractTests(unittest.TestCase):
         ro_prompt = review.render_review_prompt(
             commit=COMMIT, nonce="deadbeef", executable=False, throwaway_repos=False, review_limit_seconds=600,
         )
+        self.assertIn("do not use the network", ro_prompt)
         self.assertNotIn("UNVERIFIED", ro_prompt)
         self.assertNotIn("repos/r1", ro_prompt)
         self.assertNotIn("No throwaway Git repository is available", ro_prompt)
@@ -370,6 +486,9 @@ class ReviewContractTests(unittest.TestCase):
             review_limit_seconds=600, test_cmd=cmd,
         )
         self.assertNotIn("The project's tests run from candidate/ with:", ro_tc_prompt)
+        for is_exec in (True, False):
+            cli_p = review.render_reviewer_cli_prompt("/work/stage", executable=is_exec)
+            self.assertIn("do not load external skills, slash commands, or files outside this directory", cli_p)
         self.assertIn(f"{runs_line}\n\n## How to Review", ro_tc_prompt)
         two_space_cmd = "pytest 'a  b.py'"
         ts_prompt = review.render_review_prompt(
@@ -789,3 +908,77 @@ class ReviewContractTests(unittest.TestCase):
         with self.assertRaises(Refused) as ctx_pr:
             review.parse_review(t_pr, begin_marker=b_pr, end_marker=e_pr, expected_commit=COMMIT, prior_findings=prior, executable=True)
         self.assertIn("prior", str(ctx_pr.exception))
+
+    def test_overlong_review_strings_truncate_visibly_and_empty_after_mask_refused(self) -> None:
+        long_cmd = "python3 -c 'print(1)' && " + ("arg " * 200) + "api_key=SecretTokenValue99"
+        long_short = "word " * 150
+        long_text = "detail " * 400
+        obj = self._valid_obj(
+            verdict="CHANGES",
+            requirements=[{"asked": long_short, "status": "not_met", "where": long_short}],
+            findings=[{
+                "id": "F1", "severity": "major", "location": long_short,
+                "claim": long_text, "evidence": long_text, "recommendation": long_text, "requirement": 1,
+            }],
+            prior=[{"id": "F0", "resolved": False, "reason": long_text}],
+            runs=[
+                {"command": long_cmd, "ran": True, "exit_code": 1, "summary": long_text, "why": ""},
+                {"command": long_short, "ran": False, "exit_code": None, "summary": "", "why": long_text},
+            ],
+            examined=[long_short],
+            not_examined=[long_short],
+        )
+        text, b, e = self._wrap(obj)
+        try:
+            parsed = review.parse_review(
+                text, begin_marker=b, end_marker=e, expected_commit=COMMIT,
+                prior_findings=[{"id": "F0", "severity": "major", "claim": "old"}], executable=True,
+            )
+        except Refused as exc:
+            self.fail(f"overlong review strings must truncate instead of refusing: {exc}")
+        self.assertEqual(parsed["verdict"], "CHANGES")
+        for val, limit in (
+            (parsed["runs"][0]["command"], review.MAX_SHORT),
+            (parsed["requirements"][0]["asked"], review.MAX_SHORT),
+            (parsed["requirements"][0]["where"], review.MAX_SHORT),
+            (parsed["findings"][0]["location"], review.MAX_SHORT),
+            (parsed["examined"][0], review.MAX_SHORT),
+            (parsed["not_examined"][0], review.MAX_SHORT),
+            (parsed["findings"][0]["claim"], review.MAX_LONG),
+            (parsed["findings"][0]["evidence"], review.MAX_LONG),
+            (parsed["findings"][0]["recommendation"], review.MAX_LONG),
+            (parsed["prior"][0]["reason"], review.MAX_LONG),
+            (parsed["runs"][0]["summary"], review.MAX_LONG),
+            (parsed["runs"][1]["why"], review.MAX_LONG),
+        ):
+            self.assertLessEqual(len(val), limit)
+            self.assertTrue(val.endswith(" [cut]"), val[-20:])
+        self.assertNotIn("SecretTokenValue99", parsed["runs"][0]["command"])
+        self.assertEqual(
+            parsed["truncated_fields"],
+            [
+                "requirements[0].asked", "requirements[0].where",
+                "prior[0].reason",
+                "findings[0].location", "findings[0].claim", "findings[0].evidence", "findings[0].recommendation",
+                "runs[0].command", "runs[0].summary", "runs[1].command", "runs[1].why",
+                "examined[0]", "not_examined[0]",
+            ],
+        )
+
+        # Short field literally ending with ' [cut]' is NOT flagged as truncated.
+        lit_t, lit_b, lit_e = self._wrap(self._valid_obj(
+            requirements=[{"asked": "handle literal [cut]", "status": "met", "where": "a.py:1"}],
+        ))
+        lit_parsed = review.parse_review(lit_t, begin_marker=lit_b, end_marker=lit_e, expected_commit=COMMIT, executable=True)
+        self.assertEqual(lit_parsed["truncated_fields"], [])
+
+        # Control-only string that becomes empty after masking is still refused on required fields and lists.
+        for bad_override, needle in (
+            ({"runs": [{"command": "\x1b[31m\x1b[0m", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}]}, "cannot be empty"),
+            ({"examined": ["\x1b[31m\x1b[0m"]}, "examined entries must be non-empty strings"),
+            ({"not_examined": ["\x1b[31m\x1b[0m"]}, "not_examined entries must be non-empty strings"),
+        ):
+            t_ansi, b_ansi, e_ansi = self._wrap(self._valid_obj(**bad_override))
+            with self.assertRaises(Refused, msg=repr(bad_override)) as ctx_ansi:
+                review.parse_review(t_ansi, begin_marker=b_ansi, end_marker=e_ansi, expected_commit=COMMIT, executable=True)
+            self.assertIn(needle, str(ctx_ansi.exception))

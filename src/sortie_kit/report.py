@@ -362,6 +362,12 @@ def render_report_md(report: dict[str, Any]) -> str:
                 lines.append(f"- Review error: `{rev['error']}`")
             if rev.get("scratch_remove_error"):
                 lines.append(f"- Scratch cleanup error: `{rev['scratch_remove_error']}`")
+            cut_fields = [str(x) for x in (rev.get("truncated_fields") or []) if isinstance(x, str) and x]
+            if cut_fields:
+                log_name = f"round-{rnum}-review.stdout.log"
+                log_path = str(Path(report["out_dir"]) / log_name) if report.get("out_dir") else log_name
+                shown = ", ".join(cut_fields[:8]) + (", ..." if len(cut_fields) > 8 else "")
+                lines.append(f"- Review fields cut ({len(cut_fields)}: {shown}); verbatim log: {_md_code(log_path)}")
             if rev.get("not_examined"):
                 lines.append(f"- Not examined: {', '.join(str(x) for x in rev['not_examined'][:8])}")
             for req in rev.get("requirements") or []:

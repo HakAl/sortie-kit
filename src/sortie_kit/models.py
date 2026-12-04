@@ -80,13 +80,45 @@ def format_duration(seconds: float) -> str:
     return f"{seconds:.1f}s" if seconds < 10 else f"{secs}s"
 
 
-def extract_effort(argv_template: tuple[str, ...]) -> str:
-    """Return the --effort value passed in argv_template, or 'not set' when absent."""
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def extract_effort(argv_template: tuple[str, ...], model: str = "") -> str:
+    """Return the last reasoning effort passed in argv_template, a model-name suffix, or 'not set'."""
     from .mask import mask_line
-    for idx, item in enumerate(argv_template):
-        val = argv_template[idx + 1] if (item == "--effort" and idx + 1 < len(argv_template) and not argv_template[idx + 1].startswith("-")) else (item.split("=", 1)[1] if item.startswith("--effort=") else "")
+    found = ""
+    idx = 0
+    while idx < len(argv_template):
+        item = argv_template[idx]
+        if item == "--":
+            break
+        val = ""
+        if item == "--effort" and idx + 1 < len(argv_template) and not argv_template[idx + 1].startswith("-"):
+            val = argv_template[idx + 1].strip()
+            idx += 2
+        elif item.startswith("--effort="):
+            val = item.split("=", 1)[1].strip()
+            idx += 1
+        elif item in ("-c", "--config") and idx + 1 < len(argv_template):
+            k, sep, v = argv_template[idx + 1].partition("=")
+            if sep and k.strip() == "model_reasoning_effort":
+                val = v.strip().strip("\"'")
+            idx += 2
+        elif item.startswith("--config="):
+            k, sep, v = item.split("=", 1)[1].partition("=")
+            if sep and k.strip() == "model_reasoning_effort":
+                val = v.strip().strip("\"'")
+            idx += 1
+        else:
+            idx += 1
         if val:
-            return mask_line(val, max_len=64)
+            found = val
+    if found:
+        return mask_line(found, max_len=64)
+    if model:
+        _, sep, tail = model.strip().rpartition("-")
+        if sep and tail.lower() in EFFORT_LEVELS:
+            return tail.lower()
     return "not set"
 
 
@@ -104,10 +136,11 @@ class Seat:
     model_resolution: str | None = None
     model_is_alias: bool = False
     known_aliases: tuple[str, ...] = ()
+    effort_in_model_name: bool = False
 
     @property
     def effort(self) -> str:
-        return extract_effort(self.argv_template)
+        return extract_effort(self.argv_template, self.model if self.effort_in_model_name else "")
 
     @property
     def is_alias(self) -> bool:
@@ -215,6 +248,8 @@ class LocalAdmission:
         is_exec = config.reviewer.mode == "review-run"
         if is_exec:
             lines.append("  isolation: reviewer runs inside a disposable scratch copy under its CLI sandbox")
+        if config.reviewer.agent == "agy":
+            lines.append("  note:      agy built-in web search runs outside the sandbox; reviewed text can leave the machine in a query")
         setup_masked = mask_line(config.setup_cmd) if config.setup_cmd else None
         if setup_masked:
             setup_note = ("would run on host in candidate/" if config.dry_run else "runs on host in candidate/") if is_exec else "ignored in read-only review"

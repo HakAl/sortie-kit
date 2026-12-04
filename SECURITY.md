@@ -18,11 +18,38 @@ developer's own OS account in a local Git repository:
   `candidate/` holding none of the builder's history, noted as unavailable in
   `evidence/HOST.md` if they could not be created) and relies on each reviewer
   CLI's own sandbox (`claude --settings sandbox`, `codex --sandbox
-  workspace-write`). Git run by the reviewer inside those throwaway
-  repositories reads the user's own global Git configuration, as any Git the
-  reviewer CLI runs already did; the host's own `git init` does not. Host-side
-  `HEAD` and `git status` checks are mutation detection, not OS-level
-  containment.
+  workspace-write`, `agy --sandbox --settings`). Because `agy` defines
+  `review_run_argv`, `sortie run` can auto-select `agy` for executable review
+  without `--reviewer` when `claude` and `codex` are unavailable or share the
+  builder's model family. For `claude`, web tools are explicitly denied
+  (`--disallowedTools Agent WebFetch WebSearch`) and the CLI sandbox blocks
+  host-repo writes and outbound network while allowing writes to system
+  temporary directories (such as `/tmp`). For `codex`, `--sandbox
+  workspace-write` blocks host-repo writes and shell outbound network while
+  allowing writes to system temporary directories, and `--sandbox read-only`
+  blocks writes and shell outbound network; `codex.json` does not pass an
+  explicit Codex web-search override, so Codex's own default web-search
+  configuration applies. For `agy`, probes showed the
+  shell sandbox blocks host-repo writes and shell outbound network,
+  `allowNonWorkspaceAccess: false` blocks native `write_file` outside `cwd`, and
+  `permissions.deny` blocks `read_url(*)`, `execute_url(*)`, `download_url(*)`,
+  `mcp(*)`, and `unsandboxed(*)` (plus `command(*)` and `write_file(*)` in
+  read-only review, blocking both file creation and edits to existing files),
+  while shell writes to system temporary directories and
+  common build caches remain allowed (accepted limit). With `agy` as reviewer,
+  the model's built-in web search (`search_web`) runs outside the shell sandbox
+  and no documented CLI flag or permission rule disables it, so text from the
+  reviewed repository can leave the machine in a search query. Whether user `permissions.allow`
+  rules in `~/.gemini/antigravity-cli/settings.json` survive `--settings` with
+  `"allow": []` is not proven because `agy` has no alternate config-home option
+  that works with existing credentials. User hooks
+  (`~/.gemini/config/hooks.json`), global rules, and MCP server startup
+  (`~/.gemini/config/mcp_config.json`) are not isolated by `agy` (no CLI flag
+  exists), and `agy` has no fail-closed startup flag if a host lacks an OS
+  terminal sandbox. Git run by the reviewer inside those throwaway repositories
+  reads the user's own global Git configuration, as any Git the reviewer CLI
+  runs already did; the host's own `git init` does not. Host-side `HEAD` and
+  `git status` checks are mutation detection, not OS-level containment.
 - **Host Git hardening:** Host Git queries explicitly neutralize repo-local
   `core.fsmonitor`, `core.hooksPath`, `diff.external`, `textconv`,
   `log.showSignature`, replace refs (`GIT_NO_REPLACE_OBJECTS=1`), legacy grafts

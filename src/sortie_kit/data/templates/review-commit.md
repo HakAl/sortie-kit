@@ -63,3 +63,4 @@ Rules for the JSON object:
 - Each finding has: `id` (e.g. `F1`), `severity` (`blocker`|`major`|`minor`), `location`, `claim`, `evidence`, `recommendation`, `requirement` (1-based index into `requirements`, a list of unique 1-based indices when one root cause affects multiple requirements, or `null`).
 - Each prior item (required on repair rounds) has: `id`, `resolved` (`true`|`false`), `reason`.
 - Each run item has: `command`, `ran` (`true`|`false`), `exit_code` (integer or `null`; must be `null` when `ran` is `false`), `summary` (short output summary), `why` (short reason when `ran` is `false`, else `""`).
+- Keep short fields (`asked`, `where`, `location`, `command`, `examined`, `not_examined`) within 500 characters and long fields (`claim`, `evidence`, `recommendation`, `reason`, `summary`, `why`) within 2000 characters; longer text is cut and marked ` [cut]`.

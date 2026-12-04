@@ -17,6 +17,7 @@
     "{model}"
   ],
   "models": {
+    "gemini-4-neon-xhigh": "gemini",
     "gemini-4-neon-high": "gemini",
     "gemini-4-neon-medium": "gemini",
     "gemini-4-carbon-high": "gemini",
@@ -33,18 +34,33 @@
   "review_argv": [
     "--print",
     "{prompt}",
-    "--mode",
-    "plan",
     "--sandbox",
+    "--disable-slash-commands",
+    "--settings",
+    "{\"agentMode\":\"\",\"enableTerminalSandbox\":true,\"toolPermission\":\"request-review\",\"allowNonWorkspaceAccess\":false,\"permissions\":{\"allow\":[],\"ask\":[],\"deny\":[\"read_url(*)\",\"execute_url(*)\",\"download_url(*)\",\"mcp(*)\",\"unsandboxed(*)\",\"command(*)\",\"write_file(*)\"]}}",
     "--output-format",
     "json",
     "--model",
     "{model}"
   ],
-  "review_model": "gemini-4-hydrogen-high",
+  "review_model": "gemini-4-neon-xhigh",
+  "effort_in_model_name": true,
   "review_model_resolution": {
     "method": "pin"
   },
   "headless_output": "agy-json",
-  "review_output": "agy-json"
+  "review_output": "agy-json",
+  "review_run_argv": [
+    "--print",
+    "{prompt}",
+    "--sandbox",
+    "--disable-slash-commands",
+    "--settings",
+    "{\"agentMode\":\"accept-edits\",\"enableTerminalSandbox\":true,\"toolPermission\":\"proceed-in-sandbox\",\"allowNonWorkspaceAccess\":false,\"permissions\":{\"allow\":[],\"ask\":[],\"deny\":[\"read_url(*)\",\"execute_url(*)\",\"download_url(*)\",\"mcp(*)\",\"unsandboxed(*)\"]}}",
+    "--output-format",
+    "json",
+    "--model",
+    "{model}"
+  ],
+  "review_run_output": "agy-json"
 }

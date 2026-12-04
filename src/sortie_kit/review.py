@@ -7,7 +7,7 @@ import re
 from string import Template
 from typing import Any
 
-from .mask import mask_line
+from .mask import CUT, mask_line
 from .models import REVIEW_SCHEMA, Refused, format_duration, validate_test_cmd
 
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
@@ -111,8 +111,8 @@ def render_review_prompt(
         )
     else:
         mode_rules = (
-            "- Read-only review: do not edit, create, or delete files, and do not run project code or tests. "
-            "Record `runs` as an empty list `[]` (or explain any unrun verification under `not_examined`)."
+            "- Read-only review: do not edit, create, or delete files, do not run project code or tests, "
+            "and do not use the network. Record `runs` as an empty list `[]` (or explain any unrun verification under `not_examined`)."
         )
         verify_step = "Inspect the patch, source, and tests carefully by reading `change.patch` and `candidate/`."
         unverified_rule = ""
@@ -156,13 +156,15 @@ def render_reviewer_cli_prompt(stage_dir: str, *, executable: bool) -> str:
     if executable:
         return (
             f"Conduct an independent code review for the local developer. Read REVIEW.md in {stage_dir} "
-            "and follow it. `candidate/` is a disposable scratch copy where you should run tests and "
+            "and follow it directly; do not load external skills, slash commands, or files outside "
+            "this directory. `candidate/` is a disposable scratch copy where you should run tests and "
             "targeted checks. Do not touch anything outside this directory. End your response with the "
             "single JSON object between the exact marker lines specified in REVIEW.md."
         )
     return (
         f"Conduct an independent read-only code review for the local developer. Read REVIEW.md in {stage_dir} "
-        "and follow it without modifying files or running code. End your response with the single JSON "
+        "and follow it directly without modifying files or running code; do not load external skills, "
+        "slash commands, or files outside this directory. End your response with the single JSON "
         "object between the exact marker lines specified in REVIEW.md."
     )
 
@@ -206,15 +208,28 @@ def _strict_loads(raw_json: str) -> Any:
         raise Refused(f"invalid JSON between review markers: {exc}") from exc
 
 
-def _req_str(obj: dict[str, Any], key: str, *, max_len: int, allow_empty: bool = False, mask: bool = True) -> str:
+def _mask_cut(val: str, *, max_len: int, field: str, cut: list[str] | None) -> str:
+    full = mask_line(val)
+    if len(full) <= max_len:
+        return full
+    if cut is not None:
+        cut.append(field)
+    return full[: max_len - len(CUT)] + CUT if max_len > len(CUT) else full[:max_len]
+
+
+def _req_str(
+    obj: dict[str, Any], key: str, *, max_len: int, allow_empty: bool = False,
+    cut: list[str] | None = None, field: str = "",
+) -> str:
     val = obj.get(key)
     if not isinstance(val, str):
         raise Refused(f"field {key!r} must be a string")
     if not allow_empty and not val.strip():
         raise Refused(f"field {key!r} cannot be empty")
-    if len(val) > max_len:
-        raise Refused(f"field {key!r} exceeds max length {max_len}")
-    return mask_line(val, max_len=max_len) if mask else val.strip()
+    out = _mask_cut(val, max_len=max_len, field=field or key, cut=cut)
+    if not allow_empty and not out:
+        raise Refused(f"field {key!r} cannot be empty")
+    return out
 
 
 def parse_review(
@@ -238,20 +253,21 @@ def parse_review(
         raise Refused("review target does not match candidate commit")
 
     # Requirements
+    cut: list[str] = []
     reqs_in = obj["requirements"]
     if not isinstance(reqs_in, list) or not 1 <= len(reqs_in) <= MAX_LIST:
         raise Refused("requirements must be a non-empty list (<= 64 items)")
     reqs: list[dict[str, Any]] = []
-    for item in reqs_in:
+    for i, item in enumerate(reqs_in):
         if not isinstance(item, dict) or set(item) != {"asked", "status", "where"}:
             raise Refused("invalid requirement entry")
         status = item["status"]
         if status not in REQ_STATUSES:
             raise Refused(f"invalid requirement status: {status!r}")
         reqs.append({
-            "asked": _req_str(item, "asked", max_len=MAX_SHORT),
+            "asked": _req_str(item, "asked", max_len=MAX_SHORT, cut=cut, field=f"requirements[{i}].asked"),
             "status": status,
-            "where": _req_str(item, "where", max_len=MAX_SHORT, allow_empty=(status == "not_checked")),
+            "where": _req_str(item, "where", max_len=MAX_SHORT, allow_empty=(status == "not_checked"), cut=cut, field=f"requirements[{i}].where"),
         })
 
     # Prior findings
@@ -261,7 +277,7 @@ def parse_review(
         raise Refused("prior must be a list")
     prior_out: list[dict[str, Any]] = []
     seen_prior: set[str] = set()
-    for item in prior_in:
+    for i, item in enumerate(prior_in):
         if not isinstance(item, dict) or set(item) != {"id", "resolved", "reason"}:
             raise Refused("invalid prior entry")
         pid = item["id"]
@@ -273,7 +289,7 @@ def parse_review(
         prior_out.append({
             "id": pid,
             "resolved": item["resolved"],
-            "reason": _req_str(item, "reason", max_len=MAX_LONG),
+            "reason": _req_str(item, "reason", max_len=MAX_LONG, cut=cut, field=f"prior[{i}].reason"),
         })
     if seen_prior != set(prior_expected):
         missing = sorted(set(prior_expected) - seen_prior)
@@ -285,7 +301,7 @@ def parse_review(
         raise Refused("findings must be a list")
     findings_out: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    for item in findings_in:
+    for i, item in enumerate(findings_in):
         keys = {"id", "severity", "location", "claim", "evidence", "recommendation", "requirement"}
         if not isinstance(item, dict) or set(item) != keys:
             raise Refused("invalid finding entry")
@@ -326,10 +342,10 @@ def parse_review(
         seen_ids.add(fid)
         findings_out.append({
             "id": fid, "severity": sev,
-            "location": _req_str(item, "location", max_len=MAX_SHORT),
-            "claim": _req_str(item, "claim", max_len=MAX_LONG),
-            "evidence": _req_str(item, "evidence", max_len=MAX_LONG),
-            "recommendation": _req_str(item, "recommendation", max_len=MAX_LONG),
+            "location": _req_str(item, "location", max_len=MAX_SHORT, cut=cut, field=f"findings[{i}].location"),
+            "claim": _req_str(item, "claim", max_len=MAX_LONG, cut=cut, field=f"findings[{i}].claim"),
+            "evidence": _req_str(item, "evidence", max_len=MAX_LONG, cut=cut, field=f"findings[{i}].evidence"),
+            "recommendation": _req_str(item, "recommendation", max_len=MAX_LONG, cut=cut, field=f"findings[{i}].recommendation"),
             "requirement": req_idx,
         })
 
@@ -338,7 +354,7 @@ def parse_review(
     if not isinstance(runs_in, list) or len(runs_in) > MAX_LIST:
         raise Refused("runs must be a list")
     runs_out: list[dict[str, Any]] = []
-    for item in runs_in:
+    for i, item in enumerate(runs_in):
         if not isinstance(item, dict) or set(item) != {"command", "ran", "exit_code", "summary", "why"}:
             raise Refused("invalid run entry")
         ran = item["ran"]
@@ -350,11 +366,11 @@ def parse_review(
         if exit_code is not None and type(exit_code) is not int:
             raise Refused("run.exit_code must be int or null")
         runs_out.append({
-            "command": _req_str(item, "command", max_len=MAX_SHORT),
+            "command": _req_str(item, "command", max_len=MAX_SHORT, cut=cut, field=f"runs[{i}].command"),
             "ran": ran,
             "exit_code": exit_code,
-            "summary": _req_str(item, "summary", max_len=MAX_LONG, allow_empty=not ran),
-            "why": _req_str(item, "why", max_len=MAX_LONG, allow_empty=ran),
+            "summary": _req_str(item, "summary", max_len=MAX_LONG, allow_empty=not ran, cut=cut, field=f"runs[{i}].summary"),
+            "why": _req_str(item, "why", max_len=MAX_LONG, allow_empty=ran, cut=cut, field=f"runs[{i}].why"),
         })
 
     # Examined / not_examined
@@ -364,10 +380,10 @@ def parse_review(
         raise Refused("examined must be a non-empty list")
     if not isinstance(not_examined, list) or len(not_examined) > MAX_LIST:
         raise Refused("not_examined must be a list")
-    ex_out = [mask_line(x, max_len=MAX_SHORT) for x in examined if isinstance(x, str) and x.strip()]
+    ex_out = [m for i, x in enumerate(examined) if isinstance(x, str) and x.strip() and (m := _mask_cut(x, max_len=MAX_SHORT, field=f"examined[{i}]", cut=cut))]
     if len(ex_out) != len(examined):
         raise Refused("examined entries must be non-empty strings")
-    ne_out = [mask_line(x, max_len=MAX_SHORT) for x in not_examined if isinstance(x, str) and x.strip()]
+    ne_out = [m for i, x in enumerate(not_examined) if isinstance(x, str) and x.strip() and (m := _mask_cut(x, max_len=MAX_SHORT, field=f"not_examined[{i}]", cut=cut))]
     if len(ne_out) != len(not_examined):
         raise Refused("not_examined entries must be non-empty strings")
 
@@ -420,4 +436,5 @@ def parse_review(
         "schema": REVIEW_SCHEMA, "verdict": verdict, "target": target,
         "requirements": reqs, "findings": findings_out, "prior": prior_out,
         "runs": runs_out, "examined": ex_out, "not_examined": ne_out,
+        "truncated_fields": cut,
     }

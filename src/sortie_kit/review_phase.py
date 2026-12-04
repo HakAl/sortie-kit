@@ -66,6 +66,7 @@ def _empty_review(error: str, *, cleanup: bool = True) -> dict[str, Any]:
         "scratch_removed": False, "usage": usage.none_record("not_ended"),
         "error": mask.mask_line(error, max_len=300),
         "requirements": [], "findings": [], "prior": [], "runs": [], "examined": [], "not_examined": [],
+        "truncated_fields": [],
     }
 
 
@@ -120,6 +121,7 @@ def _evaluate_review(
         "runs": parsed["runs"] if parsed else [],
         "examined": parsed["examined"] if parsed else [],
         "not_examined": parsed["not_examined"] if parsed else [],
+        "truncated_fields": parsed["truncated_fields"] if parsed else [],
     }
 
 
