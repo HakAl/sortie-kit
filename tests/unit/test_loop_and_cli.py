@@ -319,6 +319,9 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("codex", admit_buf.getvalue())
         self.assertIn("claude", admit_buf.getvalue())
+        self.assertIn("15m 0s/review", admit_buf.getvalue())
+        self.assertEqual(RunConfig(self.repo, self.direction, self._config().builder, self._config().reviewer).review_limit_seconds, 900)
+        self.assertEqual(cli.build_parser().parse_args(["run", "r", "d", "--builder", "codex"]).review_limit, "15m")
 
         doc_rc = cli.main(["doctor"], which=which)
         self.assertEqual(doc_rc, 0)
@@ -1529,8 +1532,8 @@ class LoopAndCliTests(unittest.TestCase):
         for label, extra_args, exp in (
             ("alias", ["--builder", "codex:gpt-6.1-sol"], ("claude", "opus", "xhigh", "alias")),
             ("pin-codex", ["--builder", "claude"], ("codex", "gpt-6.1-sol", "xhigh", "pin")),
-            ("pin-agy", ["--builder", "claude", "--reviewer", "agy"], ("agy", "gemini-4-neon-xhigh", "xhigh", "pin")),
-            ("pin-agy-ro", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], ("agy", "gemini-4-neon-xhigh", "xhigh", "pin")),
+            ("pin-agy", ["--builder", "claude", "--reviewer", "agy"], ("agy", "gemini-4-neon-high", "high", "pin")),
+            ("pin-agy-ro", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], ("agy", "gemini-4-neon-high", "high", "pin")),
             ("explicit", ["--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5"], ("claude", "claude-sonnet-5-5", "xhigh", "explicit")),
         ):
             buf = io.StringIO()
@@ -1803,7 +1806,7 @@ class LoopAndCliTests(unittest.TestCase):
 
         # 2. Failed agy/codex pins record fixed host error + override_hint + log paths.
         for label, extra_args, err_b in (
-            ("agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-neon-xhigh' was not found\n"),
+            ("agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-neon-high' was not found\n"),
             ("codex", ["--builder", "claude"], b"Error: model not found\n"),
         ):
             out_pin = self.root / f"out-pin-{label}"
@@ -2164,8 +2167,9 @@ class LoopAndCliTests(unittest.TestCase):
             md_rep = (out_p / "report.md").read_text(encoding="utf-8")
             self.assertTrue(rep["accepted"], name)
             self.assertEqual(rep["reviewer"]["mode"], "review-run", name)
-            self.assertEqual(rep["reviewer"]["effort"], "xhigh", name)
-            self.assertIn("effort=`xhigh`", md_rep, name)
+            exp_eff = "high" if name == "agy" else "xhigh"
+            self.assertEqual(rep["reviewer"]["effort"], exp_eff, name)
+            self.assertIn(f"effort=`{exp_eff}`", md_rep, name)
             staged = g_p.staged_calls[-1]
             nonce = staged["review_md_text"].split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
             stage_path = g_p.temps[-1].path

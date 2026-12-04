@@ -12,6 +12,7 @@ REVIEW_SCHEMA = "sortie.review.v1"
 REPORT_SCHEMA = "sortie.report.v1"
 
 MAX_DURATION_SECONDS = 24 * 3600
+DEFAULT_REVIEW_LIMIT = "15m"
 MAX_TEST_CMD_LEN = 500
 _DURATION_PART = re.compile(r"([0-9]+)\s*([hms])", re.IGNORECASE)
 _DURATION_PLAIN = re.compile(r"[0-9]+\Z")
@@ -199,7 +200,7 @@ class RunConfig:
     builder: Seat
     reviewer: Seat
     duration_seconds: int = 1800
-    review_limit_seconds: int = 600
+    review_limit_seconds: int = parse_duration(DEFAULT_REVIEW_LIMIT)
     max_repairs: int = 2
     setup_cmd: str | None = None
     test_cmd: str | None = None

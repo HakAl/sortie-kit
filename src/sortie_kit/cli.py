@@ -9,7 +9,7 @@ import sys
 from typing import Callable
 
 from . import __version__, agents, loop, mask
-from .models import Refused, RunConfig, parse_duration, validate_test_cmd
+from .models import DEFAULT_REVIEW_LIMIT, Refused, RunConfig, parse_duration, validate_test_cmd
 
 
 def _parse_family_overrides(items: list[str]) -> dict[str, str]:
@@ -38,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--builder", required=True, help="Builder seat AGENT[:MODEL] (e.g. codex:gpt-6.1-sol)")
     run_p.add_argument("--reviewer", default=None, help="Reviewer seat AGENT[:MODEL] (auto-picked cross-family if omitted)")
     run_p.add_argument("--duration", default="30m", help="Total wall-clock budget (default: 30m)")
-    run_p.add_argument("--review-limit", default="10m", help="Per-review timeout (default: 10m)")
+    run_p.add_argument("--review-limit", default=DEFAULT_REVIEW_LIMIT, help=f"Per-review timeout (default: {DEFAULT_REVIEW_LIMIT})")
     run_p.add_argument("--max-repairs", type=int, default=2, help="Max repair rounds after initial review (default: 2)")
     run_p.add_argument("--builder-network", action="store_true", help="Enable network access for builder if profile supports it")
     run_p.add_argument("--reviewer-reads", action="store_true", help="Use read-only reviewer instead of sandboxed executable reviewer")

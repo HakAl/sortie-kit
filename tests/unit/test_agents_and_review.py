@@ -65,9 +65,9 @@ class AgentTests(unittest.TestCase):
         except Refused as exc:
             self.fail(f"agy executable reviewer must resolve cleanly: {exc}")
         self.assertFalse(same_agy)
-        self.assertEqual((agy_rev.agent, agy_rev.model, agy_rev.model_resolution, agy_rev.effort, agy_rev.mode), ("agy", "gemini-4-neon-xhigh", "pin", "xhigh", "review-run"))
+        self.assertEqual((agy_rev.agent, agy_rev.model, agy_rev.model_resolution, agy_rev.effort, agy_rev.mode), ("agy", "gemini-4-neon-high", "pin", "high", "review-run"))
         agy_ro, _ = agents.resolve_reviewer("agy", cl_builder, executable_review=False, which=which)
-        self.assertEqual((agy_ro.agent, agy_ro.model, agy_ro.effort, agy_ro.mode), ("agy", "gemini-4-neon-xhigh", "xhigh", "review-read"))
+        self.assertEqual((agy_ro.agent, agy_ro.model, agy_ro.effort, agy_ro.mode), ("agy", "gemini-4-neon-high", "high", "review-read"))
 
         # extract_effort handles --effort, Codex -c/--config model_reasoning_effort, trimming, quotes, last-wins, and -- termination.
         from sortie_kit.models import extract_effort
@@ -165,19 +165,21 @@ class AgentTests(unittest.TestCase):
     def test_executable_reviewer_supports_agy_and_fails_closed_without_review_run_argv(self) -> None:
         which = _fake_which({"codex", "agy"})
         builder = agents.resolve_builder("codex:gpt-6.1-sol", which=which)
-        # Packaged agy supports sandboxed executable and read-only review with gemini-4-neon-xhigh (effort=xhigh).
+        # Packaged agy supports sandboxed executable and read-only review with gemini-4-neon-high (effort=high).
         try:
             reviewer, same = agents.resolve_reviewer("agy", builder, executable_review=True, which=which)
             ro_agy, ro_same = agents.resolve_reviewer("agy", builder, executable_review=False, which=which)
             med_agy, med_same = agents.resolve_reviewer("agy:gemini-4-neon-medium", builder, executable_review=True, which=which)
+            xh_agy, _ = agents.resolve_reviewer("agy:gemini-4-neon-xhigh", builder, executable_review=True, which=which)
         except Refused as exc:
             self.fail(f"packaged agy profile must resolve cleanly: {exc}")
         self.assertFalse(same)
         self.assertFalse(ro_same)
         self.assertFalse(med_same)
-        self.assertEqual((reviewer.mode, reviewer.model, reviewer.effort, reviewer.output_form), ("review-run", "gemini-4-neon-xhigh", "xhigh", "agy-json"))
-        self.assertEqual((ro_agy.mode, ro_agy.model, ro_agy.effort, ro_agy.output_form), ("review-read", "gemini-4-neon-xhigh", "xhigh", "agy-json"))
+        self.assertEqual((reviewer.mode, reviewer.model, reviewer.effort, reviewer.output_form), ("review-run", "gemini-4-neon-high", "high", "agy-json"))
+        self.assertEqual((ro_agy.mode, ro_agy.model, ro_agy.effort, ro_agy.output_form), ("review-read", "gemini-4-neon-high", "high", "agy-json"))
         self.assertEqual((med_agy.mode, med_agy.model, med_agy.effort, med_agy.output_form), ("review-run", "gemini-4-neon-medium", "medium", "agy-json"))
+        self.assertEqual((xh_agy.model, xh_agy.effort), ("gemini-4-neon-xhigh", "xhigh"))
         # effort_in_model_name is opt-in per profile (builder + reviewer), and LocalAdmission prints
         # the agy web-search note for both review-run and review-read agy profiles, never for an agy builder.
         which_all = _fake_which({"claude", "codex", "agy"})
@@ -187,6 +189,8 @@ class AgentTests(unittest.TestCase):
         agy_builder = agents.resolve_builder("agy:gemini-4-neon-high", which=which_all)
         self.assertEqual(agy_builder.effort, "high")
         self.assertIs(agy_builder.effort_in_model_name, True)
+        bare_agy_builder = agents.resolve_builder("agy", which=which_all)
+        self.assertEqual((bare_agy_builder.model, bare_agy_builder.effort), ("gemini-4-neon-xhigh", "xhigh"))
         claude_rev, _ = agents.resolve_reviewer("claude", agy_builder, executable_review=True, which=which_all)
         from sortie_kit.models import LocalAdmission, RunConfig, Seat
         import io
@@ -334,7 +338,8 @@ class AgentTests(unittest.TestCase):
                     self.assertEqual(extract_effort(prof[bform]), "not set", (pname, bform))
             for rform in ("review_argv", "review_run_argv"):
                 self.assertIsNotNone(prof.get(rform), (pname, rform))
-                self.assertEqual(extract_effort(prof[rform], prof["review_model"]), "xhigh", (pname, rform))
+                exp_eff = "high" if pname == "agy" else "xhigh"
+                self.assertEqual(extract_effort(prof[rform], prof["review_model"]), exp_eff, (pname, rform))
         # Model-suffix effort fallback: used only when no CLI flag is set; plain names stay 'not set'.
         self.assertEqual(extract_effort(("--model", "{model}"), "gemini-4-neon-xhigh"), "xhigh")
         self.assertEqual(extract_effort(("--model", "{model}"), "gemini-4-neon-medium"), "medium")

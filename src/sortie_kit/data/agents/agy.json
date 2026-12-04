@@ -30,7 +30,7 @@
     "claude-sonnet-5-5-low": "claude",
     "gpt-oss-120b-medium": "gpt"
   },
-  "default_model": null,
+  "default_model": "gemini-4-neon-xhigh",
   "review_argv": [
     "--print",
     "{prompt}",
@@ -43,7 +43,7 @@
     "--model",
     "{model}"
   ],
-  "review_model": "gemini-4-neon-xhigh",
+  "review_model": "gemini-4-neon-high",
   "effort_in_model_name": true,
   "review_model_resolution": {
     "method": "pin"

@@ -30,7 +30,7 @@ python3 -m venv .venv
   --builder codex:gpt-6.1-sol \
   --reviewer claude:claude-opus-5-5 \
   --duration 30m \
-  --review-limit 10m \
+  --review-limit 15m \
   --max-repairs 2
 ```
 
@@ -47,7 +47,7 @@ Exit codes:
 
 Without `--reviewer`, `sortie run` picks an installed CLI from a different model family than the builder, or the same family if no other is installed and you pass `--allow-same-family`. With a non-Claude builder model (such as `codex` or an `agy` Gemini model), that is Claude when installed. With a Claude builder model, it is `codex` when installed. An `agy` reviewer can search the web, so text from the repository can leave the machine; `agy` is picked automatically only when neither `claude` nor `codex` can review. The Claude default uses the `opus` alias so it follows new Opus versions automatically. Opus is the default because it caught more defects than Sonnet in our measurements, at higher cost. See [docs/measurements.md](docs/measurements.md) for the comparison and its limits.
 
-Pass `--reviewer AGENT:MODEL` to choose your own, for example `--reviewer claude:claude-opus-5-5`. Each report names the reviewer provider, the model asked for, and any model id the CLI reported. `sortie-kit` never switches models on its own. If a launched reviewer cannot be reached or fails without reporting a model id, the run stops and the report points to that round's reviewer logs and shows how to name another model. The `codex` and `agy` defaults are fixed model ids that can go out of date, so pass `--reviewer` if one is unavailable to you.
+Pass `--reviewer AGENT:MODEL` to choose your own, for example `--reviewer claude:claude-opus-5-5`. By default, Claude and `codex` review at `xhigh` reasoning effort, and `agy` reviews with Neon at `high` (`gemini-4-neon-high`) because at `xhigh` it did not finish inside the review limit on real commits; pass `--reviewer agy:gemini-4-neon-xhigh` with a longer `--review-limit` (such as `--review-limit 20m`) if you want `xhigh` on `agy`. Each report names the reviewer provider, the model asked for, and any model id the CLI reported. `sortie-kit` never switches models on its own. If a launched reviewer cannot be reached or fails without reporting a model id, the run stops and the report points to that round's reviewer logs and shows how to name another model. The `codex` and `agy` defaults are fixed model ids that can go out of date, so pass `--reviewer` if one is unavailable to you.
 
 ### Running your tests in review
 
