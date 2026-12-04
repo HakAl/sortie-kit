@@ -387,6 +387,7 @@ class ReviewContractTests(unittest.TestCase):
         between = prompt.split("===BEGIN-SORTIE-REVIEW-deadbeef===")[1].split("===END-SORTIE-REVIEW-deadbeef===")[0]
         self.assertNotIn("```", between)
         self.assertIn("the verdict is `UNVERIFIED`", prompt)
+        self.assertIn("If no command could be run, or no requirement can be marked `met`", prompt)
         self.assertIn("Record at least one attempt.", prompt)
         self.assertIn("do not commit to the live repository", prompt)
         self.assertIn("Every command runs inside the sandbox; never ask to run one outside it or with elevated permissions.", prompt)
@@ -871,25 +872,111 @@ class ReviewContractTests(unittest.TestCase):
         t_five, b_five, e_five = self._wrap({**base_unv, "runs": five_runs})
         self.assertEqual(len(review.parse_review(t_five, begin_marker=b_five, end_marker=e_five, expected_commit=COMMIT, executable=True)["runs"]), 5)
 
-        # Refused when any command ran (ran=true), including mixed ran=true + ran=false runs.
+        # Refused when no ran=false attempt is recorded, or when a command ran AND a requirement is met.
         t_ran, b_ran, e_ran = self._wrap({
             **base_unv,
             "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "failed", "why": ""}],
         })
         with self.assertRaises(Refused) as ctx_ran:
             review.parse_review(t_ran, begin_marker=b_ran, end_marker=e_ran, expected_commit=COMMIT, executable=True)
-        self.assertIn("ran=true", str(ctx_ran.exception))
+        self.assertIn("at least one attempted run", str(ctx_ran.exception))
 
-        t_mix, b_mix, e_mix = self._wrap({
+        mixed_runs = [
+            {"command": "swift build", "ran": True, "exit_code": 0, "summary": "built", "why": ""},
+            {"command": "swift test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked"},
+        ]
+        t_mix_met, b_mix_met, e_mix_met = self._wrap({
             **base_unv,
-            "runs": [
-                {"command": "swift build", "ran": True, "exit_code": 0, "summary": "built", "why": ""},
-                {"command": "swift test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked"},
-            ],
+            "requirements": [{"asked": "passes tests", "status": "met", "where": "a.py:1"}],
+            "runs": mixed_runs,
         })
         with self.assertRaises(Refused) as ctx_mix:
-            review.parse_review(t_mix, begin_marker=b_mix, end_marker=e_mix, expected_commit=COMMIT, executable=True)
+            review.parse_review(t_mix_met, begin_marker=b_mix_met, end_marker=e_mix_met, expected_commit=COMMIT, executable=True)
         self.assertIn("ran=true", str(ctx_mix.exception))
+
+        # Gate probe cases A to E (mixed ran=true + ran=false and all-blocked runs).
+        # Case A: ACCEPT with mixed runs and blocked requirement marked met -> valid ACCEPT.
+        t_a, b_a, e_a = self._wrap(self._valid_obj(
+            verdict="ACCEPT",
+            requirements=[{"asked": "passes loopback test", "status": "met", "where": "a.py:1"}],
+            runs=mixed_runs,
+        ))
+        self.assertEqual(review.parse_review(t_a, begin_marker=b_a, end_marker=e_a, expected_commit=COMMIT, executable=True)["verdict"], "ACCEPT")
+
+        # Case B: ACCEPT with mixed runs, one met + one not_checked -> valid ACCEPT.
+        t_b, b_b, e_b = self._wrap(self._valid_obj(
+            verdict="ACCEPT",
+            requirements=[
+                {"asked": "unit check", "status": "met", "where": "a.py:1"},
+                {"asked": "loopback check", "status": "not_checked", "where": "blocked"},
+            ],
+            runs=mixed_runs,
+        ))
+        self.assertEqual(review.parse_review(t_b, begin_marker=b_b, end_marker=e_b, expected_commit=COMMIT, executable=True)["verdict"], "ACCEPT")
+
+        # Case C: all requirements not_checked + mixed runs -> valid as UNVERIFIED, refused as ACCEPT and CHANGES.
+        t_c_unv, b_c_unv, e_c_unv = self._wrap({**base_unv, "runs": mixed_runs})
+        self.assertEqual(review.parse_review(t_c_unv, begin_marker=b_c_unv, end_marker=e_c_unv, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
+        for bad_verdict in ("ACCEPT", "CHANGES"):
+            t_c_bad, b_c_bad, e_c_bad = self._wrap({**base_unv, "verdict": bad_verdict, "runs": mixed_runs})
+            with self.assertRaises(Refused):
+                review.parse_review(t_c_bad, begin_marker=b_c_bad, end_marker=e_c_bad, expected_commit=COMMIT, executable=True)
+
+        # Case D: ACCEPT with only ran=false -> refused; Case E: UNVERIFIED with only ran=false -> valid (above, and even with a host-met req).
+        t_e_host, b_e_host, e_e_host = self._wrap({
+            **base_unv,
+            "requirements": [
+                {"asked": "single commit on branch", "status": "met", "where": "evidence/HOST.md"},
+                {"asked": "passes tests", "status": "not_checked", "where": "blocked"},
+            ],
+        })
+        self.assertEqual(review.parse_review(t_e_host, begin_marker=b_e_host, end_marker=e_e_host, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
+        t_d, b_d, e_d = self._wrap({
+            **base_unv, "verdict": "ACCEPT",
+            "requirements": [{"asked": "passes tests", "status": "met", "where": "a.py:1"}],
+        })
+        with self.assertRaises(Refused) as ctx_d:
+            review.parse_review(t_d, begin_marker=b_d, end_marker=e_d, expected_commit=COMMIT, executable=True)
+        self.assertIn("ran=true, exit_code=0", str(ctx_d.exception))
+
+        # Failing ran=true (exit 1) + ran=false, all not_checked, no findings -> valid UNVERIFIED, refused ACCEPT/CHANGES.
+        failing_mixed = [
+            {"command": "pytest", "ran": True, "exit_code": 1, "summary": "failed", "why": ""},
+            {"command": "net_test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked"},
+        ]
+        t_m2, b_m2, e_m2 = self._wrap({**base_unv, "runs": failing_mixed})
+        self.assertEqual(review.parse_review(t_m2, begin_marker=b_m2, end_marker=e_m2, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
+        for bad_verdict in ("ACCEPT", "CHANGES"):
+            t_m2b, b_m2b, e_m2b = self._wrap({**base_unv, "verdict": bad_verdict, "runs": failing_mixed})
+            with self.assertRaises(Refused):
+                review.parse_review(t_m2b, begin_marker=b_m2b, end_marker=e_m2b, expected_commit=COMMIT, executable=True)
+
+        # Host-evidence met + not_checked with mixed runs: exit 0 -> refused UNVERIFIED, valid ACCEPT (with not_checked); exit 1 -> refused all 3.
+        host_reqs = [
+            {"asked": "single commit on branch", "status": "met", "where": "evidence/HOST.md"},
+            {"asked": "passes tests", "status": "not_checked", "where": "blocked"},
+        ]
+        t_m1u, b_m1u, e_m1u = self._wrap({**base_unv, "requirements": host_reqs, "runs": mixed_runs})
+        with self.assertRaises(Refused):
+            review.parse_review(t_m1u, begin_marker=b_m1u, end_marker=e_m1u, expected_commit=COMMIT, executable=True)
+        t_m1a, b_m1a, e_m1a = self._wrap({**base_unv, "verdict": "ACCEPT", "requirements": host_reqs, "runs": mixed_runs})
+        parsed_m1a = review.parse_review(t_m1a, begin_marker=b_m1a, end_marker=e_m1a, expected_commit=COMMIT, executable=True)
+        self.assertEqual(parsed_m1a["verdict"], "ACCEPT")
+        self.assertEqual([r["status"] for r in parsed_m1a["requirements"]], ["met", "not_checked"])
+        for v in ("ACCEPT", "CHANGES", "UNVERIFIED"):
+            t_m1f, b_m1f, e_m1f = self._wrap({**base_unv, "verdict": v, "requirements": host_reqs, "runs": failing_mixed})
+            with self.assertRaises(Refused):
+                review.parse_review(t_m1f, begin_marker=b_m1f, end_marker=e_m1f, expected_commit=COMMIT, executable=True)
+
+        # Disclosed-only requirements with mixed runs (exit 0 or exit 1) -> valid UNVERIFIED, refused ACCEPT and CHANGES.
+        disc_reqs = [{"asked": "known limitation", "status": "disclosed", "where": "a.py:1"}]
+        for runs_case in (mixed_runs, failing_mixed):
+            t_du, b_du, e_du = self._wrap({**base_unv, "requirements": disc_reqs, "runs": runs_case})
+            self.assertEqual(review.parse_review(t_du, begin_marker=b_du, end_marker=e_du, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
+            for bad_verdict in ("ACCEPT", "CHANGES"):
+                t_db, b_db, e_db = self._wrap({**base_unv, "verdict": bad_verdict, "requirements": disc_reqs, "runs": runs_case})
+                with self.assertRaises(Refused):
+                    review.parse_review(t_db, begin_marker=b_db, end_marker=e_db, expected_commit=COMMIT, executable=True)
 
         # Refused when a major finding stands.
         major = {

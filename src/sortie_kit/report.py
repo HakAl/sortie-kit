@@ -168,6 +168,19 @@ def _accepting_caveats(report: dict[str, Any]) -> tuple[int, int, list[dict[str,
     return nc, disc, items
 
 
+def _unrun_entries(runs: Any) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    seen_why: set[str] = set()
+    for run in runs if isinstance(runs, list) else []:
+        if isinstance(run, dict) and not run.get("ran"):
+            why = mask_line(str(run.get("why") or ""), max_len=2000)
+            if why and why not in seen_why:
+                seen_why.add(why)
+                cmd = mask_line(str(run.get("command") or ""), max_len=120)
+                entries.append((cmd, why))
+    return entries
+
+
 def final_review_summary(
     rounds: list[dict[str, Any]], *, accepted: bool, final_commit: str | None = None
 ) -> dict[str, Any] | None:
@@ -217,15 +230,7 @@ def final_review_summary(
             "unmet_requirements": unmet_requirements,
         }
         if rev.get("verdict") == "UNVERIFIED":
-            unrun_reasons: list[str] = []
-            seen_why: set[str] = set()
-            for run in rev.get("runs") or []:
-                if isinstance(run, dict) and not run.get("ran"):
-                    why = mask_line(str(run.get("why") or ""), max_len=2000)
-                    if why and why not in seen_why:
-                        seen_why.add(why)
-                        unrun_reasons.append(why)
-            summary["unrun_reasons"] = unrun_reasons
+            summary["unrun_reasons"] = [why for _, why in _unrun_entries(rev.get("runs"))]
         return summary
     return None
 
@@ -258,7 +263,7 @@ def render_report_md(report: dict[str, Any]) -> str:
     if report["accepted"]:
         outcome = f"ACCEPTED ({', '.join(caveats)})" if caveats else "ACCEPTED"
     elif summary and summary.get("verdict") == "UNVERIFIED" and report.get("stop_reason") == "review_unverified":
-        outcome = "NOT ACCEPTED (unverified: the reviewer could run nothing)"
+        outcome = "NOT ACCEPTED (unverified: commands the review needed could not run)"
     else:
         rem = []
         if summary:
@@ -351,13 +356,18 @@ def render_report_md(report: dict[str, Any]) -> str:
         if rnd.get("builder_error_tail"):
             lines.append(f"- Builder tail: `{rnd['builder_error_tail'][-1]}`")
         if rev:
+            runs = rev.get("runs") if isinstance(rev.get("runs"), list) else []
+            not_run_n = sum(1 for r in runs if isinstance(r, dict) and not r.get("ran"))
+            runs_part = f"runs={len(runs)} ({not_run_n} not run)" if not_run_n else f"runs={len(runs)}"
             r_obs = round_observed_models(rev.get("usage"))
             obs_part = f" observed_model=`{', '.join(r_obs)}`" if r_obs else ""
             lines.append(
                 f"- Review: valid={rev.get('valid')} verdict={rev.get('verdict')} "
                 f"elapsed={format_duration(rev.get('elapsed_seconds') or 0.0)} "
-                f"runs={len(rev.get('runs') or [])}{obs_part}"
+                f"{runs_part}{obs_part}"
             )
+            for cmd, why in _unrun_entries(runs):
+                lines.append(f"- Not run: {_md_code(cmd) if cmd else '(command omitted)'}: {why}")
             if rev.get("error"):
                 lines.append(f"- Review error: `{rev['error']}`")
             if rev.get("scratch_remove_error"):

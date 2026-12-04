@@ -109,9 +109,10 @@ def render_review_prompt(
             "to verify whether the change works. Record each command you ran (or could not run) under `runs`."
         )
         unverified_rule = (
-            "\n- If no command could be run and you found no blocker or major by reading, "
+            "\n- If no command could be run, or no requirement can be marked `met` because the "
+            "commands needed to check them could not run, and you found no blocker or major by reading, "
             "the verdict is `UNVERIFIED`: no findings are required, requirements you could "
-            "not exercise are `not_checked`, and `runs` records each attempt with `ran: false` and `why`. "
+            "not exercise are `not_checked`, and `runs` records each blocked attempt with `ran: false` and `why`. "
             "Record at least one attempt."
         )
     else:
@@ -397,6 +398,7 @@ def parse_review(
     unmet_indices = [i for i, r in enumerate(reqs, 1) if r["status"] == "not_met"]
     met_reqs = [r for r in reqs if r["status"] == "met"]
     ran_commands = [r for r in runs_out if r["ran"]]
+    unrun_commands = [r for r in runs_out if not r["ran"]]
     passing_runs = [r for r in ran_commands if r["exit_code"] == 0]
     unresolved_blocking_prior = [
         p for p in prior_out
@@ -426,10 +428,10 @@ def parse_review(
     elif verdict == "UNVERIFIED":
         if not executable:
             raise Refused("UNVERIFIED is only valid in executable review")
-        if not runs_out:
+        if not unrun_commands:
             raise Refused("UNVERIFIED requires at least one attempted run recorded with ran=false and why")
-        if ran_commands:
-            raise Refused("UNVERIFIED is invalid when at least one command ran (ran=true)")
+        if ran_commands and met_reqs:
+            raise Refused("UNVERIFIED is invalid when a command ran (ran=true) and a requirement is met")
         if blocking_new:
             raise Refused("UNVERIFIED is invalid when blocker/major findings stand")
         if unmet_indices:

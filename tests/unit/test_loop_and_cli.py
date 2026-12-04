@@ -941,18 +941,23 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertNotIn("A1b2C3d4E5f6G7h8J9k0", summary["unrun_reasons"][1])
 
         md = (out_unv / "report.md").read_text(encoding="utf-8")
-        self.assertIn("# sortie-kit Report: NOT ACCEPTED (unverified: the reviewer could run nothing)\n", md)
-        self.assertEqual(md.count("sandbox blocked swiftpm cache"), 1)
-        self.assertEqual(md.count("missing SDK"), 1)
+        self.assertIn("# sortie-kit Report: NOT ACCEPTED (unverified: commands the review needed could not run)\n", md)
+        summary_sec, round_sec = md.split("## Round 0", 1)
+        self.assertEqual(summary_sec.count("sandbox blocked swiftpm cache"), 1)
+        self.assertEqual(summary_sec.count("missing SDK"), 1)
+        self.assertIn("runs=3 (3 not run)", round_sec)
+        self.assertEqual(round_sec.count("sandbox blocked swiftpm cache"), 1)
+        self.assertEqual(round_sec.count("missing SDK"), 1)
+        self.assertIn("- Not run: `swift test`: sandbox blocked swiftpm cache", round_sec)
         self.assertNotIn("A1b2C3d4E5f6G7h8J9k0", md)
 
         # Valid UNVERIFIED followed by cleanup failure keeps plain NOT ACCEPTED headline while still listing unrun reasons.
         from sortie_kit import report as report_mod
         cleanup_fail_md = report_mod.render_report_md(dict(rep, stop_reason="scratch_cleanup_failed"))
         self.assertIn("# sortie-kit Report: NOT ACCEPTED\n", cleanup_fail_md)
-        self.assertNotIn("unverified: the reviewer could run nothing", cleanup_fail_md)
+        self.assertNotIn("unverified: commands the review needed could not run", cleanup_fail_md)
         self.assertIn("Final Review Summary (Round 0: UNVERIFIED)", cleanup_fail_md)
-        self.assertEqual(cleanup_fail_md.count("sandbox blocked swiftpm cache"), 1)
+        self.assertEqual(cleanup_fail_md.split("## Round 0", 1)[0].count("sandbox blocked swiftpm cache"), 1)
 
         # Repair-round UNVERIFIED (prior F1 resolved, nothing run) stops with review_unverified and no next builder prompt.
         clock2 = FakeClock()
@@ -997,9 +1002,61 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertEqual(rep2["final_review_summary"]["resolved_prior"], ["F1"])
         self.assertEqual(rep2["final_review_summary"]["unrun_reasons"], ["sandbox blocked runner"])
         md2 = (out_r1 / "report.md").read_text(encoding="utf-8")
-        self.assertIn("# sortie-kit Report: NOT ACCEPTED (unverified: the reviewer could run nothing)\n", md2)
+        self.assertIn("# sortie-kit Report: NOT ACCEPTED (unverified: commands the review needed could not run)\n", md2)
         self.assertIn("Resolved prior findings in final round: `F1`", md2)
         self.assertIn("sandbox blocked runner", md2)
+
+    def test_report_renders_unrun_counts_and_lines_for_accept_and_changes(self) -> None:
+        from sortie_kit import report as report_mod
+
+        def _make_rep(verdict: str, runs: list[dict[str, object]], *, accepted: bool) -> dict[str, object]:
+            return {
+                "run_id": "run-unrun", "repo": "/repo", "base_head": BASE, "final_commit": C1,
+                "accepted": accepted, "stop_reason": "accepted_round_0" if accepted else "max_repairs_exhausted",
+                "rounds_completed": 1, "repair_rounds": 0,
+                "total_elapsed_seconds": 12.0, "total_builder_seconds": 5.0, "total_review_seconds": 7.0,
+                "builder": {"agent": "codex", "model": "gpt-6.1-sol", "family": "gpt"},
+                "reviewer": {"agent": "agy", "provider": "agy", "model": "gemini-4-neon-high", "family": "gemini", "mode": "review-run"},
+                "rounds": [{
+                    "round": 0, "commit": C1, "builder_exit": 0, "builder_timed_out": False,
+                    "builder_seconds": 5.0, "dirty_paths": [],
+                    "review": {
+                        "valid": True, "verdict": verdict, "elapsed_seconds": 7.0,
+                        "runs": runs, "requirements": [], "findings": [], "prior": [],
+                    },
+                }],
+            }
+
+        # No unrun runs -> plain runs=1 and no Not run line.
+        plain_md = report_mod.render_report_md(_make_rep(
+            "ACCEPT", [{"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}], accepted=True,
+        ))
+        self.assertIn("runs=1\n", plain_md)
+        self.assertNotIn("not run", plain_md)
+        self.assertNotIn("- Not run:", plain_md)
+
+        # ACCEPT with 5 runs (3 not run, 2 distinct reasons), long command + secret masked and shortened.
+        long_cmd = "mvn test -Dtoken=A1b2C3d4E5f6G7h8J9k0 " + ("-Darg=val " * 15)
+        accept_md = report_mod.render_report_md(_make_rep("ACCEPT", [
+            {"command": "mvn test", "ran": False, "exit_code": None, "summary": "", "why": "JDK home outside sandbox"},
+            {"command": "mvn verify", "ran": False, "exit_code": None, "summary": "", "why": "JDK home outside sandbox"},
+            {"command": long_cmd, "ran": False, "exit_code": None, "summary": "", "why": "loopback socket denied Authorization: Bearer A1b2C3d4E5f6G7h8J9k0"},
+            {"command": "JAVA_HOME=tmp/jdk mvn test", "ran": True, "exit_code": 0, "summary": "ok", "why": ""},
+            {"command": "python3 -m py_compile a.py", "ran": True, "exit_code": 0, "summary": "ok", "why": ""},
+        ], accepted=True))
+        self.assertIn("runs=5 (3 not run)", accept_md)
+        self.assertEqual(accept_md.count("- Not run:"), 2)
+        self.assertIn("- Not run: `mvn test`: JDK home outside sandbox", accept_md)
+        self.assertIn("[cut]`: loopback socket denied", accept_md)
+        self.assertNotIn("A1b2C3d4E5f6G7h8J9k0", accept_md)
+
+        # CHANGES with 2 runs (1 not run) also renders count and Not run line.
+        changes_md = report_mod.render_report_md(_make_rep("CHANGES", [
+            {"command": "pytest tests/unit", "ran": True, "exit_code": 1, "summary": "1 failed", "why": ""},
+            {"command": "pytest tests/net.py", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked loopback"},
+        ], accepted=False))
+        self.assertIn("runs=2 (1 not run)", changes_md)
+        self.assertIn("- Not run: `pytest tests/net.py`: sandbox blocked loopback", changes_md)
 
     def test_host_md_branch_commits_masking_cap_and_unavailable(self) -> None:
         from sortie_kit import git_ops, review_phase
