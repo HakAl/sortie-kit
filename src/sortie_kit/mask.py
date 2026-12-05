@@ -56,6 +56,7 @@ KNOWN = re.compile(
     r"(?<![A-Za-z0-9])(?:sk-|sk_|ghp_|gho_|github_pat_|xox|AKIA|AIza|eyJ)[A-Za-z0-9_.=+/-]{8,}"
 )
 RUN = re.compile(r"[A-Za-z0-9+=_-]{32,}")
+DANGLE_TAIL = re.compile(r"(?:[\"']\s*)?\\?\s*\Z")
 
 
 def _closes(line: str, begin: int, quote: str, depth: int) -> int:
@@ -72,9 +73,20 @@ def _closes(line: str, begin: int, quote: str, depth: int) -> int:
         at += 1
 
 
-def _after(line: str, head: re.Pattern[str], scheme: bool, rest: re.Pattern[str]) -> str:
+def _is_dangle_rest(text: str, pos: int, scheme: bool) -> bool:
+    if DANGLE_TAIL.match(text, pos) is not None:
+        return True
+    if not scheme:
+        return False
+    padded = text[pos:] + " "
+    m = SCHEME.match(padded)
+    return bool(m and m.end() > 0 and DANGLE_TAIL.match(padded, m.end()))
+
+
+def _after(line: str, head: re.Pattern[str], scheme: bool, rest: re.Pattern[str]) -> tuple[str, bool]:
     out: list[str] = []
     at = 0
+    dangles = False
     while True:
         found = head.search(line, at)
         if found is None:
@@ -83,6 +95,7 @@ def _after(line: str, head: re.Pattern[str], scheme: bool, rest: re.Pattern[str]
         opened = OPEN.match(line, begin)
         if opened is not None:
             begin = opened.end()
+        pos0 = begin
         if scheme:
             begin = SCHEME.match(line, begin).end()  # type: ignore[union-attr]
         if opened is not None:
@@ -90,14 +103,16 @@ def _after(line: str, head: re.Pattern[str], scheme: bool, rest: re.Pattern[str]
         else:
             value = rest.match(line, begin)
             if value is None:
+                dangles = dangles or _is_dangle_rest(line, pos0, scheme)
                 out.append(line[at:found.end()])
                 at = found.end()
                 continue
             end = value.end()
+        dangles = dangles or (end == len(line) and _is_dangle_rest(line, pos0, scheme))
         out.append(line[at:begin] + MARK)
         at = end
     out.append(line[at:])
-    return "".join(out)
+    return "".join(out), dangles
 
 
 def _wordlike(run: str) -> bool:
@@ -107,16 +122,17 @@ def _wordlike(run: str) -> bool:
     )
 
 
-def _masked(line: str) -> str:
-    line = _after(line, AUTHORIZATION, True, EVERYTHING)
-    line = _after(line, COOKIE, False, EVERYTHING)
+def _masked(line: str) -> tuple[str, bool]:
+    line, d1 = _after(line, AUTHORIZATION, True, EVERYTHING)
+    line, d2 = _after(line, COOKIE, False, EVERYTHING)
     line = BEARER.sub(r"\1" + MARK, line)
-    line = _after(line, ASSIGNED, False, WORD)
-    line = _after(line, FLAG_SECRET, False, FLAG_VALUE)
+    line, d3 = _after(line, ASSIGNED, False, WORD)
+    line, d4 = _after(line, FLAG_SECRET, False, FLAG_VALUE)
+    d5 = any(m.end() == len(line) + 1 for m in FLAG_SECRET.finditer(line + " "))
     line = URL.sub("://" + MARK + "@", line)
     line = KNOWN.sub(MARK, line)
     line = RUN.sub(lambda m: m.group() if _wordlike(m.group()) else MARK, line)
-    return re.sub(MARK + r"(?:\s*" + MARK + r")*", LEFT_OUT, line)
+    return re.sub(MARK + r"(?:\s*" + MARK + r")*", LEFT_OUT, line), (d1 or d2 or d3 or d4 or d5)
 
 
 def _placed(line: str) -> str:
@@ -130,26 +146,29 @@ def _marked(text: str) -> str:
     return UNSEEN.sub(GAP, CONTROL.sub(PARTED, text).replace(NO_TEXT, PARTED))
 
 
-def _read_line(line: str, work: int = 0) -> tuple[str, int]:
+def _read_line(line: str, work: int = 0) -> tuple[str, int, bool]:
     kinds = PLACE.findall(line)
     if not kinds:
-        return _masked(line), 0
+        out, dangles = _masked(line)
+        return out, 0, dangles
     cost = len(line) << min(len(kinds), PARTS)
     if len(kinds) > PARTS or work + cost > WORK:
-        return LEFT_OUT, 0
+        return LEFT_OUT, 0, True
     parts = PLACE.split(line)
     shown = tuple("" if kind == PARTED else " " for kind in kinds)
     seen: set[str] = set()
     chosen = LEFT_OUT
+    dangles = False
     for gaps in itertools.product(("", " "), repeat=len(kinds)):
         joined = parts[0] + "".join(gap + part for gap, part in zip(gaps, parts[1:]))
-        reading = _masked(joined)
+        reading, d = _masked(joined)
+        dangles = dangles or d
         seen.add("".join(reading.split()))
         if gaps == shown:
             chosen = reading
         if len(seen) > 1:
-            return LEFT_OUT, cost
-    return chosen, cost
+            return LEFT_OUT, cost, True
+    return chosen, cost, dangles
 
 
 def mask_line(text: str | None, *, max_len: int | None = None) -> str:
@@ -159,7 +178,7 @@ def mask_line(text: str | None, *, max_len: int | None = None) -> str:
     """
     if not isinstance(text, str) or not text:
         return ""
-    cleaned, _ = _read_line(_placed(_marked(text)))
+    cleaned, _, _ = _read_line(_placed(_marked(text)))
     if max_len is not None and len(cleaned) > max_len:
         if max_len <= len(CUT):
             return cleaned[:max_len]
@@ -189,14 +208,20 @@ def mask_lines(
     if drop_first:
         lines = lines[1:]
     placed = [line for line in map(_placed, lines) if line]
-    if max_lines is not None:
+    if not placed:
+        return []
+    hide_next = drop_first
+    if max_lines is not None and len(placed) > max_lines:
+        prev = placed[-max_lines - 1]
+        hide_next = len(prev) > WORK or _read_line(prev, 0)[2]
         placed = placed[-max_lines:]
     cleaned: list[str] = []
     work = 0
     for line in placed:
-        masked_text, cost = _read_line(line, work)
+        masked_text, cost, next_dangles = _read_line(line, work)
         work += cost
-        cleaned.append(masked_text)
+        cleaned.append(LEFT_OUT if hide_next else masked_text)
+        hide_next = next_dangles
     limit = max(0, max_line)
     out = [
         line if len(line) <= limit else (line[: limit - len(CUT)] + CUT if limit > len(CUT) else line[:limit])

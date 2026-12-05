@@ -1143,6 +1143,7 @@ class LoopAndCliTests(unittest.TestCase):
             ("VT", "\x0b"),
             ("FF", "\x0c"),
             ("OSC_CRLF", "\x1b]0;\r\n\x07"),
+            ("CRLF", "\r\n"),
         ):
             with self.subTest(sep=label):
                 got = loop._readable_builder_tail("codex-jsonl", res, usage.Unwrapped(f"api_key={sep}hunter2secret", {}, None, None))
@@ -1185,13 +1186,16 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertEqual(len(lines[7]), 500)
         self.assertTrue(lines[7].endswith(mask.CUT))
         self.assertGreater(sum(len(ln) for ln in lines), mask.DEFAULT_TOTAL_LEN)
-        self.assertEqual(review_phase._mask_multiline("drop_me\nkeep_me", limit=10), "keep_me")
+        self.assertEqual(review_phase._mask_multiline("drop_me\nfirst_shown\nkeep_me", limit=24), f"{mask.LEFT_OUT}\nkeep_me")
 
         # Cutoff landing inside an OSC sequence with embedded CR/LF must not leak after the split.
         osc_across_cut = "a" * 30 + "api_key=\x1b]0;" + "x" * 20 + "\r\nhunter2secret\x07\nsafe tail"
         got_cut = review_phase._mask_multiline(osc_across_cut, limit=40)
         self.assertNotIn("hunter2secret", got_cut)
-        self.assertEqual(got_cut, "safe tail")
+        self.assertEqual(got_cut, mask.LEFT_OUT)
+        osc_valued = "a" * 30 + "api_key=ok\x1b]0;" + "x" * 20 + "\r\nhunter2secret\x07\nsafe tail\nsecond line"
+        self.assertEqual(review_phase._mask_multiline(osc_valued, limit=52), f"{mask.LEFT_OUT}\nsecond line")
+        self.assertEqual(review_phase._mask_multiline("api_key=\nabc", limit=10), mask.LEFT_OUT)
 
     def test_host_md_branch_commits_masking_cap_and_unavailable(self) -> None:
         from sortie_kit import git_ops, review_phase

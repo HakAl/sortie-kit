@@ -34,6 +34,9 @@ class MaskTests(unittest.TestCase):
             ("tool --api-key 'my secret val' --verbose", f"tool --api-key '{LEFT}' --verbose"),
             ("cli --auth-token tok123456789 --json", f"cli --auth-token {LEFT} --json"),
             ("app --client-secret=topsecret123", f"app --client-secret={LEFT}"),
+            ('"--password "foo --token "hunter2secret', f'"--password "foo --token "{LEFT}'),
+            ("args: '--password 'x --api-key 'hunter2secret'", f"args: '--password 'x --api-key '{LEFT}'"),
+            ("foo--password visible", "foo--password visible"),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -49,18 +52,100 @@ class MaskTests(unittest.TestCase):
         long_secret = "prefix " + "x" * 180 + " password=" + MIXED + " end"
         got = mask.mask_line(long_secret, max_len=210)
         self.assertNotIn(MIXED, got)
+        # When drop_first triggers at >= TAIL bytes, the dropped prefix is unknown so the first shown line is hidden.
         raw = b"api_key=" + (MIXED * 500).encode() + b"\nreal error\n"
-        self.assertEqual(mask.mask_tail(raw), ["real error"])
+        self.assertEqual(mask.mask_tail(raw), [LEFT])
+        self.assertEqual(mask.mask_tail(raw + b"second line\n"), [LEFT, "second line"])
         self.assertEqual(mask.mask_lines("a\nb", max_lines=0), [])
         eight = [f"line {i}" for i in range(8)]
         self.assertEqual(mask.mask_lines("\n".join(eight), max_lines=None), eight)
         self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=7), ["abc", "def"])
-        self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=6), ["def"])
+        self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=6), [LEFT])
         self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=0), [])
         self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=-2), [])
         self.assertEqual(mask.mask_lines("abcdefghij", max_line=-2), [""])
         self.assertEqual(mask.mask_lines("abcdefghij", max_line=0), [""])
         self.assertEqual(mask.mask_lines("abcdefghij", max_line=6), ["abcdef"])
+
+    def test_mask_lines_hides_value_on_next_line_after_bare_secret_head(self) -> None:
+        hide_cases = (
+            ("crlf_assigned", "api_key=\r\nhunter2secret", "hunter2secret"),
+            ("blank_line_indented", "password:\n\n  hunter2", "hunter2"),
+            ("authorization_header", "Authorization:\nabc", "abc"),
+            ("authorization_bearer", "Authorization: Bearer\nabc", "abc"),
+            ("authorization_bearer_quote", 'Authorization: Bearer "\nabc', "abc"),
+            ("cookie_header", "Set-Cookie:\nabc", "abc"),
+            ("flag_backslash", "--token \\\nabc123", "abc123"),
+            ("flag_bare", "--token\nabc123", "abc123"),
+            ("opening_quote", 'api_key="\nhunter2', "hunter2"),
+            ("ansi_after_sep", "api_key=\x1b[31m\nhunter2secret", "hunter2secret"),
+            ("unseen_after_sep", "api_key=\u034f\nhunter2secret", "hunter2secret"),
+            ("ansi_inside_name", "pass\x1b[0mword=\nhunter2secret", "hunter2secret"),
+            ("over_parts_mixed", "x\x1b[0m" * 9 + "foo\x1b[0m--pass\x1b[0mword\nabc123", "abc123"),
+        )
+        for label, raw, secret in hide_cases:
+            with self.subTest(case=label):
+                got = mask.mask_lines(raw)
+                joined = "\n".join(got)
+                self.assertNotIn(secret, joined)
+                self.assertEqual(got[-1], LEFT)
+
+        # Consecutive bare heads chain; ordinary and already-valued lines are unchanged.
+        self.assertEqual(mask.mask_lines("api_key=\nhunter2\nnormal line"), ["api_key=", LEFT, "normal line"])
+        self.assertEqual(
+            mask.mask_lines("api_key=\npassword=\ntoken=\nabc"),
+            ["api_key=", LEFT, LEFT, LEFT],
+        )
+        self.assertEqual(mask.mask_lines("api_key=abc\nnext line"), [f"api_key={LEFT}", "next line"])
+        self.assertEqual(mask.mask_lines('api_key=""\nnext line'), [f'api_key="{LEFT}"', "next line"])
+        self.assertEqual(mask.mask_lines('password="token="\nnext line'), [f'password="{LEFT}"', "next line"])
+        self.assertEqual(mask.mask_lines("Authorization: Bearer token\nnext line"), [f"Authorization: Bearer {LEFT}", "next line"])
+        self.assertEqual(mask.mask_lines("api_key=\\\\\nnext line"), [f"api_key={LEFT}", "next line"])
+        self.assertEqual(mask.mask_lines("the key is\nhere"), ["the key is", "here"])
+        self.assertEqual(mask.mask_line("api_key="), "api_key=")
+        # Diverged control reading fails closed to dangling on the following line.
+        self.assertEqual(mask.mask_lines("key s" + "k-ab\x1b[31m1234567890 failed\nnext line"), [LEFT, LEFT])
+
+        # Preceding bare head across max_lines / tail_chars / mask_tail boundaries still hides the first kept line.
+        self.assertEqual(
+            mask.mask_lines("api_key=\nhunter2\nok1\nok2\nok3", max_lines=4),
+            [LEFT, "ok1", "ok2", "ok3"],
+        )
+        self.assertEqual(
+            mask.mask_lines("api_key=\npassword=\ntoken=\nabc", max_lines=2),
+            [LEFT, LEFT],
+        )
+        self.assertEqual(mask.mask_lines("api_key=\nhunter2secret", max_total=12), [LEFT])
+        self.assertEqual(mask.mask_lines("api_key=\nabc", tail_chars=10), [LEFT])
+
+        # Also applies through mask_tail, and every drop_first (>= TAIL) hides the first shown line across cuts.
+        tail = mask.mask_tail(b"api_key=\r\nhunter2secret\n")
+        self.assertNotIn("hunter2secret", "\n".join(tail))
+        self.assertEqual(tail, ["api_key=", LEFT])
+        cut_tail = mask.mask_tail(b"x" * mask.TAIL + b"api_key=\nhunter2secret\n")
+        self.assertEqual(cut_tail, [LEFT])
+        for label, tail_piece, extra_prefix in (
+            ("cr_lf_split", b"\nhunter2secret\n", b"api_key=\r"),
+            ("blank_line", b"   \nhunter2secret\n", b"api_key=\n"),
+            ("mid_flag", b"ken\nhunter2secret\n", b"--to"),
+        ):
+            filler = b"ok\n" * 2
+            pad_tail = b"z" * (mask.TAIL - len(tail_piece) - len(filler))
+            exact_tail = tail_piece + filler + pad_tail
+            self.assertEqual(len(exact_tail), mask.TAIL)
+            above_tail = extra_prefix + exact_tail
+            for size_label, buf in (("exact_tail", exact_tail), ("above_tail", above_tail)):
+                with self.subTest(cut=label, size=size_label):
+                    got_t = mask.mask_tail(buf)
+                    self.assertNotIn("hunter2secret", "\n".join(got_t))
+                    self.assertEqual(got_t[0], LEFT)
+                    self.assertEqual(got_t[1:3], ["ok", "ok"])
+
+        # Preceding line above WORK fails closed to dangling without reading it, and empty placed skips lookback.
+        self.assertEqual(mask.mask_lines("a" * (mask.WORK + 1) + "\nnext line", max_lines=1), [LEFT])
+        self.assertEqual(mask.mask_lines("\n" * 20000, tail_chars=12000), [])
+        # When max_lines trims past a dropped first line, its ordinary lookback overrides drop_first.
+        self.assertEqual(mask.mask_lines("drop\nordinary\nkeep me", drop_first=True, max_lines=1), ["keep me"])
 
     def test_export_refusals_mask_builder_paths_without_repr(self) -> None:
         from pathlib import Path
