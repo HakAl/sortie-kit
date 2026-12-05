@@ -167,6 +167,47 @@ def mask_line(text: str | None, *, max_len: int | None = None) -> str:
     return cleaned
 
 
+def mask_lines(
+    text: str | None,
+    *,
+    max_lines: int | None = DEFAULT_LINES,
+    max_line: int = DEFAULT_LINE_LEN,
+    max_total: int | None = DEFAULT_TOTAL_LEN,
+    drop_first: bool = False,
+    tail_chars: int | None = None,
+) -> list[str]:
+    """Return bounded, masked last lines after control marking and CR/LF splitting."""
+    if not isinstance(text, str) or not text or (max_lines is not None and max_lines <= 0):
+        return []
+    if tail_chars is not None and tail_chars <= 0:
+        return []
+    marked = _marked(text)
+    if tail_chars is not None and len(marked) > tail_chars:
+        marked = marked[-tail_chars:]
+        drop_first = True
+    lines = BREAK.split(marked)
+    if drop_first:
+        lines = lines[1:]
+    placed = [line for line in map(_placed, lines) if line]
+    if max_lines is not None:
+        placed = placed[-max_lines:]
+    cleaned: list[str] = []
+    work = 0
+    for line in placed:
+        masked_text, cost = _read_line(line, work)
+        work += cost
+        cleaned.append(masked_text)
+    limit = max(0, max_line)
+    out = [
+        line if len(line) <= limit else (line[: limit - len(CUT)] + CUT if limit > len(CUT) else line[:limit])
+        for line in cleaned
+    ]
+    if max_total is not None:
+        while out and sum(len(line) for line in out) > max_total:
+            out = out[1:]
+    return out
+
+
 def mask_tail(
     raw: bytes | bytearray | None,
     *,
@@ -181,24 +222,13 @@ def mask_tail(
     """
     if not isinstance(raw, (bytes, bytearray)) or not raw:
         return []
-    partial = len(raw) >= TAIL
-    text = _marked(bytes(raw[-TAIL:]).decode("utf-8", "replace"))
-    lines = BREAK.split(text)
-    if partial:
-        lines = lines[1:]
-    cleaned: list[str] = []
-    work = 0
-    for line in [line for line in map(_placed, lines) if line][-max_lines:]:
-        masked_text, cost = _read_line(line, work)
-        work += cost
-        cleaned.append(masked_text)
-    out = [
-        line if len(line) <= max_line else line[: max_line - len(CUT)] + CUT
-        for line in cleaned
-    ]
-    while out and sum(len(line) for line in out) > max_total:
-        out = out[1:]
-    return out
+    return mask_lines(
+        bytes(raw[-TAIL:]).decode("utf-8", "replace"),
+        max_lines=max_lines,
+        max_line=max_line,
+        max_total=max_total,
+        drop_first=len(raw) >= TAIL,
+    )
 
 
 def roll_tail(kept: bytes, chunk: bytes) -> bytes:

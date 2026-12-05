@@ -1078,3 +1078,82 @@ class ReviewContractTests(unittest.TestCase):
             with self.assertRaises(Refused, msg=repr(bad_override)) as ctx_ansi:
                 review.parse_review(t_ansi, begin_marker=b_ansi, end_marker=e_ansi, expected_commit=COMMIT, executable=True)
             self.assertIn(needle, str(ctx_ansi.exception))
+
+    def test_strict_loads_masks_duplicate_key_and_bad_constant_without_repr(self) -> None:
+        from unittest import mock
+
+        tok = "gh" + "p_" + "A1b2C3d4E5f6G7h8J9k0"
+        dup_key = "foo\n" + tok + " " + ("word " * 20)
+        dup_key_json = json.dumps(dup_key)
+        b_m, e_m = review.make_markers("dupkey01")
+        raw_text = f"{b_m}\n{{{dup_key_json}: 1, {dup_key_json}: 2}}\n{e_m}\n"
+        with self.assertRaises(Refused) as ctx_dup:
+            review.parse_review(raw_text, begin_marker=b_m, end_marker=e_m, expected_commit=COMMIT)
+        dup_msg = str(ctx_dup.exception)
+        dup_val = dup_msg.split(": ", 1)[1]
+        self.assertNotIn(tok, dup_msg)
+        self.assertNotIn("\\n", dup_msg)
+        self.assertIn(mask.LEFT_OUT, dup_msg)
+        self.assertLessEqual(len(dup_val), 80)
+        self.assertTrue(dup_val.endswith(mask.CUT), dup_val)
+
+        bad_const = "bad\n" + tok + " " + ("word " * 20)
+        with mock.patch.object(review.json, "loads", side_effect=lambda s, **kw: kw["parse_constant"](bad_const)):
+            with self.assertRaises(Refused) as ctx_const:
+                review._strict_loads("{}")
+        const_msg = str(ctx_const.exception)
+        const_val = const_msg.split(": ", 1)[1]
+        self.assertNotIn(tok, const_msg)
+        self.assertNotIn("\\n", const_msg)
+        self.assertIn(mask.LEFT_OUT, const_msg)
+        self.assertLessEqual(len(const_val), 80)
+        self.assertTrue(const_val.endswith(mask.CUT), const_val)
+
+        with self.assertRaises(Refused) as ctx_nan:
+            review._strict_loads('{"x": NaN}')
+        self.assertEqual(str(ctx_nan.exception), "invalid JSON constant in review: NaN")
+
+    def test_schema_refusals_mask_strings_and_hide_containers_without_repr(self) -> None:
+        tok = "gh" + "p_" + "A1b2C3d4E5f6G7h8J9k0"
+        base_finding = {
+            "id": "F1", "severity": "minor", "location": "a.py:1",
+            "claim": "c", "evidence": "e", "recommendation": "r", "requirement": 1,
+        }
+        fields = (
+            ("schema", "unsupported review schema:", lambda v: self._valid_obj(schema=v)),
+            ("verdict", "invalid verdict:", lambda v: self._valid_obj(verdict=v)),
+            ("requirement.status", "invalid requirement status:", lambda v: self._valid_obj(
+                requirements=[{"asked": "req", "status": v, "where": "a.py:1"}],
+            )),
+            ("prior.id", "unexpected or duplicate prior finding id:", lambda v: self._valid_obj(
+                prior=[{"id": v, "resolved": True, "reason": "ok"}],
+            )),
+            ("finding.id", "invalid, secret-shaped, or colliding finding id:", lambda v: self._valid_obj(
+                findings=[{**base_finding, "id": v}],
+            )),
+            ("finding.severity", "invalid finding severity:", lambda v: self._valid_obj(
+                findings=[{**base_finding, "severity": v}],
+            )),
+            ("finding.requirement", "requirement must be null, 1-based int, or unique non-empty int list:", lambda v: self._valid_obj(
+                findings=[{**base_finding, "requirement": v}],
+            )),
+        )
+        payloads = (
+            ("newline_tok", "foo\n" + tok, tok, mask.LEFT_OUT),
+            ("ansi_name", "pass\x1b[0mword=hunter2secret", "hunter2secret", mask.LEFT_OUT),
+            ("list_container", ["foo\n" + tok], tok, "<list>"),
+        )
+        for field_name, prefix, make_obj in fields:
+            for kind, payload, secret, expected in payloads:
+                with self.subTest(field=field_name, kind=kind):
+                    raw, b_m, e_m = self._wrap(make_obj(payload))
+                    with self.assertRaises(Refused) as ctx:
+                        review.parse_review(raw, begin_marker=b_m, end_marker=e_m, expected_commit=COMMIT)
+                    raw_msg = str(ctx.exception)
+                    shown = mask.mask_line(raw_msg, max_len=300)
+                    for msg in (raw_msg, shown):
+                        self.assertIn(prefix, msg)
+                        self.assertNotIn(secret, msg)
+                        self.assertNotIn("\\n", msg)
+                        self.assertNotIn("\\x1b", msg)
+                        self.assertIn(expected, msg)

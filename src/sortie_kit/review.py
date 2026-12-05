@@ -192,17 +192,21 @@ def _extract_marked_json(text: str, begin_marker: str, end_marker: str) -> str:
     return body
 
 
+def _safe_val(val: Any) -> str:
+    return mask_line(val, max_len=80) if isinstance(val, str) else f"<{type(val).__name__}>"
+
+
 def _strict_loads(raw_json: str) -> Any:
     def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in pairs:
             if k in out:
-                raise Refused(f"duplicate JSON key in review: {k!r}")
+                raise Refused(f"duplicate JSON key in review: {_safe_val(k)}")
             out[k] = v
         return out
 
     def _no_const(tok: str) -> None:
-        raise Refused(f"invalid JSON constant in review: {tok!r}")
+        raise Refused(f"invalid JSON constant in review: {_safe_val(tok)}")
 
     try:
         return json.loads(raw_json, object_pairs_hook=_no_dupes, parse_constant=_no_const)
@@ -250,10 +254,10 @@ def parse_review(
     if not isinstance(obj, dict) or set(obj) != REQUIRED_TOP_KEYS:
         raise Refused("review JSON keys do not match sortie.review.v1 schema")
     if obj["schema"] != REVIEW_SCHEMA:
-        raise Refused(f"unsupported review schema: {obj['schema']!r}")
+        raise Refused(f"unsupported review schema: {_safe_val(obj['schema'])}")
     verdict = obj["verdict"]
     if verdict not in VERDICTS:
-        raise Refused(f"invalid verdict: {verdict!r}")
+        raise Refused(f"invalid verdict: {_safe_val(verdict)}")
     target = obj["target"]
     if target != {"kind": "commit", "commit": expected_commit}:
         raise Refused("review target does not match candidate commit")
@@ -269,7 +273,7 @@ def parse_review(
             raise Refused("invalid requirement entry")
         status = item["status"]
         if status not in REQ_STATUSES:
-            raise Refused(f"invalid requirement status: {status!r}")
+            raise Refused(f"invalid requirement status: {_safe_val(status)}")
         reqs.append({
             "asked": _req_str(item, "asked", max_len=MAX_SHORT, cut=cut, field=f"requirements[{i}].asked"),
             "status": status,
@@ -288,7 +292,7 @@ def parse_review(
             raise Refused("invalid prior entry")
         pid = item["id"]
         if not isinstance(pid, str) or pid not in prior_expected or pid in seen_prior:
-            raise Refused(f"unexpected or duplicate prior finding id: {pid!r}")
+            raise Refused(f"unexpected or duplicate prior finding id: {_safe_val(pid)}")
         if type(item["resolved"]) is not bool:
             raise Refused(f"prior finding {pid!r} resolved must be boolean")
         seen_prior.add(pid)
@@ -319,10 +323,10 @@ def parse_review(
             or fid in prior_expected
             or mask_line(fid) != fid
         ):
-            raise Refused(f"invalid, secret-shaped, or colliding finding id: {mask_line(str(fid))!r}")
+            raise Refused(f"invalid, secret-shaped, or colliding finding id: {_safe_val(fid)}")
         sev = item["severity"]
         if sev not in SEVERITIES:
-            raise Refused(f"invalid finding severity: {sev!r}")
+            raise Refused(f"invalid finding severity: {_safe_val(sev)}")
         req_idx = item["requirement"]
         if req_idx is None:
             ref_indices: tuple[int, ...] = ()
@@ -336,7 +340,7 @@ def parse_review(
             ref_indices = tuple(req_idx)
             req_idx = list(req_idx)
         else:
-            raise Refused(f"finding {fid!r} requirement must be null, 1-based int, or unique non-empty int list: {req_idx!r}")
+            raise Refused(f"finding {fid!r} requirement must be null, 1-based int, or unique non-empty int list: {_safe_val(req_idx)}")
         for idx in ref_indices:
             if sev in ("blocker", "major"):
                 st = reqs[idx - 1]["status"]

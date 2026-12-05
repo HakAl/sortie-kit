@@ -48,9 +48,9 @@ def _readable_builder_tail(output_form: str | None, b_res: Any, b_unwrapped: usa
         if line:
             return [line]
     if b_unwrapped.answer:
-        ans = [mask.mask_line(x, max_len=200) for x in b_unwrapped.answer.splitlines() if x.strip()]
+        ans = mask.mask_lines(b_unwrapped.answer, max_lines=4, max_line=200, max_total=None)
         if ans:
-            return ans[-4:]
+            return ans
     err_lines = mask.mask_tail(b_res.stderr)
     if output_form is not None:
         err_lines = [line for line in err_lines if not line.startswith("{")]

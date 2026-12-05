@@ -51,6 +51,12 @@ class MaskTests(unittest.TestCase):
         self.assertNotIn(MIXED, got)
         raw = b"api_key=" + (MIXED * 500).encode() + b"\nreal error\n"
         self.assertEqual(mask.mask_tail(raw), ["real error"])
+        self.assertEqual(mask.mask_lines("a\nb", max_lines=0), [])
+        eight = [f"line {i}" for i in range(8)]
+        self.assertEqual(mask.mask_lines("\n".join(eight), max_lines=None), eight)
+        self.assertEqual(mask.mask_lines("abcdefghij", max_line=-2), [""])
+        self.assertEqual(mask.mask_lines("abcdefghij", max_line=0), [""])
+        self.assertEqual(mask.mask_lines("abcdefghij", max_line=6), ["abcdef"])
 
     def test_nested_escaped_json_quotes_do_not_leak_password_tail(self) -> None:
         secret = 'pre9"TAILSECRET77'

@@ -1134,6 +1134,63 @@ class LoopAndCliTests(unittest.TestCase):
                 bad_md = report_mod.render_report_md({**base_rep, "builder_usage_summary": bad_summary})
                 self.assertNotIn("Tokens stated by builder CLI", bad_md)
 
+    def test_readable_builder_tail_masks_before_split_and_bounds_lines(self) -> None:
+        from sortie_kit import usage
+
+        res = ExecResult(1, False, 1.0, b"", b"")
+        for label, sep in (
+            ("U+2028", "\u2028"),
+            ("VT", "\x0b"),
+            ("FF", "\x0c"),
+            ("OSC_CRLF", "\x1b]0;\r\n\x07"),
+        ):
+            with self.subTest(sep=label):
+                got = loop._readable_builder_tail("codex-jsonl", res, usage.Unwrapped(f"api_key={sep}hunter2secret", {}, None, None))
+                joined = "\n".join(got)
+                self.assertNotIn("hunter2secret", joined)
+                self.assertIn(mask.LEFT_OUT, joined)
+
+        # Last-4 lines and 200-char bounds still hold (masking before cut).
+        six_lines = "\n".join([f"line {i} " + ("word " * 60) for i in range(6)])
+        bounded = loop._readable_builder_tail("codex-jsonl", res, usage.Unwrapped(six_lines, {}, None, None))
+        self.assertEqual(len(bounded), 4)
+        self.assertTrue(bounded[0].startswith("line 2 "))
+        self.assertTrue(bounded[-1].startswith("line 5 "))
+        for ln in bounded:
+            self.assertLessEqual(len(ln), 200)
+            self.assertTrue(ln.endswith(mask.CUT))
+
+    def test_mask_multiline_masks_before_split_and_preserves_ordinary_text(self) -> None:
+        from sortie_kit import review_phase
+
+        for label, sep in (
+            ("U+2028", "\u2028"),
+            ("U+2029", "\u2029"),
+            ("NEL", "\x85"),
+            ("VT", "\x0b"),
+            ("FF", "\x0c"),
+            ("OSC_CRLF", "\x1b]0;\r\n\x07"),
+        ):
+            with self.subTest(sep=label):
+                got = review_phase._mask_multiline(f"api_key={sep}hunter2secret")
+                self.assertNotIn("hunter2secret", got)
+                self.assertIn(mask.LEFT_OUT, got)
+
+        ordinary = "\n".join(f"line {i}" for i in range(7)) + "\r\n  \nlast " + ("word " * 120)
+        got_ord = review_phase._mask_multiline(ordinary)
+        lines = got_ord.splitlines()
+        self.assertEqual(len(lines), 8)
+        self.assertEqual(lines[:7], [f"line {i}" for i in range(7)])
+        self.assertLessEqual(len(lines[7]), 500)
+        self.assertTrue(lines[7].endswith(mask.CUT))
+        self.assertEqual(review_phase._mask_multiline("drop_me\nkeep_me", limit=10), "keep_me")
+
+        # Cutoff landing inside an OSC sequence with embedded CR/LF must not leak after the split.
+        osc_across_cut = "a" * 30 + "api_key=\x1b]0;" + "x" * 20 + "\r\nhunter2secret\x07\nsafe tail"
+        got_cut = review_phase._mask_multiline(osc_across_cut, limit=40)
+        self.assertNotIn("hunter2secret", got_cut)
+        self.assertEqual(got_cut, "safe tail")
+
     def test_host_md_branch_commits_masking_cap_and_unavailable(self) -> None:
         from sortie_kit import git_ops, review_phase
         from sortie_kit.models import Refused

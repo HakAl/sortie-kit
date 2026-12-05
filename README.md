@@ -82,4 +82,4 @@ python3 tests/run_suites.py --integration
 python3 tests/run_suites.py --all
 ```
 
-See [docs/architecture.md](docs/architecture.md) for module boundaries, safety guarantees, and known limits.
+The sandboxed CLIs restrict writes and (by default) network, not host file reads; do not rely on either seat to confine reads to the repository or scratch copy. See [docs/architecture.md](docs/architecture.md) for module boundaries, safety guarantees, and known limits.

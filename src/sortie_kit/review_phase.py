@@ -53,10 +53,9 @@ def _mask_multiline(text: str, limit: int = MAX_CLAIM_CHARS) -> str:
     """Mask lines from tail of text, dropping a potentially cut first line when truncated."""
     if not text:
         return ""
-    lines = text[-limit:].splitlines()
-    if len(text) > limit:
-        lines = lines[1:]
-    return "\n".join(mask.mask_line(line, max_len=500) for line in lines if line.strip())
+    return "\n".join(mask.mask_lines(
+        text, max_lines=None, max_line=500, max_total=None, tail_chars=limit,
+    ))
 
 
 def _empty_review(error: str, *, cleanup: bool = True) -> dict[str, Any]:
