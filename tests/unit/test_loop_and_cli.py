@@ -1176,13 +1176,15 @@ class LoopAndCliTests(unittest.TestCase):
                 self.assertNotIn("hunter2secret", got)
                 self.assertIn(mask.LEFT_OUT, got)
 
-        ordinary = "\n".join(f"line {i}" for i in range(7)) + "\r\n  \nlast " + ("word " * 120)
+        expected_head = [f"line {i} " + ("word " * 12).rstrip() for i in range(7)]
+        ordinary = "\n".join(expected_head) + "\r\n  \nlast " + ("word " * 120)
         got_ord = review_phase._mask_multiline(ordinary)
         lines = got_ord.splitlines()
         self.assertEqual(len(lines), 8)
-        self.assertEqual(lines[:7], [f"line {i}" for i in range(7)])
-        self.assertLessEqual(len(lines[7]), 500)
+        self.assertEqual(lines[:7], expected_head)
+        self.assertEqual(len(lines[7]), 500)
         self.assertTrue(lines[7].endswith(mask.CUT))
+        self.assertGreater(sum(len(ln) for ln in lines), mask.DEFAULT_TOTAL_LEN)
         self.assertEqual(review_phase._mask_multiline("drop_me\nkeep_me", limit=10), "keep_me")
 
         # Cutoff landing inside an OSC sequence with embedded CR/LF must not leak after the split.

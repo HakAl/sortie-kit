@@ -20,6 +20,7 @@ from .git_ops import (
     COMMIT_RE, git_common_dir, git_diff_numstat, git_diff_patch,
     git_env, git_head, git_run, git_status_porcelain,
 )
+from .mask import mask_line
 from .models import Refused
 from .runner import OwnedChild, stop_group
 from .temp_dir import DIR_OPEN_FLAGS, TempDir
@@ -50,7 +51,7 @@ def _write_all(fd: int, data: bytes) -> None:
 
 def mkdir_fd(parent_fd: int, name: str, mode: int = 0o700) -> int:
     if not name or "/" in name or name in (".", "..") or "\x00" in name:
-        raise Refused(f"invalid single-component directory name: {name!r}")
+        raise Refused(f"invalid single-component directory name: {mask_line(name, max_len=120)}")
     os.mkdir(name, mode, dir_fd=parent_fd)
     fd = os.open(name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
     try:
@@ -63,7 +64,7 @@ def mkdir_fd(parent_fd: int, name: str, mode: int = 0o700) -> int:
 
 def write_file_fd(parent_fd: int, name: str, data: bytes, mode: int = 0o600) -> None:
     if not name or "/" in name or name in (".", "..") or "\x00" in name:
-        raise Refused(f"invalid single-component file name: {name!r}")
+        raise Refused(f"invalid single-component file name: {mask_line(name, max_len=120)}")
     fd = os.open(name, CREATE_FLAGS, mode, dir_fd=parent_fd)
     try:
         _write_all(fd, data)
@@ -202,7 +203,7 @@ def _parse_tree(
         rel = rel_b.decode("utf-8", "surrogateescape")
         parts = tuple(rel.split("/"))
         if not parts or len(parts) > MAX_PATH_DEPTH or any(not p or p in (".", "..") or p.lower() == ".git" or "\x00" in p for p in parts):
-            raise Refused(f"unsafe path in commit tree: {rel!r}")
+            raise Refused(f"unsafe path in commit tree: {mask_line(rel, max_len=120)}")
         if mode == SUBMODULE_MODE and kind == "commit":
             size: int | None = None
         elif kind == "blob" and (mode in FILE_MODES or mode == LINK_MODE):
@@ -370,7 +371,8 @@ def export_commit(
             raise
         return skipped
     except OSError as exc:
-        raise Refused(f"commit export OS error: {exc}") from exc
+        detail = f"[Errno {exc.errno}] {exc.strerror}" if exc.errno is not None and exc.strerror else (exc.strerror or type(exc).__name__)
+        raise Refused(f"commit export OS error: {detail}") from exc
     finally:
         if tree is not None:
             tree.close()

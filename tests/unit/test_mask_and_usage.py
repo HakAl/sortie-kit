@@ -54,9 +54,85 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(mask.mask_lines("a\nb", max_lines=0), [])
         eight = [f"line {i}" for i in range(8)]
         self.assertEqual(mask.mask_lines("\n".join(eight), max_lines=None), eight)
+        self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=7), ["abc", "def"])
+        self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=6), ["def"])
+        self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=0), [])
+        self.assertEqual(mask.mask_lines("abc\ndef", tail_chars=-2), [])
         self.assertEqual(mask.mask_lines("abcdefghij", max_line=-2), [""])
         self.assertEqual(mask.mask_lines("abcdefghij", max_line=0), [""])
         self.assertEqual(mask.mask_lines("abcdefghij", max_line=6), ["abcdef"])
+
+    def test_export_refusals_mask_builder_paths_without_repr(self) -> None:
+        from pathlib import Path
+        from unittest import mock
+
+        from sortie_kit import export
+        from sortie_kit.models import Refused
+
+        commit = "a" * 40
+        deep_rel = ("a/" * 64) + "f\n" + PAT
+        straddle_rel = ("a/" * 50) + "f\n" + PAT + " " + ("b/" * 15) + "end"
+        git_rel = ".git/f\n" + PAT
+        for label, rel, expect_cut, expect_left in (
+            ("deep_path", deep_rel, True, False),
+            ("straddle_cut", straddle_rel, True, True),
+            ("dot_git", git_rel, False, True),
+        ):
+            listing = f"100644 blob {'b' * 40} 5\t{rel}\0".encode("utf-8")
+            with self.subTest(case=label):
+                with mock.patch.object(export, "git_run", return_value=(listing, b"")):
+                    with self.assertRaises(Refused) as ctx:
+                        export._parse_tree(Path("."), commit, 10.0, collect=True)
+                raw_msg = str(ctx.exception)
+                shown = mask.mask_line(raw_msg, max_len=300)
+                val = raw_msg.split(": ", 1)[1]
+                for msg in (raw_msg, shown):
+                    self.assertIn("unsafe path in commit tree:", msg)
+                    self.assertNotIn(PAT, msg)
+                    self.assertNotIn(PAT[:8], msg)
+                    self.assertNotIn("\\n", msg)
+                if expect_cut:
+                    self.assertEqual(len(val), 120)
+                    self.assertTrue(val.endswith(mask.CUT), val)
+                if expect_left:
+                    self.assertIn(LEFT, raw_msg)
+                    self.assertIn(LEFT, shown)
+
+        for label, fn in (
+            ("mkdir_fd", lambda n: export.mkdir_fd(-1, n)),
+            ("write_file_fd", lambda n: export.write_file_fd(-1, n, b"")),
+        ):
+            with self.subTest(helper=label):
+                with self.assertRaises(Refused) as ctx:
+                    fn("bad/f\n" + PAT)
+                raw_msg = str(ctx.exception)
+                shown = mask.mask_line(raw_msg, max_len=300)
+                for msg in (raw_msg, shown):
+                    self.assertNotIn(PAT, msg)
+                    self.assertNotIn("\\n", msg)
+                    self.assertIn(LEFT, msg)
+                with self.assertRaises(Refused) as ctx_long:
+                    fn("bad/" + ("word " * 30))
+                long_val = str(ctx_long.exception).split(": ", 1)[1]
+                self.assertEqual(len(long_val), 120)
+                self.assertTrue(long_val.endswith(mask.CUT), long_val)
+
+        with (
+            mock.patch.object(export.os, "mkdir"),
+            mock.patch.object(export, "_listing", return_value=[]),
+            mock.patch.object(export.os, "open", return_value=99),
+            mock.patch.object(export, "_write_all"),
+            mock.patch.object(export.os, "lseek"),
+            mock.patch.object(export.os, "close"),
+            mock.patch.object(export.os, "unlink"),
+            mock.patch.object(export, "_Tree", side_effect=OSError(63, "File name too long", "f\n" + PAT)),
+        ):
+            with self.assertRaises(Refused) as ctx_os:
+                export.export_commit(Path("."), commit, "candidate", into_fd=-1, dest_path="/nonexistent")
+        os_msg = str(ctx_os.exception)
+        self.assertIn("File name too long", os_msg)
+        self.assertNotIn(PAT, os_msg)
+        self.assertNotIn(PAT, mask.mask_line(os_msg, max_len=300))
 
     def test_nested_escaped_json_quotes_do_not_leak_password_tail(self) -> None:
         secret = 'pre9"TAILSECRET77'

@@ -434,8 +434,8 @@ def parse_review(
             raise Refused("UNVERIFIED is only valid in executable review")
         if not unrun_commands:
             raise Refused("UNVERIFIED requires at least one attempted run recorded with ran=false and why")
-        if ran_commands and met_reqs:
-            raise Refused("UNVERIFIED is invalid when a command ran (ran=true) and a requirement is met")
+        if passing_runs and met_reqs:
+            raise Refused("UNVERIFIED is invalid when a command ran and passed (ran=true, exit_code=0) and a requirement is met")
         if blocking_new:
             raise Refused("UNVERIFIED is invalid when blocker/major findings stand")
         if unmet_indices:
