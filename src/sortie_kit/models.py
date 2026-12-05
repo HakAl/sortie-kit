@@ -27,6 +27,16 @@ class Refused(SortieError):
     """Explicit refusal due to invalid input, failed safety check, or missing capability."""
 
 
+def safe_os_error(exc: BaseException) -> str:
+    """Format an OSError (or other exception) with errno/strerror or type name, never repr(filename)."""
+    if isinstance(exc, OSError):
+        if exc.errno is not None and exc.strerror:
+            return f"[Errno {exc.errno}] {exc.strerror}"
+        if exc.strerror:
+            return exc.strerror
+    return type(exc).__name__
+
+
 def parse_duration(value: str | int) -> int:
     """Parse a finite positive duration like '30m', '1h30m', '600', or '90s' into seconds."""
     if isinstance(value, bool):

@@ -21,7 +21,7 @@ from .git_ops import (
     git_env, git_head, git_run, git_status_porcelain,
 )
 from .mask import mask_line
-from .models import Refused
+from .models import Refused, safe_os_error
 from .runner import OwnedChild, stop_group
 from .temp_dir import DIR_OPEN_FLAGS, TempDir
 
@@ -371,8 +371,7 @@ def export_commit(
             raise
         return skipped
     except OSError as exc:
-        detail = f"[Errno {exc.errno}] {exc.strerror}" if exc.errno is not None and exc.strerror else (exc.strerror or type(exc).__name__)
-        raise Refused(f"commit export OS error: {detail}") from exc
+        raise Refused(f"commit export OS error: {safe_os_error(exc)}") from exc
     finally:
         if tree is not None:
             tree.close()

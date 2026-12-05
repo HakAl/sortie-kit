@@ -134,6 +134,215 @@ class MaskTests(unittest.TestCase):
         self.assertNotIn(PAT, os_msg)
         self.assertNotIn(PAT, mask.mask_line(os_msg, max_len=300))
 
+    def test_temp_dir_remove_omits_filename_from_os_error(self) -> None:
+        import stat as stat_mod
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from sortie_kit import temp_dir
+
+        fake_st = SimpleNamespace(st_dev=1, st_ino=2, st_mode=stat_mod.S_IFDIR | 0o700)
+        for label, exc, expected in (
+            ("permission_error", PermissionError(13, "Permission denied", "f\n" + PAT), "removal failed: [Errno 13] Permission denied"),
+            ("recursion_error", RecursionError("deep f\n" + PAT), "removal failed: RecursionError"),
+            ("depth_limit", temp_dir._HostError(f"directories nested deeper than {temp_dir.MAX_DEPTH}"), f"removal failed: directories nested deeper than {temp_dir.MAX_DEPTH}"),
+            ("cross_fs", temp_dir._HostError("directory on another filesystem encountered"), "removal failed: directory on another filesystem encountered"),
+        ):
+            with self.subTest(case=label):
+                with (
+                    mock.patch.object(temp_dir.os, "fstat", return_value=fake_st),
+                    mock.patch.object(temp_dir, "_clear_dir", side_effect=exc),
+                    mock.patch.object(temp_dir.os, "close"),
+                ):
+                    td = temp_dir.TempDir("/nonexistent/sortie-fake", 11, 12)
+                    ok = td.remove(seconds=5.0)
+                self.assertFalse(ok)
+                self.assertIsNotNone(td.why)
+                shown = mask.mask_line(td.why, max_len=300)
+                for msg in (td.why, shown):
+                    self.assertEqual(msg, expected)
+                    self.assertNotIn(PAT, msg)
+                    self.assertNotIn("\\n", msg)
+
+        with mock.patch.object(temp_dir, "_listed", return_value=([], ["sub"])):
+            with self.assertRaises(temp_dir._HostError):
+                temp_dir._clear_dir(11, float("inf"), lambda: 0.0, 1, 0)
+            with (
+                mock.patch.object(temp_dir.os, "open", return_value=13),
+                mock.patch.object(temp_dir.os, "fstat", return_value=SimpleNamespace(st_dev=99, st_ino=3, st_mode=stat_mod.S_IFDIR | 0o700)),
+                mock.patch.object(temp_dir.os, "close"),
+            ):
+                with self.assertRaises(temp_dir._HostError):
+                    temp_dir._clear_dir(11, float("inf"), lambda: 0.0, 1, 1)
+
+    def test_make_temp_dir_keeps_host_reasons_and_hides_os_error_filename(self) -> None:
+        import os as os_mod
+        import stat as stat_mod
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from sortie_kit import temp_dir
+        from sortie_kit.models import Refused
+
+        good_st = SimpleNamespace(st_dev=1, st_ino=2, st_uid=os_mod.getuid(), st_mode=stat_mod.S_IFDIR | 0o700)
+        bad_mode_st = SimpleNamespace(st_dev=1, st_ino=3, st_uid=os_mod.getuid(), st_mode=stat_mod.S_IFDIR | 0o755)
+
+        # 1. base directory changed during validation
+        with (
+            mock.patch.object(temp_dir, "usable_bases", return_value=["/tmp"]),
+            mock.patch.object(temp_dir.os, "open", return_value=10),
+            mock.patch.object(temp_dir.os, "fstat", return_value=good_st),
+            mock.patch.object(temp_dir, "is_guarded_parent", return_value=False),
+            mock.patch.object(temp_dir.os, "close"),
+        ):
+            with self.assertRaises(Refused) as ctx1:
+                temp_dir.make_temp_dir(Path("."))
+        self.assertIn("base directory changed during validation", str(ctx1.exception))
+
+        # 2. could not allocate unique temp name
+        with (
+            mock.patch.object(temp_dir, "usable_bases", return_value=["/tmp"]),
+            mock.patch.object(temp_dir.os, "open", return_value=10),
+            mock.patch.object(temp_dir.os, "fstat", return_value=good_st),
+            mock.patch.object(temp_dir.os, "stat", return_value=good_st),
+            mock.patch.object(temp_dir, "is_guarded_parent", return_value=True),
+            mock.patch.object(temp_dir.os.path, "samestat", return_value=True),
+            mock.patch.object(temp_dir.os, "mkdir", side_effect=FileExistsError),
+            mock.patch.object(temp_dir.os, "close"),
+        ):
+            with self.assertRaises(Refused) as ctx2:
+                temp_dir.make_temp_dir(Path("."))
+        self.assertIn("could not allocate unique temp name", str(ctx2.exception))
+
+        # 3. created directory did not match expected uid/mode/empty invariants
+        with (
+            mock.patch.object(temp_dir, "usable_bases", return_value=["/tmp"]),
+            mock.patch.object(temp_dir.os, "open", side_effect=[10, 11]),
+            mock.patch.object(temp_dir.os, "fstat", side_effect=[good_st, good_st, bad_mode_st, bad_mode_st]),
+            mock.patch.object(temp_dir.os, "stat", return_value=good_st),
+            mock.patch.object(temp_dir.os, "lstat", return_value=bad_mode_st),
+            mock.patch.object(temp_dir, "is_guarded_parent", return_value=True),
+            mock.patch.object(temp_dir.os.path, "samestat", return_value=True),
+            mock.patch.object(temp_dir.os, "mkdir"),
+            mock.patch.object(temp_dir.os, "rmdir"),
+            mock.patch.object(temp_dir.os, "close"),
+        ):
+            with self.assertRaises(Refused) as ctx3:
+                temp_dir.make_temp_dir(Path("."))
+        self.assertIn("created directory did not match expected uid/mode/empty invariants", str(ctx3.exception))
+
+        # 4. created path does not match opened directory
+        with (
+            mock.patch.object(temp_dir, "usable_bases", return_value=["/tmp"]),
+            mock.patch.object(temp_dir.os, "open", side_effect=[10, 11]),
+            mock.patch.object(temp_dir.os, "fstat", return_value=good_st),
+            mock.patch.object(temp_dir.os, "stat", return_value=good_st),
+            mock.patch.object(temp_dir.os, "lstat", return_value=bad_mode_st),
+            mock.patch.object(temp_dir.os, "listdir", return_value=[]),
+            mock.patch.object(temp_dir, "is_guarded_parent", return_value=True),
+            mock.patch.object(temp_dir.os.path, "samestat", side_effect=[True, False, False]),
+            mock.patch.object(temp_dir.os, "mkdir"),
+            mock.patch.object(temp_dir.os, "close"),
+        ):
+            with self.assertRaises(Refused) as ctx4:
+                temp_dir.make_temp_dir(Path("."))
+        self.assertIn("created path does not match opened directory", str(ctx4.exception))
+
+        # 5. real OSError with credential-bearing filename hides filename
+        with (
+            mock.patch.object(temp_dir, "usable_bases", return_value=["/tmp"]),
+            mock.patch.object(temp_dir.os, "open", side_effect=PermissionError(13, "Permission denied", "/nonexistent/f\n" + PAT)),
+        ):
+            with self.assertRaises(Refused) as ctx5:
+                temp_dir.make_temp_dir(Path("."))
+        raw_err = str(ctx5.exception)
+        shown_err = mask.mask_line(raw_err, max_len=300)
+        for msg in (raw_err, shown_err):
+            self.assertIn("[Errno 13] Permission denied", msg)
+            self.assertNotIn(PAT, msg)
+            self.assertNotIn("\\n", msg)
+
+    def test_git_status_porcelain_uses_nul_preserves_renames_and_unquoted_paths_mask(self) -> None:
+        from pathlib import Path
+        from unittest import mock
+
+        from sortie_kit import git_ops, review_phase
+
+        pat2 = "gh" + "p_" + "Z9y8X7w6V5u4T3s2R1q0"
+        nul_raw = (
+            " M mod.txt\x00"
+            "R  new.txt\x00old.txt\x00"
+            "RM dst.txt\x00src.txt\x00"
+            "C  copy.txt\x00orig.txt\x00"
+            f"?? bad\n{PAT}\x00"
+            f"R  dst\n{PAT}\x00src\n{pat2}\x00"
+        ).encode("utf-8")
+        seen_args: list[list[str]] = []
+
+        def fake_git_run(repo: Path, args: list[str], **kw: object) -> tuple[bytes, bool]:
+            seen_args.append(list(args))
+            return nul_raw, False
+
+        with (
+            mock.patch.object(git_ops, "_filter_disable_pairs", return_value=[]),
+            mock.patch.object(git_ops, "git_run", side_effect=fake_git_run),
+        ):
+            entries = git_ops.git_status_porcelain(Path("."))
+
+        self.assertEqual(len(seen_args), 1)
+        self.assertIn("-z", seen_args[0])
+        self.assertEqual(
+            entries,
+            [
+                " M mod.txt",
+                "R  old.txt -> new.txt",
+                "RM src.txt -> dst.txt",
+                "C  orig.txt -> copy.txt",
+                f"?? bad\n{PAT}",
+                f"R  src\n{pat2} -> dst\n{PAT}",
+            ],
+        )
+        for item in entries:
+            masked = mask.mask_line(item, max_len=200)
+            self.assertNotIn(PAT, masked)
+            self.assertNotIn(pat2, masked)
+            self.assertNotIn("\\n", masked)
+        host_md = review_phase._host_md(
+            "a" * 40, "b" * 40, entries, {"files_touched": 1, "lines_added": 1, "lines_deleted": 0}, "review-run",
+        )
+        self.assertNotIn(PAT, host_md)
+        self.assertNotIn(pat2, host_md)
+        self.assertIn(LEFT, host_md)
+
+        # Mutation snapshots distinguish non-UTF-8 byte differences and arrow-containing renames.
+        self.assertNotEqual(git_ops._parse_porcelain_z(b"?? \xfe\x00"), git_ops._parse_porcelain_z(b"?? \xff\x00"))
+        self.assertNotEqual(
+            git_ops._parse_porcelain_z(b"R  c\x00a -> b\x00"),
+            git_ops._parse_porcelain_z(b"R  b -> c\x00a\x00"),
+        )
+        self.assertNotEqual(
+            git_ops._parse_porcelain_z(b"R  b\x00a ->\x00"),
+            git_ops._parse_porcelain_z(b"R  -> b\x00a\x00"),
+        )
+        self.assertEqual(
+            git_ops._parse_porcelain_z(b"R  new.txt\x00old name.txt\x00"),
+            ['R  "old name.txt" -> new.txt'],
+        )
+        import itertools as it_mod
+
+        alpha = ("a", " ", "-", ">", '"', "\\")
+        names = ["".join(p) for k in (1, 2, 3) for p in it_mod.product(alpha, repeat=k)]
+        # Sampled boundary strings of len 4 plus all len 1..3 names from the 6-char alphabet.
+        names.extend(("a ->", "-> a", 'a " ', '" ->'))
+        quoted = {n: git_ops._quote_arrow(n) for n in names}
+        lines = {f"R  {quoted[orig]} -> {quoted[new]}" for orig in names for new in names}
+        self.assertEqual(len(lines), len(names) * len(names))
+        arrow_secret = git_ops._parse_porcelain_z(f"R  c\x00a -> b\n{PAT}\x00".encode("utf-8"))
+        masked_arrow = mask.mask_line(arrow_secret[0], max_len=200)
+        self.assertNotIn(PAT, masked_arrow)
+        self.assertIn(LEFT, masked_arrow)
+
     def test_nested_escaped_json_quotes_do_not_leak_password_tail(self) -> None:
         secret = 'pre9"TAILSECRET77'
         line = json.dumps(json.dumps({"password": secret, "error": "model gone"}))

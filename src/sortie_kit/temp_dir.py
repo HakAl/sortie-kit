@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Callable
 
-from .models import Refused
+from .models import Refused, safe_os_error
 
 NAMED_ENV = ("TMPDIR", "TEMP", "TMP")
 DEFAULT_BASES = ("/tmp",)
@@ -32,6 +32,10 @@ class _Late(Exception):
 
 
 class _Replaced(Exception):
+    pass
+
+
+class _HostError(Exception):
     pass
 
 
@@ -143,7 +147,7 @@ def _clear_dir(parent_fd: int, end: float, clock: Callable[[], float], dev: int,
     for name in dirs:
         _timely(end, clock)
         if depth <= 0:
-            raise OSError(f"directories nested deeper than {MAX_DEPTH}")
+            raise _HostError(f"directories nested deeper than {MAX_DEPTH}")
         try:
             fd = os.open(name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
         except FileNotFoundError:
@@ -151,7 +155,7 @@ def _clear_dir(parent_fd: int, end: float, clock: Callable[[], float], dev: int,
         try:
             sub = os.fstat(fd)
             if sub.st_dev != dev:
-                raise OSError("directory on another filesystem encountered")
+                raise _HostError("directory on another filesystem encountered")
             if stat.S_IMODE(sub.st_mode) & 0o700 != 0o700:
                 _timely(end, clock)
                 os.fchmod(fd, 0o700)
@@ -208,7 +212,7 @@ class TempDir:
             by_parent = os.lstat(self.leaf, dir_fd=self.parent_fd)
             by_path = os.lstat(self.path)
         except OSError as exc:
-            raise Refused(f"temp directory disappeared before use: {exc}") from exc
+            raise Refused(f"temp directory disappeared before use: {safe_os_error(exc)}") from exc
         if (by_parent.st_dev, by_parent.st_ino) != self.same or not stat.S_ISDIR(by_parent.st_mode):
             raise Refused("temp directory entry in parent was replaced")
         if (by_path.st_dev, by_path.st_ino) != self.same or not stat.S_ISDIR(by_path.st_mode):
@@ -267,8 +271,10 @@ class TempDir:
                 err = f"removal timed out after {limit:.1f}s"
             except _Replaced as exc:
                 err = str(exc)
-            except (OSError, RecursionError) as exc:
+            except _HostError as exc:
                 err = f"removal failed: {exc}"
+            except (OSError, RecursionError) as exc:
+                err = f"removal failed: {safe_os_error(exc)}"
             why_holder[0] = err
             with lock:
                 done = True
@@ -321,7 +327,7 @@ def make_temp_dir(
                 not is_guarded_parent(os.fstat(parent_fd), own=own)
                 or not os.path.samestat(os.fstat(parent_fd), os.stat(where))
             ):
-                raise OSError("base directory changed during validation")
+                raise _HostError("base directory changed during validation")
             for _ in range(16):
                 name = PREFIX + secrets.token_hex(4)
                 try:
@@ -331,17 +337,17 @@ def make_temp_dir(
                 except FileExistsError:
                     continue
             if leaf is None:
-                raise OSError("could not allocate unique temp name")
+                raise _HostError("could not allocate unique temp name")
             fd = os.open(leaf, DIR_OPEN_FLAGS, dir_fd=parent_fd)
             info = os.fstat(fd)
             if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or os.listdir(fd):
-                raise OSError("created directory did not match expected uid/mode/empty invariants")
+                raise _HostError("created directory did not match expected uid/mode/empty invariants")
             full_path = os.path.join(where, leaf)
             if not os.path.samestat(info, os.lstat(full_path)):
-                raise OSError("created path does not match opened directory")
+                raise _HostError("created path does not match opened directory")
             return TempDir(full_path, fd, parent_fd)
-        except OSError as exc:
-            failed.append(f"{where}: {exc}")
+        except (_HostError, OSError) as exc:
+            failed.append(f"{where}: {exc if isinstance(exc, _HostError) else safe_os_error(exc)}")
             if leaf is not None and parent_fd is not None and fd is not None:
                 try:
                     if os.path.samestat(os.fstat(fd), os.lstat(leaf, dir_fd=parent_fd)):

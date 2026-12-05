@@ -106,13 +106,42 @@ def git_common_dir(repo: Path) -> Path:
     return Path(text)
 
 
+def _quote_arrow(path: str) -> str:
+    if " " in path or path.startswith('"'):
+        return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return path
+
+
+def _parse_porcelain_z(raw: bytes) -> list[str]:
+    if not raw:
+        return []
+    parts = raw.decode("utf-8", "surrogateescape").split("\x00")
+    out: list[str] = []
+    i = 0
+    n = len(parts)
+    while i < n:
+        entry = parts[i]
+        i += 1
+        if not entry:
+            continue
+        if len(entry) >= 3 and entry[2] == " " and (entry[0] in ("R", "C") or entry[1] in ("R", "C")):
+            xy, new_path = entry[:2], entry[3:]
+            if i < n and parts[i]:
+                orig_path = parts[i]
+                i += 1
+                out.append(f"{xy} {_quote_arrow(orig_path)} -> {_quote_arrow(new_path)}")
+                continue
+        out.append(entry)
+    return out
+
+
 def git_status_porcelain(repo: Path) -> list[str]:
     extra = _filter_disable_pairs(repo)
     raw, _ = git_run(
-        repo, ["status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty"],
+        repo, ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=dirty"],
         extra_pairs=extra, max_bytes=4 * 1024 * 1024, allow_truncated=False,
     )
-    return [line for line in raw.decode("utf-8", "replace").splitlines() if line]
+    return _parse_porcelain_z(raw)
 
 
 def git_diff_patch(repo: Path, base: str, candidate: str, *, timeout: float = 60.0) -> bytes:

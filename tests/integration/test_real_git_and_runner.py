@@ -733,3 +733,35 @@ class RealOsIntegrationTests(unittest.TestCase):
             env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
         ).stdout
         self.assertEqual([line for line in missing_after2.splitlines() if line.startswith("?")], missing_oids_before)
+
+    def test_git_status_porcelain_matches_ordinary_renames_and_masks_newline_filename(self) -> None:
+        from sortie_kit import mask
+
+        repo = self.root / "repo_status_z"
+        _init_repo(repo)
+        (repo / "old.txt").write_text("rename me\n" * 5, encoding="utf-8")
+        (repo / "mod.txt").write_text("base\n", encoding="utf-8")
+        _git(repo, "add", "old.txt", "mod.txt")
+        _git(repo, "-c", "user.name=T", "-c", "user.email=none", "commit", "-qm", "c1")
+
+        _git(repo, "mv", "old.txt", "new.txt")
+        (repo / "mod.txt").write_text("edited\n", encoding="utf-8")
+        (repo / "untracked.txt").write_text("u\n", encoding="utf-8")
+
+        plain_lines = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty"],
+            check=True, capture_output=True, text=True, timeout=10,
+        ).stdout.splitlines()
+        before = export.git_status_porcelain(repo)
+        self.assertEqual(before, plain_lines)
+        self.assertIn("R  old.txt -> new.txt", before)
+        self.assertIn(" M mod.txt", before)
+        self.assertIn("?? untracked.txt", before)
+
+        tok = "gh" + "p_" + "A1b2C3d4E5f6G7h8J9k0"
+        (repo / f"bad\n{tok}").write_text("secret\n", encoding="utf-8")
+        after = export.git_status_porcelain(repo)
+        self.assertNotEqual(after, before)
+        masked_all = [mask.mask_line(p, max_len=200) for p in after]
+        self.assertFalse(any(tok in m for m in masked_all), masked_all)
+        self.assertTrue(any(mask.LEFT_OUT in m for m in masked_all), masked_all)
