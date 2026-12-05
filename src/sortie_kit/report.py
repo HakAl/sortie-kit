@@ -10,6 +10,7 @@ from typing import Any
 
 from .mask import mask_line
 from .models import Refused, format_duration
+from .usage import ORDER as _USAGE_ORDER
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -253,6 +254,26 @@ def round_observed_models(usage_rec: Any) -> list[str]:
     return [obs] if isinstance(obs, str) and obs else []
 
 
+def _format_usage_line(role: str, summary: Any) -> str | None:
+    if not isinstance(summary, dict):
+        return None
+    runs = summary.get("runs")
+    counted = summary.get("counted")
+    kinds = summary.get("kinds")
+    if type(runs) is not int or runs < 0 or type(counted) is not int or not 0 <= counted <= runs:
+        return None
+    if kinds is not None and not isinstance(kinds, dict):
+        return None
+    if counted == 0:
+        return f"- Tokens stated by {role} CLI: none stated (0 of {runs} CLI runs)"
+    if not isinstance(kinds, dict):
+        return None
+    parts = [f"{k}={kinds[k]:,}" for k in _USAGE_ORDER if type(kinds.get(k)) is int and kinds[k] >= 0]
+    if not parts:
+        return None
+    return f"- Tokens stated by {role} CLI: {' '.join(parts)} ({counted} of {runs} CLI runs)"
+
+
 def render_report_md(report: dict[str, Any]) -> str:
     nc, disc, caveat_items = _accepting_caveats(report)
     caveats = ([f"{nc} not_checked"] if nc else []) + ([f"{disc} disclosed"] if disc else [])
@@ -306,8 +327,13 @@ def render_report_md(report: dict[str, Any]) -> str:
         f"- Commits: base=`{report['base_head'][:12]}` final=`{report['final_commit'][:12]}`",
         f"- Elapsed: {format_duration(report['total_elapsed_seconds'])} "
         f"(builder={format_duration(report['total_builder_seconds'])}, "
-        f"review={format_duration(report['total_review_seconds'])})", "",
+        f"review={format_duration(report['total_review_seconds'])})",
     ])
+    for role, key in (("builder", "builder_usage_summary"), ("reviewer", "reviewer_usage_summary")):
+        usage_line = _format_usage_line(role, report.get(key))
+        if usage_line:
+            lines.append(usage_line)
+    lines.append("")
     if report["accepted"] and caveats:
         lines.append(f"> WARNING: Accepted with unchecked or disclosed requirements ({', '.join(caveats)}):")
         for req in caveat_items:

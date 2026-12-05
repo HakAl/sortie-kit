@@ -1058,6 +1058,82 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn("runs=2 (1 not run)", changes_md)
         self.assertIn("- Not run: `pytest tests/net.py`: sandbox blocked loopback", changes_md)
 
+    def test_report_renders_stated_tokens_none_stated_missing_and_malformed(self) -> None:
+        from sortie_kit import report as report_mod
+
+        base_rep: dict[str, object] = {
+            "run_id": "run-tok", "repo": "/repo", "base_head": BASE, "final_commit": C1,
+            "accepted": True, "stop_reason": "accepted_round_0", "rounds_completed": 1, "repair_rounds": 0,
+            "total_elapsed_seconds": 12.0, "total_builder_seconds": 5.0, "total_review_seconds": 7.0,
+            "builder": {"agent": "codex", "model": "gpt-6.1-sol", "family": "gpt"},
+            "reviewer": {"agent": "agy", "provider": "agy", "model": "gemini-4-neon-high", "family": "gemini", "mode": "review-run"},
+            "rounds": [],
+        }
+
+        # Missing summaries -> renders as today with no Tokens line.
+        plain_md = report_mod.render_report_md(base_rep)
+        self.assertNotIn("Tokens stated by", plain_md)
+
+        # Both seats populated: exact CLI kind names in fixed order under Elapsed.
+        full_md = report_mod.render_report_md({
+            **base_rep,
+            "builder_usage_summary": {
+                "runs": 1, "counted": 1,
+                "kinds": {"reasoning": 61, "output": 2890, "cached_input": 406144, "input": 449945},
+            },
+            "reviewer_usage_summary": {
+                "runs": 1, "counted": 1,
+                "kinds": {"total": 84108, "thinking": 8113, "output": 14933, "cache_read": 538068, "input": 69175},
+            },
+        })
+        self.assertIn(
+            "- Elapsed: 12s (builder=5.0s, review=7.0s)\n"
+            "- Tokens stated by builder CLI: input=449,945 cached_input=406,144 output=2,890 reasoning=61 (1 of 1 CLI runs)\n"
+            "- Tokens stated by reviewer CLI: input=69,175 cache_read=538,068 output=14,933 thinking=8,113 total=84,108 (1 of 1 CLI runs)\n",
+            full_md,
+        )
+
+        # counted == 0 -> none stated (0 of M CLI runs).
+        zero_md = report_mod.render_report_md({
+            **base_rep,
+            "builder_usage_summary": {"runs": 2, "counted": 0, "kinds": {}},
+            "reviewer_usage_summary": {"runs": 0, "counted": 0, "kinds": {}},
+        })
+        self.assertIn("- Tokens stated by builder CLI: none stated (0 of 2 CLI runs)\n", zero_md)
+        self.assertIn("- Tokens stated by reviewer CLI: none stated (0 of 0 CLI runs)\n", zero_md)
+
+        # Non-integer / invalid / unknown kind entries are skipped without crashing; malformed summaries are omitted.
+        sec_key = "x" + "gh" + "p_" + "A1b2C3d4E5f6G7h8J9k0"
+        mixed_md = report_mod.render_report_md({
+            **base_rep,
+            "builder_usage_summary": {
+                "runs": 2, "counted": 1,
+                "kinds": {
+                    "input": 1000, "output": "bad", "reasoning": True, "thinking": 1.5, "total": -1,
+                    "__input__": 9, "cost": 42, sec_key: 7,
+                },
+            },
+            "reviewer_usage_summary": "not-a-dict",
+        })
+        self.assertIn("- Tokens stated by builder CLI: input=1,000 (1 of 2 CLI runs)\n", mixed_md)
+        for dropped in ("output=", "__input__", "cost=", sec_key):
+            self.assertNotIn(dropped, mixed_md)
+        self.assertNotIn("Tokens stated by reviewer CLI", mixed_md)
+
+        for bad_summary in (
+            {"runs": 1, "counted": 2, "kinds": {"input": 10}},
+            {"runs": -1, "counted": 0, "kinds": {}},
+            {"runs": 1, "counted": -1, "kinds": {}},
+            {"runs": True, "counted": 1, "kinds": {"input": 10}},
+            {"runs": 1, "counted": True, "kinds": {"input": 10}},
+            {"runs": 1, "counted": 1, "kinds": ["input", 10]},
+            {"runs": 2, "counted": 1, "kinds": {}},
+            {"runs": 2, "counted": 1, "kinds": {"output": "bad", "cost": 42}},
+        ):
+            with self.subTest(bad_summary=bad_summary):
+                bad_md = report_mod.render_report_md({**base_rep, "builder_usage_summary": bad_summary})
+                self.assertNotIn("Tokens stated by builder CLI", bad_md)
+
     def test_host_md_branch_commits_masking_cap_and_unavailable(self) -> None:
         from sortie_kit import git_ops, review_phase
         from sortie_kit.models import Refused
