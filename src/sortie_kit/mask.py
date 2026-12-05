@@ -48,6 +48,7 @@ EVERYTHING = re.compile(r"[^\x00]+")
 WORD = re.compile(r"(?:[^\s\"',{}&\\\x00]|\\(?![\"']))+")
 # Unquoted shell argument value following a secret CLI flag: consume full non-whitespace token (including commas/braces).
 FLAG_VALUE = re.compile(r"[^\s\"'\x00]+")
+QUOTED_FLAG_SECRET = re.compile(r"(?i)((?<=[\"'])--[a-z0-9_-]*" + SECRET_NAME + r"\s+)" + FLAG_VALUE.pattern)
 BEARER = re.compile(
     r"\b((?i:bearer|basic)\s+)(?![A-Za-z][a-z]*(?![A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/=-]{8,}"
 )
@@ -122,7 +123,13 @@ def _wordlike(run: str) -> bool:
     )
 
 
-def _masked(line: str) -> tuple[str, bool]:
+def _finish(line: str) -> str:
+    line = KNOWN.sub(MARK, line)
+    line = RUN.sub(lambda m: m.group() if _wordlike(m.group()) else MARK, line)
+    return re.sub(MARK + r"(?:\s*" + MARK + r")*", LEFT_OUT, line)
+
+
+def _masked(line: str) -> tuple[str, bool, str]:
     line, d1 = _after(line, AUTHORIZATION, True, EVERYTHING)
     line, d2 = _after(line, COOKIE, False, EVERYTHING)
     line = BEARER.sub(r"\1" + MARK, line)
@@ -130,9 +137,10 @@ def _masked(line: str) -> tuple[str, bool]:
     line, d4 = _after(line, FLAG_SECRET, False, FLAG_VALUE)
     d5 = any(m.end() == len(line) + 1 for m in FLAG_SECRET.finditer(line + " "))
     line = URL.sub("://" + MARK + "@", line)
-    line = KNOWN.sub(MARK, line)
-    line = RUN.sub(lambda m: m.group() if _wordlike(m.group()) else MARK, line)
-    return re.sub(MARK + r"(?:\s*" + MARK + r")*", LEFT_OUT, line), (d1 or d2 or d3 or d4 or d5)
+    quoted = QUOTED_FLAG_SECRET.sub(r"\1" + MARK, line)
+    out = _finish(quoted)
+    base = out if quoted == line else _finish(line)
+    return out, (d1 or d2 or d3 or d4 or d5), base
 
 
 def _placed(line: str) -> str:
@@ -149,7 +157,7 @@ def _marked(text: str) -> str:
 def _read_line(line: str, work: int = 0) -> tuple[str, int, bool]:
     kinds = PLACE.findall(line)
     if not kinds:
-        out, dangles = _masked(line)
+        out, dangles, _ = _masked(line)
         return out, 0, dangles
     cost = len(line) << min(len(kinds), PARTS)
     if len(kinds) > PARTS or work + cost > WORK:
@@ -157,16 +165,18 @@ def _read_line(line: str, work: int = 0) -> tuple[str, int, bool]:
     parts = PLACE.split(line)
     shown = tuple("" if kind == PARTED else " " for kind in kinds)
     seen: set[str] = set()
+    seen_base: set[str] = set()
     chosen = LEFT_OUT
     dangles = False
     for gaps in itertools.product(("", " "), repeat=len(kinds)):
         joined = parts[0] + "".join(gap + part for gap, part in zip(gaps, parts[1:]))
-        reading, d = _masked(joined)
+        reading, d, base = _masked(joined)
         dangles = dangles or d
         seen.add("".join(reading.split()))
+        seen_base.add("".join(base.split()))
         if gaps == shown:
             chosen = reading
-        if len(seen) > 1:
+        if len(seen) > 1 or len(seen_base) > 1:
             return LEFT_OUT, cost, True
     return chosen, cost, dangles
 

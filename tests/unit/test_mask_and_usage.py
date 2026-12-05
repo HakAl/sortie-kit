@@ -36,11 +36,144 @@ class MaskTests(unittest.TestCase):
             ("app --client-secret=topsecret123", f"app --client-secret={LEFT}"),
             ('"--password "foo --token "hunter2secret', f'"--password "foo --token "{LEFT}'),
             ("args: '--password 'x --api-key 'hunter2secret'", f"args: '--password 'x --api-key '{LEFT}'"),
+            ("error: '--password ' must not be empty", "error: '--password ' must not be empty"),
+            ('R  b -> "--password hunter2xyz"', f'R b -> "--password {LEFT}"'),
+            ("'--token secret99'", f"'--token {LEFT}'"),
             ("foo--password visible", "foo--password visible"),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
                 self.assertEqual(mask.mask_line(raw), expected)
+
+    def test_quoted_flag_differential_never_less_masked_than_v2(self) -> None:
+        """Differential check vs pinned v2 FLAG_SECRET without QUOTED_FLAG_SECRET.
+
+        "Less masked" is decided by three checks on every generated input:
+        1. Atomic structural refinement: replace LEFT_OUT with atomic sentinel NUL
+           in both `old` and `new`, split `new` on NUL into literal fragments, and
+           require `.*`-joined fragments to fullmatch `old`. Every literal span kept
+           by `new` must appear in `old` in order without matching inside an old
+           placeholder, so `new` only replaces additional spans of `old` with LEFT_OUT.
+        2. Sentinel preservation: any secret sentinel absent from `old` stays absent
+           from `new`.
+        3. Two-line monotonicity: under `mask_lines(line + "\\nfollowSecret99")`,
+           both lines must satisfy atomic structural refinement and `followSecret99`
+           must remain absent whenever `old` hid it (including control/unseen chars).
+        """
+        import itertools as it_mod
+        import re as re_mod
+        from unittest import mock
+
+        from sortie_kit import git_ops
+
+        v2_flag_secret = re_mod.compile(r"(?i)(?:^|(?<=\s))--[a-z0-9_-]*" + mask.SECRET_NAME + r"\s+")
+        never_match = re_mod.compile(r"(?!)(x)")
+
+        def is_at_least_as_masked(old: str, new: str) -> bool:
+            if "\x00" in old or "\x00" in new:
+                return False
+            old_tok = old.replace(LEFT, "\x00")
+            new_tok = new.replace(LEFT, "\x00")
+            pat = ".*".join(re_mod.escape(part) for part in new_tok.split("\x00"))
+            return re_mod.fullmatch(pat, old_tok, re_mod.DOTALL) is not None
+
+        # Verify atomic placeholder behavior directly.
+        self.assertFalse(is_at_least_as_masked(LEFT, LEFT + "t]"))
+        self.assertFalse(is_at_least_as_masked(LEFT, LEFT + "out]"))
+
+        explicit = [
+            'R  b -> "--password hunter2xyz"',
+            "'--token secret99'",
+            '"--password "foo --token "hunter2secret',
+            "args: '--password 'x --api-key 'hunter2secret'",
+            "error: '--password ' must not be empty",
+            'error: "--password " must not be empty',
+            '"--token x://u:sec"ret@host',
+            '"--password --token',
+            '"--password --token hunter2secret"',
+            '"--password --token "hunter2secret"',
+            "'--password \"x' --token 'hunter2secret'",
+            '"--password \'x" --token "hunter2secret"',
+            "'cmd \"--password 'foo --token 'hunter2secret'",
+            '"\ufffd--token secret99"',
+            '"\u034f--token secret99"',
+            '"\x1b[31m--token secret99"',
+            '"--tok\u034fen secret99"',
+            '"--tok\x1b[31men secret99"',
+        ]
+        corpus: list[str] = list(explicit)
+        for prefix, f1, sep1, val1, mid, f2, sep2, val2 in it_mod.product(
+            ("", "R  b -> ", "args: ", '"', "'"),
+            ("--password", "--token"),
+            (" ", "  ", ' "', " '", '" ', "' "),
+            ("", "valA111", 'valA111"', "valA111'", "foo"),
+            ("", " ", '" ', "' "),
+            ("", "--api-key"),
+            (" ", ' "', " '"),
+            ("valB222", 'valB222"', "valB222'"),
+        ):
+            if not f2 and (sep2 != " " or val2 != "valB222"):
+                continue
+            tail = (f2 + sep2 + val2) if f2 else ""
+            corpus.append(f"{prefix}{f1}{sep1}{val1}{mid}{tail}")
+        for base in (
+            "--password valA111",
+            "--token valA111 --api-key valB222",
+            "--password  --token valB222",
+            '--password "valA111" --token "valB222"',
+            "--password 'valA111' --token 'valB222'",
+        ):
+            corpus.append(f'"{base}"')
+            corpus.append(f"'{base}'")
+            corpus.append(f'"\ufffd{base}"')
+            corpus.append(f"'\u034f{base}'")
+
+        sentinels = ("valA111", "valB222", "hunter2secret", "hunter2xyz", "secret99", "followSecret99")
+        more_masked = 0
+        with (
+            mock.patch.object(mask, "FLAG_SECRET", v2_flag_secret),
+            mock.patch.object(mask, "QUOTED_FLAG_SECRET", never_match),
+        ):
+            v2_line_out = [mask.mask_line(s) for s in corpus]
+            v2_next_out = [mask.mask_lines(s + "\nfollowSecret99") for s in corpus]
+
+        for raw, old, old_lines in zip(corpus, v2_line_out, v2_next_out):
+            new = mask.mask_line(raw)
+            self.assertTrue(
+                is_at_least_as_masked(old, new),
+                f"less masked on {raw!r}: v2={old!r}, new={new!r}",
+            )
+            for tok in sentinels:
+                if tok in raw and tok not in old:
+                    self.assertNotIn(tok, new, f"sentinel {tok!r} leaked on {raw!r}")
+            if new != old:
+                more_masked += 1
+
+            new_lines = mask.mask_lines(raw + "\nfollowSecret99")
+            self.assertEqual(len(new_lines), len(old_lines), f"line count changed on {raw!r}")
+            for old_l, new_l in zip(old_lines, new_lines):
+                self.assertTrue(
+                    is_at_least_as_masked(old_l, new_l),
+                    f"two-line less masked on {raw!r}: v2={old_lines!r}, new={new_lines!r}",
+                )
+            if "followSecret99" not in "\n".join(old_lines):
+                self.assertNotIn("followSecret99", "\n".join(new_lines), f"dangling regression on {raw!r}")
+
+        self.assertGreater(more_masked, 0)
+        self.assertEqual(
+            mask.mask_line("error: '--password ' must not be empty"),
+            v2_line_out[explicit.index("error: '--password ' must not be empty")],
+        )
+        # Control/unseen char right before quote-prefixed flag keeps v2 fail-closed two-line hiding.
+        for ctrl in ("\ufffd", "\u034f", "\x1b[31m"):
+            self.assertEqual(mask.mask_lines(f'"{ctrl}--token sample"\nfollowSecret99'), [LEFT, LEFT])
+        # Control/unseen char inside quote-prefixed flag name also fails closed.
+        self.assertEqual(mask.mask_lines('"--tok\u034fen sample"\nfollowSecret99'), [LEFT, LEFT])
+
+        # End-to-end porcelain rename carrying a quote-prefixed flag filename.
+        renamed = git_ops._parse_porcelain_z(b"R  --password hunter2xyz\x00b\x00")
+        self.assertEqual(renamed, ['R  b -> "--password hunter2xyz"'])
+        self.assertEqual(mask.mask_line(renamed[0]), f'R b -> "--password {LEFT}"')
 
     def test_control_and_unseen_chars_inside_secret_drop_entire_line(self) -> None:
         # Splitting a known prefix with replacement char or ANSI escape yields differing readings -> LEFT_OUT
@@ -144,8 +277,11 @@ class MaskTests(unittest.TestCase):
         # Preceding line above WORK fails closed to dangling without reading it, and empty placed skips lookback.
         self.assertEqual(mask.mask_lines("a" * (mask.WORK + 1) + "\nnext line", max_lines=1), [LEFT])
         self.assertEqual(mask.mask_lines("\n" * 20000, tail_chars=12000), [])
-        # When max_lines trims past a dropped first line, its ordinary lookback overrides drop_first.
+        # When max_lines trims past a dropped first line, its ordinary lookback overrides drop_first;
+        # a dangling lookback line still hides the first kept line.
         self.assertEqual(mask.mask_lines("drop\nordinary\nkeep me", drop_first=True, max_lines=1), ["keep me"])
+        self.assertEqual(mask.mask_lines("drop\napi_key=\nhunter2secret", drop_first=True, max_lines=1), [LEFT])
+        self.assertEqual(mask.mask_lines("drop\n--token\nhunter2secret", drop_first=True, max_lines=1), [LEFT])
 
     def test_export_refusals_mask_builder_paths_without_repr(self) -> None:
         from pathlib import Path
