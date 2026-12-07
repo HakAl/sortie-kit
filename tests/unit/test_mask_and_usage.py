@@ -175,6 +175,107 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(renamed, ['R  b -> "--password hunter2xyz"'])
         self.assertEqual(mask.mask_line(renamed[0]), f'R b -> "--password {LEFT}"')
 
+    def test_double_mask_collapses_out_residue_without_showing_more_than_v2(self) -> None:
+        """Collapsing ' out]' after [left out] fixes double-mask residue and stays >= v2."""
+        import itertools as it_mod
+        import re as re_mod
+
+        # Observed line: double-masking equals single-masking.
+        raw_where = "candidate/scripts/se-key:93; existing guard tests pass"
+        once = mask.mask_line(raw_where)
+        self.assertEqual(once, f"candidate/scripts/se-key:{LEFT} existing guard tests pass")
+        self.assertEqual(mask.mask_line(once), once)
+        self.assertNotIn(f"{LEFT} out]", mask.mask_line(once))
+
+        # Same through FLAG_SECRET, QUOTED_FLAG_SECRET, and quoted values.
+        for raw, expected in (
+            ("cmd --password hunter2 --ok", f"cmd --password {LEFT} --ok"),
+            ("cmd --api-key valA111", f"cmd --api-key {LEFT}"),
+            ('R b -> "--password hunter2"', f'R b -> "--password {LEFT}"'),
+            ('api_key="my secret" ok', f'api_key="{LEFT}" ok'),
+            ('cmd --api-key "my secret" --ok', f'cmd --api-key "{LEFT}" --ok'),
+            ('Authorization: "my secret" ok', f'Authorization: "{LEFT}" ok'),
+        ):
+            m1 = mask.mask_line(raw)
+            self.assertEqual(m1, expected, raw)
+            self.assertEqual(mask.mask_line(m1), m1, raw)
+
+        # Collapsing after _read_line keeps v2 fail-closed control-char disagreement intact.
+        for raw in (
+            "password=s" + "k-1234567890ab\x1b[31mout]\ufffd",
+            "\tDEMO42\x1b[31mCookie: ; out]",
+        ):
+            self.assertEqual(mask.mask_lines(raw + "\nfollowSecret99"), [LEFT, LEFT], raw)
+        # Control-char line whose readings agree still collapses ' out]' at _read_line's second return.
+        ctrl_line = f"\x1b[1mWARN\x1b[0m: candidate/scripts/se-key:{LEFT} existing"
+        self.assertEqual(mask.mask_line(ctrl_line), f"WARN: candidate/scripts/se-key:{LEFT} existing")
+
+        def v2_read_line(line: str) -> tuple[str, bool]:
+            kinds = mask.PLACE.findall(line)
+            if not kinds:
+                out, dangles, _ = mask._masked(line)
+                return out, dangles
+            if len(kinds) > mask.PARTS or (len(line) << min(len(kinds), mask.PARTS)) > mask.WORK:
+                return LEFT, True
+            parts = mask.PLACE.split(line)
+            shown = tuple("" if kind == mask.PARTED else " " for kind in kinds)
+            seen: set[str] = set()
+            seen_base: set[str] = set()
+            chosen, dangles = LEFT, False
+            for gaps in it_mod.product(("", " "), repeat=len(kinds)):
+                joined = parts[0] + "".join(gap + part for gap, part in zip(gaps, parts[1:]))
+                reading, d, base = mask._masked(joined)
+                dangles = dangles or d
+                seen.add("".join(reading.split()))
+                seen_base.add("".join(base.split()))
+                if gaps == shown:
+                    chosen = reading
+                if len(seen) > 1 or len(seen_base) > 1:
+                    return LEFT, True
+            return chosen, dangles
+
+        def strip_out_tail(s: str) -> str:
+            return re_mod.sub(re_mod.escape(LEFT) + r"(?: out\])+", LEFT, s)
+
+        def is_at_least_as_masked(a: str, b: str) -> bool:
+            if "\x00" in a or "\x00" in b:
+                return False
+            at = a.replace(LEFT, "\x00")
+            bt = b.replace(LEFT, "\x00")
+            pat = ".*".join(re_mod.escape(p) for p in bt.split("\x00"))
+            return re_mod.fullmatch(pat, at, re_mod.DOTALL) is not None
+
+        heads = (
+            "se-key:", "api_key=", "password:", "Authorization: ", "Authorization: Bearer ",
+            "Set-Cookie: ", 'Cookie: Authorization: "a" ', "--password ", '"--password ',
+            "'--token ", "Bearer ", "https://",
+        )
+        vals = (
+            "valA111", LEFT, f"{LEFT} valB222", f'"{LEFT}"', f'"{LEFT} valB222"',
+            "u:valA111@host", "s" + f"k-proj{MIXED}", f"a\x1b[31m{LEFT}", f"\ufffd{LEFT}",
+        )
+        tails = ("", " --token valB222", f" api_key={LEFT}", " password=", " existing tests pass")
+        corpus = [h + v + t for h, v, t in it_mod.product(heads, vals, tails)]
+        corpus.extend((
+            raw_where, once, 'Cookie: Authorization: "a" password=', f"--password {LEFT} --ok",
+            f'"--password {LEFT}"', f"a {LEFT} {LEFT} b", f'api_key="{LEFT}',
+            f"api_key=[le\x1b[0mft out]", ";Cookie: Proxy-Authorization: '--password '--token ",
+            (f"{LEFT} " * 20) + "DEMO42",
+        ))
+
+        for raw in corpus:
+            placed = mask._placed(mask._marked(raw))
+            old, old_dangles = v2_read_line(placed) if placed else ("", False)
+            m1 = mask.mask_line(raw)
+            self.assertIn(m1, (old, strip_out_tail(old)), f"unexpected diff on {raw!r}: v2={old!r}, new={m1!r}")
+            if old_dangles:
+                self.assertNotIn("followSecret99", "\n".join(mask.mask_lines(raw + "\nfollowSecret99")), raw)
+            m2 = mask.mask_line(m1)
+            self.assertTrue(
+                is_at_least_as_masked(m1, m2),
+                f"second pass showed more text on {raw!r}: m1={m1!r}, m2={m2!r}",
+            )
+
     def test_control_and_unseen_chars_inside_secret_drop_entire_line(self) -> None:
         # Splitting a known prefix with replacement char or ANSI escape yields differing readings -> LEFT_OUT
         self.assertEqual(mask.mask_line("key s" + "k-ab\ufffd1234567890 failed"), LEFT)

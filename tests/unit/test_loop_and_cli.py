@@ -1174,6 +1174,11 @@ class LoopAndCliTests(unittest.TestCase):
                 loop._readable_builder_tail(None, ExecResult(1, False, 1.0, b"build failed: missing dep\n", cut_err), empty_unw),
                 ["build failed: missing dep"],
             )
+        # Gate 118 m1: secret in stdout on the fallback path is still masked across line breaks.
+        with self.subTest(case="no_form_stdout_fallback_masks_secret"):
+            got_sec = loop._readable_builder_tail(None, ExecResult(1, False, 1.0, b"api_key=\nhunter2secret\n", cut_err), empty_unw)
+            self.assertNotIn("hunter2secret", "\n".join(got_sec))
+            self.assertEqual(got_sec, ["api_key=", mask.LEFT_OUT])
         # When fallback stdout is empty (via real unwrap) or itself only [left out], keep single [left out]; both empty stays [].
         with self.subTest(case="no_form_empty_or_left_out_fallback"):
             self.assertEqual(

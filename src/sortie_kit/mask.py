@@ -158,7 +158,7 @@ def _read_line(line: str, work: int = 0) -> tuple[str, int, bool]:
     kinds = PLACE.findall(line)
     if not kinds:
         out, dangles, _ = _masked(line)
-        return out, 0, dangles
+        return re.sub(re.escape(LEFT_OUT) + r"(?: out\])+", LEFT_OUT, out), 0, dangles
     cost = len(line) << min(len(kinds), PARTS)
     if len(kinds) > PARTS or work + cost > WORK:
         return LEFT_OUT, 0, True
@@ -178,7 +178,7 @@ def _read_line(line: str, work: int = 0) -> tuple[str, int, bool]:
             chosen = reading
         if len(seen) > 1 or len(seen_base) > 1:
             return LEFT_OUT, cost, True
-    return chosen, cost, dangles
+    return re.sub(re.escape(LEFT_OUT) + r"(?: out\])+", LEFT_OUT, chosen), cost, dangles
 
 
 def mask_line(text: str | None, *, max_len: int | None = None) -> str:
