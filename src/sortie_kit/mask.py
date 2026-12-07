@@ -58,6 +58,9 @@ KNOWN = re.compile(
 )
 RUN = re.compile(r"[A-Za-z0-9+=_-]{32,}")
 DANGLE_TAIL = re.compile(r"(?:[\"']\s*)?\\?\s*\Z")
+YAML_BLOCK = re.compile(
+    r"(?i)(?:(?:proxy-)?authorization|" + SECRET_NAME + r')(?:\\*["\'])?\s*:(?:(?:\s+(?:&\S+|!\S+)){1,2}\s+|\s*)[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?\s*\Z'
+)
 
 
 def _closes(line: str, begin: int, quote: str, depth: int) -> int:
@@ -196,6 +199,34 @@ def mask_line(text: str | None, *, max_len: int | None = None) -> str:
     return cleaned
 
 
+def _is_yaml_block(line: str) -> bool:
+    if line.startswith("#") or ":" not in line or ("|" not in line and ">" not in line):
+        return False
+    checks = (line, PLACE.sub("", line), PLACE.sub(" ", line)) if PLACE.search(line) else (line,)
+    return any(YAML_BLOCK.search(s) is not None for s in checks)
+
+
+def _yaml_hidden(lines: list[str]) -> list[tuple[str, bool]]:
+    out: list[tuple[str, bool]] = []
+    block_indent: int | None = None
+    for raw in lines:
+        if not (line := _placed(raw)):
+            continue
+        indent = 0
+        for ch in raw:
+            if ch.isspace():
+                indent += 8 - (indent % 8) if ch == "\t" else 1
+            elif ch.isprintable():
+                break
+        if block_indent is not None and indent <= block_indent:
+            block_indent = None
+        in_block = block_indent is not None
+        if not in_block and _is_yaml_block(line):
+            block_indent = indent
+        out.append((line, in_block))
+    return out
+
+
 def mask_lines(
     text: str | None,
     *,
@@ -217,20 +248,20 @@ def mask_lines(
     lines = BREAK.split(marked)
     if drop_first:
         lines = lines[1:]
-    placed = [line for line in map(_placed, lines) if line]
+    placed = _yaml_hidden(lines)
     if not placed:
         return []
     hide_next = drop_first
     if max_lines is not None and len(placed) > max_lines:
-        prev = placed[-max_lines - 1]
+        prev = placed[-max_lines - 1][0]
         hide_next = len(prev) > WORK or _read_line(prev, 0)[2]
         placed = placed[-max_lines:]
     cleaned: list[str] = []
     work = 0
-    for line in placed:
+    for line, in_block in placed:
         masked_text, cost, next_dangles = _read_line(line, work)
         work += cost
-        cleaned.append(LEFT_OUT if hide_next else masked_text)
+        cleaned.append(LEFT_OUT if (hide_next or in_block) else masked_text)
         hide_next = next_dangles
     limit = max(0, max_line)
     out = [

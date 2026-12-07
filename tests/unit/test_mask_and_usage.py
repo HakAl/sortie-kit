@@ -276,6 +276,175 @@ class MaskTests(unittest.TestCase):
                 f"second pass showed more text on {raw!r}: m1={m1!r}, m2={m2!r}",
             )
 
+    def test_mask_lines_hides_yaml_block_scalar_and_never_less_masked_than_v2(self) -> None:
+        """YAML block scalars under secret keys hide indented body lines and stay >= v2."""
+        from unittest import mock
+
+        # Required indicators (|, >, |-, >-) plus chomping/indent/comment variants and dedent stop.
+        for indicator in ("|", ">", "|-", ">-", "|+", ">+", "|2", "|-2", "|2-", ">- # note"):
+            with self.subTest(indicator=indicator):
+                raw = f"password: {indicator}\n  hunter2secret\n  secondSecret\nother: visible"
+                got = mask.mask_lines(raw)
+                self.assertNotIn("hunter2secret", "\n".join(got))
+                self.assertNotIn("secondSecret", "\n".join(got))
+                self.assertEqual(got[1:], [LEFT, LEFT, "other: visible"])
+                self.assertEqual(mask.mask_lines("\n".join(got)), got)
+
+        # Nested indent, blank lines inside scalar, tabs, ANSI colors, list item, back-to-back, and >max_lines.
+        for label, raw, expected in (
+            (
+                "nested_blank_lines",
+                "env:\n  api_key: |-\n    secretLine1\n\n    secretLine2\n  other: visible",
+                ["env:", f"api_key: {LEFT}", LEFT, LEFT, "other: visible"],
+            ),
+            (
+                "tab_indented_body",
+                "password: |\n\thunter2secret\nother: visible",
+                [f"password: {LEFT}", LEFT, "other: visible"],
+            ),
+            (
+                "ansi_colored_yaml",
+                "\x1b[32m  password: |\x1b[0m\n\x1b[33m    hunter2secret\x1b[0m\n\x1b[32m  other: visible\x1b[0m",
+                [f"password: {LEFT}", LEFT, "other: visible"],
+            ),
+            (
+                "control_char_in_key",
+                "pass\x1b[31mword: |\n  hunter2secret\nother: visible",
+                [LEFT, LEFT, "other: visible"],
+            ),
+            (
+                "nonprintable_before_indent",
+                "password: |\n\x07  hunter2secret\nother: visible",
+                [f"password: {LEFT}", LEFT, "other: visible"],
+            ),
+            (
+                "list_item_and_next_item",
+                "- password: >-\n    hunter2secret\n- other: visible",
+                [f"- password: {LEFT}", LEFT, "- other: visible"],
+            ),
+            (
+                "back_to_back_scalars",
+                "password: |\n  sec1\napi_key: >-\n  sec2\nother: visible",
+                [f"password: {LEFT}", LEFT, f"api_key: {LEFT}", LEFT, "other: visible"],
+            ),
+            (
+                "dangling_inside_scalar_preserves_hide_next",
+                "password: |\n  api_key=\nother: visible",
+                [f"password: {LEFT}", LEFT, LEFT],
+            ),
+            (
+                "authorization_block_scalar",
+                "Authorization: |\n  Bearer secretTok99\nother: visible",
+                [f"Authorization: {LEFT}", LEFT, "other: visible"],
+            ),
+            (
+                "long_scalar_exceeding_max_lines",
+                "password: |\n" + "".join(f"  lineSec{i}\n" for i in range(8)) + "other: visible",
+                [LEFT, LEFT, LEFT, LEFT, LEFT, "other: visible"],
+            ),
+            (
+                "anchor_and_tag_headers",
+                "password: &ref |-\n  secAnchor\napi_key: !!str >\n  secTag\nother: visible",
+                ["password: &ref |-", LEFT, f"api_key: {LEFT} >", LEFT, "other: visible"],
+            ),
+            (
+                "comment_line_not_yaml_block",
+                "# password: |\n  status: visible",
+                [f"# password: {LEFT}", "status: visible"],
+            ),
+            (
+                "non_secret_yaml_unchanged",
+                "description: |\n  plain text\nother: visible",
+                ["description: |", "plain text", "other: visible"],
+            ),
+            (
+                "shell_pipe_not_yaml_block",
+                "password: | grep foo\n  indented_ok",
+                [f"password: {LEFT} grep foo", "indented_ok"],
+            ),
+            (
+                "redirect_not_yaml_block",
+                "password: >out.txt\n  indented_ok",
+                [f"password: {LEFT}", "indented_ok"],
+            ),
+        ):
+            with self.subTest(case=label):
+                got = mask.mask_lines(raw)
+                self.assertEqual(got, expected, label)
+                self.assertEqual(mask.mask_lines("\n".join(got)), got, label)
+
+        # Differential check against v2 (with _is_yaml_block disabled): no line is less masked than v2,
+        # and every line that is more masked is strictly an indented body line under a secret block scalar.
+        docs = [
+            ("yaml_pipe", [f"password: {LEFT}", LEFT, "other: ok"], "password: |\n  valSecret1\nother: ok"),
+            ("yaml_gt", [f"token: {LEFT}", LEFT, "other: ok"], "token: >\n  valSecret1\nother: ok"),
+            ("yaml_pipe_minus", [f"api_key: {LEFT}", LEFT, LEFT, "other: ok"], "  api_key: |-\n    valSecret1\n    valSecret2\n  other: ok"),
+            ("yaml_gt_minus", [f"client_secret: {LEFT}", LEFT, LEFT, "other: ok"], "  client_secret: >-\n    valSecret1\n\n    valSecret2\n  other: ok"),
+            ("yaml_quoted_key", [f'"password": {LEFT}', LEFT, "other: ok"], '"password": |\n  valSecret1\nother: ok'),
+            ("yaml_auth", [f"Authorization: {LEFT}", LEFT, "other: ok"], "Authorization: |-\n  valSecret1\nother: ok"),
+            ("yaml_cookie", [f"cookie: {LEFT}", LEFT, "other: ok"], "cookie: >\n  valSecret1\nother: ok"),
+            ("yaml_anchor", ["password: &ref |-", LEFT, "other: ok"], "password: &ref |-\n  valSecret1\nother: ok"),
+            ("yaml_tag", [f"password: {LEFT} >", LEFT, "other: ok"], "password: !!str >\n  valSecret1\nother: ok"),
+            ("yaml_comment", None, "# password: |\n  plainText\nother: ok"),
+            ("yaml_non_secret", None, "title: |\n  plainText\nother: ok"),
+            ("yaml_same_indent", None, "password: |\nother: ok"),
+            ("yaml_dedented", None, "  password: |\nother: ok"),
+            ("yaml_trailing_cmd", None, "password: | cat\n  plainText"),
+            ("yaml_trailing_text", None, "password: >-foo\n  plainText"),
+            ("yaml_zero_indent", None, "password: |0\n  plainText"),
+            ("equals_not_yaml", None, "password = |\n  plainText"),
+            ("plain_json", None, '{\n  "api_key": "valSecret1",\n  "other": "ok"\n}'),
+            ("dangling_bare", None, "api_key=\n  valSecret1\nother: ok"),
+            ("cli_flag", None, "cmd --password valSecret1\n  indented_ok"),
+            ("normal_log", None, "step 1: ok\n  detail: ok\nstep 2: done"),
+        ]
+        more_masked_labels: list[str] = []
+        for label, expected_new, doc in docs:
+            with mock.patch.object(mask, "_is_yaml_block", return_value=False):
+                old = mask.mask_lines(doc, max_lines=None, max_total=None)
+            new = mask.mask_lines(doc, max_lines=None, max_total=None)
+            self.assertEqual(len(new), len(old), label)
+            changed = False
+            for old_l, new_l in zip(old, new):
+                if new_l != old_l:
+                    self.assertEqual(new_l, LEFT, f"less masked on {label}: v2={old_l!r}, new={new_l!r}")
+                    changed = True
+            if changed:
+                more_masked_labels.append(label)
+            if expected_new is not None:
+                self.assertEqual(new, expected_new, label)
+                self.assertTrue(changed, label)
+            else:
+                self.assertEqual(new, old, label)
+        self.assertEqual(
+            more_masked_labels,
+            [
+                "yaml_pipe", "yaml_gt", "yaml_pipe_minus", "yaml_gt_minus",
+                "yaml_quoted_key", "yaml_auth", "yaml_cookie", "yaml_anchor", "yaml_tag",
+            ],
+        )
+
+        # Anchor + tag together still matches under {0,2}, and repeated &/! prefixes stay linear.
+        import time as time_mod
+
+        self.assertEqual(
+            mask.mask_lines("password: &ref !!str |-\n  secBoth\nother: ok"),
+            ["password: &ref !!str |-", LEFT, "other: ok"],
+        )
+        for prefix, count, suffix in (
+            ("&password: ", 9000, "|X"),
+            ("!password: ", 9000, "|X"),
+            ("key:&", 12000, " |X"),
+            ("key:!", 12000, " |X"),
+            ('key":&', 12000, " |X"),
+        ):
+            raw = prefix * count + suffix
+            t0 = time_mod.monotonic()
+            out = mask.mask_lines(raw)
+            elapsed = time_mod.monotonic() - t0
+            self.assertEqual(len(out), 1, prefix)
+            self.assertLess(elapsed, 2.0, f"YAML_BLOCK backtracked on {prefix!r} ({elapsed:.2f}s)")
+
     def test_control_and_unseen_chars_inside_secret_drop_entire_line(self) -> None:
         # Splitting a known prefix with replacement char or ANSI escape yields differing readings -> LEFT_OUT
         self.assertEqual(mask.mask_line("key s" + "k-ab\ufffd1234567890 failed"), LEFT)
