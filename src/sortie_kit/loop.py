@@ -54,9 +54,13 @@ def _readable_builder_tail(output_form: str | None, b_res: Any, b_unwrapped: usa
     err_lines = mask.mask_tail(b_res.stderr)
     if output_form is not None:
         err_lines = [line for line in err_lines if not line.startswith("{")]
-    if err_lines:
+        return err_lines if any(line != mask.LEFT_OUT for line in err_lines) else []
+    if any(line != mask.LEFT_OUT for line in err_lines):
         return err_lines
-    return mask.mask_tail(b_res.stdout) if output_form is None else []
+    out_lines = mask.mask_tail(b_res.stdout)
+    if any(line != mask.LEFT_OUT for line in out_lines):
+        return out_lines
+    return [mask.LEFT_OUT] if (out_lines or err_lines) else []
 
 
 def _carry_open_findings(prior_findings: list[dict[str, Any]], parsed: dict[str, Any]) -> list[dict[str, Any]]:

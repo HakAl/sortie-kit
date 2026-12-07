@@ -274,6 +274,14 @@ class MaskTests(unittest.TestCase):
                     self.assertEqual(got_t[0], LEFT)
                     self.assertEqual(got_t[1:3], ["ok", "ok"])
 
+        # An 8 KiB cut inside an OSC sequence holding a single LF hides the value on the following line.
+        for pad, fill_len in ((0, 8175), (30, 8175), (0, 8173)):
+            raw_osc = (b"p" * pad) + b"Authorization: \x1b]0;\n\x07myshortsecret\n" + (b"x" * fill_len) + b"\n"
+            with self.subTest(osc_pad=pad, osc_fill=fill_len):
+                got_osc = mask.mask_tail(raw_osc)
+                self.assertNotIn("myshortsecret", "\n".join(got_osc))
+                self.assertEqual(got_osc, [LEFT, LEFT])
+
         # Preceding line above WORK fails closed to dangling without reading it, and empty placed skips lookback.
         self.assertEqual(mask.mask_lines("a" * (mask.WORK + 1) + "\nnext line", max_lines=1), [LEFT])
         self.assertEqual(mask.mask_lines("\n" * 20000, tail_chars=12000), [])

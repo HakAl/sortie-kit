@@ -1161,6 +1161,93 @@ class LoopAndCliTests(unittest.TestCase):
             self.assertLessEqual(len(ln), 200)
             self.assertTrue(ln.endswith(mask.CUT))
 
+    def test_readable_builder_tail_left_out_only_stderr_fallback_and_differential_subset(self) -> None:
+        import itertools as it_mod
+        from sortie_kit import usage
+
+        empty_unw = usage.Unwrapped(None, {}, None, None)
+
+        # Shape 1 (no output form): >= TAIL stderr with one tail line masks to ["[left out]"], so fall back to stdout.
+        cut_err = b"x" * 9000 + b"\nError: disk full\n"
+        with self.subTest(case="no_form_stdout_fallback"):
+            self.assertEqual(
+                loop._readable_builder_tail(None, ExecResult(1, False, 1.0, b"build failed: missing dep\n", cut_err), empty_unw),
+                ["build failed: missing dep"],
+            )
+        # When fallback stdout is empty (via real unwrap) or itself only [left out], keep single [left out]; both empty stays [].
+        with self.subTest(case="no_form_empty_or_left_out_fallback"):
+            self.assertEqual(
+                loop._readable_builder_tail(None, ExecResult(1, False, 1.0, b"", cut_err), usage.unwrap(None, b"")),
+                [mask.LEFT_OUT],
+            )
+            self.assertEqual(
+                loop._readable_builder_tail(None, ExecResult(1, False, 1.0, b"y" * 9000 + b"\nhidden\n", cut_err), empty_unw),
+                [mask.LEFT_OUT],
+            )
+            self.assertEqual(
+                loop._readable_builder_tail(None, ExecResult(1, False, 1.0, b"", b""), usage.unwrap(None, b"")),
+                [],
+            )
+
+        # Shape 2 (with output form, real unwrap): >= TAIL JSON error line masks to ["[left out]"]; behave as empty tail ([]).
+        cut_json_err = b"x" * 9000 + b'\n{"type":"error"}\n'
+        with self.subTest(case="output_form_json_stderr_empty"):
+            self.assertEqual(
+                loop._readable_builder_tail(
+                    "codex-jsonl",
+                    ExecResult(1, False, 1.0, b"unused stdout\n", cut_json_err),
+                    usage.unwrap("codex-jsonl", b"unused stdout\n"),
+                ),
+                [],
+            )
+
+        # Mixed stderr (at least one visible non-[left out] line) keeps stderr without falling back.
+        mixed_err = b"x" * 9000 + b"\nError: disk full\nreal detail\n"
+        for form in (None, "codex-jsonl"):
+            self.assertEqual(
+                loop._readable_builder_tail(form, ExecResult(1, False, 1.0, b"fallback stdout\n", mixed_err), empty_unw),
+                [mask.LEFT_OUT, "real detail"],
+            )
+
+        # Differential check across 384 stderr inputs: shown stderr lines are always a subsequence/subset of v2.
+        prefixes = (b"", b"p" * (mask.TAIL - 10), b"p" * mask.TAIL, b"p" * (mask.TAIL + 100))
+        bodies = (
+            b"",
+            b"\n",
+            b"Error: disk full\n",
+            b'{"type":"error"}\n',
+            b"api_key=\nhunter2secret\n",
+            b"api_key=\npassword=\nhunter2secret\n",
+            b"Error: disk full\nsecond line\n",
+            b'{"type":"error"}\nreal error\n',
+            b"\x1b[31ms" + b"k-ab1234567890\n",
+            b"ok1\n\x1b[31ms" + b"k-ab1234567890\n",
+            b"token=abc123\n",
+            b"line1\nline2\nline3\n",
+        )
+        suffixes = (b"", b"\n", b"\n\n", b'{"msg":"tail"}\n')
+        cases = [p + b + s for p, b, s in it_mod.product(prefixes, bodies, suffixes)]
+        self.assertGreaterEqual(len(cases), 192)
+        for form in (None, "codex-jsonl"):
+            for raw_err in cases:
+                v2_err = mask.mask_tail(raw_err)
+                if form is not None:
+                    v2_err = [line for line in v2_err if not line.startswith("{")]
+                got_err_only = loop._readable_builder_tail(form, ExecResult(1, False, 1.0, b"", raw_err), empty_unw)
+                # Every shown line must appear in v2_err in order (subsequence => subset, zero hidden stderr revealed).
+                it = iter(v2_err)
+                self.assertTrue(
+                    all(line in it for line in got_err_only),
+                    f"form={form!r} showed stderr not in v2: got={got_err_only!r}, v2={v2_err!r}",
+                )
+                self.assertLessEqual(len(got_err_only), len(v2_err))
+                if form is None:
+                    got_fb = loop._readable_builder_tail(None, ExecResult(1, False, 1.0, b"fallback ok\n", raw_err), empty_unw)
+                    if any(line != mask.LEFT_OUT for line in v2_err):
+                        self.assertEqual(got_fb, v2_err)
+                    else:
+                        self.assertEqual(got_fb, ["fallback ok"])
+
     def test_mask_multiline_masks_before_split_and_preserves_ordinary_text(self) -> None:
         from sortie_kit import review_phase
 
