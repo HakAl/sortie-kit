@@ -93,26 +93,30 @@ def stop_group(
     return gone and child.poll() is not None
 
 
-def _drain_fd(fd: int, buf: bytearray, limit: int, max_reads: int = 4) -> tuple[bool, bool]:
-    """Read up to `max_reads` chunks from non-blocking fd so outer loop checks deadlines fairly."""
+def _drain_fd(fd: int, buf: bytearray, limit: int, max_reads: int = 4) -> tuple[bool, bool, bool]:
+    """Read up to `max_reads` chunks from non-blocking fd; returns (eof, truncated, failed)."""
     truncated = False
     for _ in range(max_reads):
         try:
             chunk = os.read(fd, 65536)
+        except InterruptedError:
+            continue
         except BlockingIOError:
-            return False, truncated
+            return False, truncated, False
         except OSError as exc:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                return False, truncated
-            return True, truncated
+                return False, truncated, False
+            if exc.errno == errno.EINTR:
+                continue
+            return True, truncated, True
         if not chunk:
-            return True, truncated
+            return True, truncated, False
         room = limit - len(buf)
         if room > 0:
             buf.extend(chunk[:room])
         if len(chunk) > max(0, room):
             truncated = True
-    return False, truncated
+    return False, truncated, False
 
 
 def _close_quietly(fd: int) -> None:
@@ -200,11 +204,13 @@ def run_command(
                 for fd in ready:
                     kind = open_fds.get(fd)
                     if kind == "out":
-                        eof, trunc = _drain_fd(fd, out_buf, max_stdout_bytes)
+                        eof, trunc, failed = _drain_fd(fd, out_buf, max_stdout_bytes)
                         out_trunc = out_trunc or trunc
                     else:
-                        eof, trunc = _drain_fd(fd, err_buf, max_stderr_bytes)
+                        eof, trunc, failed = _drain_fd(fd, err_buf, max_stderr_bytes)
                         err_trunc = err_trunc or trunc
+                    if failed:
+                        pipe_drained = False
                     if eof:
                         open_fds.pop(fd, None)
             else:

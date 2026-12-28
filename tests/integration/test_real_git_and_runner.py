@@ -765,3 +765,1147 @@ class RealOsIntegrationTests(unittest.TestCase):
         masked_all = [mask.mask_line(p, max_len=200) for p in after]
         self.assertFalse(any(tok in m for m in masked_all), masked_all)
         self.assertTrue(any(mask.LEFT_OUT in m for m in masked_all), masked_all)
+
+    def test_sandbox_probe_script_executes_real_local_sockets(self) -> None:
+        import json
+        import socket
+        import threading
+        from sortie_kit import sandbox_probe
+        from sortie_kit.runner import SubprocessRunner
+
+        scratch = temp_dir.make_temp_dir(self.root)
+        try:
+            work = Path(scratch.path)
+            clean_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+            # Exercise the actual template's main() (stubbing only _outbound_tcp_step and _dns_step so zero real outbound connects occur)
+            # in BOTH a normal repo (.git dir) and a linked worktree (.git file).
+            driver = (
+                "ns = {'__name__': 'probe_mod'}; exec(open('probe.py').read(), ns)\n"
+                "ns['_outbound_tcp_step'] = lambda: 'denied:PermissionError:1'\n"
+                "ns['_dns_step'] = lambda: 'inconclusive:gaierror:8'\n"
+                "ns['main']()\n"
+            )
+            for label, git_is_dir in (("repo", True), ("worktree", False)):
+                sub = work / label
+                sub.mkdir()
+                if git_is_dir:
+                    (sub / ".git").mkdir()
+                    os.chmod(sub / ".git", 0o500)
+                else:
+                    (sub / ".git").write_text("gitdir: /nonexistent/worktrees/w1\n", encoding="utf-8")
+                (sub / "probe.py").write_text(sandbox_probe.render_probe_script(nonce="int123"), encoding="utf-8")
+                try:
+                    res0 = SubprocessRunner().run([sys.executable, "-I", "-c", driver], cwd=sub, timeout_seconds=15.0, env=clean_env)
+                finally:
+                    if git_is_dir:
+                        os.chmod(sub / ".git", 0o700)
+                self.assertEqual(res0.exit_code, 0, res0.stderr.decode(errors="replace"))
+                steps0 = json.loads(res0.stdout.decode().strip())
+                for k in sandbox_probe.LOCAL_STEPS:
+                    self.assertEqual(steps0[k], "ok", (label, k, steps0))
+                self.assertEqual(steps0["outbound_proxy"], "none")
+                self.assertEqual(list(sub.glob("*.sock")), [])
+                if git_is_dir:
+                    self.assertEqual(list((sub / ".git").glob("*.sock")), [])
+
+            # Stub proxy via template main(): (CONNECT 403 + GET 200 -> "ok") and (CONNECT 403 + GET 403 -> "denied:proxy:403").
+            repo_dir = work / "repo"
+            for responses, expect in (
+                ([b"HTTP/1.1 403 Forbidden\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\n"], "ok"),
+                ([b"HTTP/1.1 403 Forbidden\r\n\r\n", b"HTTP/1.1 403 Forbidden\r\n\r\n"], "denied:proxy:403"),
+            ):
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(4)
+                port = srv.getsockname()[1]
+
+                def _serve(s=srv, resps=list(responses)):
+                    try:
+                        for resp in resps:
+                            conn, _ = s.accept()
+                            conn.recv(512)
+                            conn.sendall(resp)
+                            conn.close()
+                    except OSError:
+                        pass
+                    finally:
+                        s.close()
+
+                t = threading.Thread(target=_serve, daemon=True)
+                t.start()
+                env = {**clean_env, "HTTPS_PROXY": f"http://127.0.0.1:{port}"}
+                res_p = SubprocessRunner().run([sys.executable, "-I", "-c", driver], cwd=repo_dir, timeout_seconds=15.0, env=env)
+                t.join(timeout=3.0)
+                self.assertEqual(res_p.exit_code, 0, res_p.stderr.decode(errors="replace"))
+                self.assertEqual(json.loads(res_p.stdout.decode().strip())["outbound_proxy"], expect)
+        finally:
+            self.assertTrue(scratch.remove(15.0))
+            scratch.close()
+
+    def test_review_existing_real_git_supplied_changes_repair_accept(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        import json
+        from sortie_kit import cli, review
+        from sortie_kit.models import ExecResult, LocalAdmission, REVIEW_SCHEMA
+
+        repo = self.root / "re_repo"
+        _init_repo(repo)
+        orig_branch = _git(repo, "branch", "--show-current")
+        (repo / "calc.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+        _git(repo, "add", "calc.py")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", "base")
+        base_sha = export.git_head(repo)
+
+        # Create a side branch commit that is NOT an ancestor of our candidate HEAD.
+        _git(repo, "checkout", "-q", "-b", "side")
+        (repo / "side.txt").write_text("side\n", encoding="utf-8")
+        _git(repo, "add", "side.txt")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", "side commit")
+        side_sha = export.git_head(repo)
+
+        # Back to main: commit the supplied candidate patch (with a bug).
+        _git(repo, "checkout", "-q", orig_branch)
+        (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        _git(repo, "add", "calc.py")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", "supplied buggy add")
+        supplied_sha = export.git_head(repo)
+
+        direction = self.root / "re_direction.md"
+        direction.write_text("Implement add(a, b) returning a + b in calc.py.\n", encoding="utf-8")
+        which = lambda exe: f"/usr/bin/{exe}" if exe in ("codex", "claude") else None
+
+        # 1. Real Git refusals: HEAD == base, base not ancestor, unknown ref, dirty tree.
+        for bad_base, expect in ((supplied_sha, "nothing to review"), (side_sha, "not an ancestor"), ("no-such-ref", "could not resolve --review-existing base 'no-such-ref'")):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cli.main(
+                    ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--review-existing", bad_base, "--dry-run"],
+                    which=which, admission=LocalAdmission(stream=io.StringIO()),
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn(expect, err.getvalue())
+
+        (repo / "dirty.tmp").write_text("untracked\n", encoding="utf-8")
+        err_dirty = io.StringIO()
+        with redirect_stderr(err_dirty):
+            rc_dirty = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--review-existing", base_sha, "--dry-run"],
+                which=which, admission=LocalAdmission(stream=io.StringIO()),
+            )
+        (repo / "dirty.tmp").unlink()
+        self.assertEqual(rc_dirty, 2)
+        self.assertIn("uncommitted or untracked", err_dirty.getvalue())
+
+        # 2. --dry-run succeeds and shows review-existing mode.
+        admit_dry = io.StringIO()
+        rc_dry = cli.main(
+            ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--review-existing", base_sha[:10], "--dry-run"],
+            which=which, admission=LocalAdmission(stream=admit_dry),
+        )
+        self.assertEqual(rc_dry, 0)
+        self.assertIn(f"mode:      review-existing (base={base_sha[:12]}", admit_dry.getvalue())
+
+        # 3. Full run: supplied commit reviewed (CHANGES) -> 1 repair by builder -> ACCEPT!
+        out_dir = self.root / "re_out"
+        calls: list[str] = []
+
+        class _InjectedRunner:
+            def run(self, argv, *, cwd, timeout_seconds, env=None):
+                exe = Path(argv[0]).name
+                calls.append(exe)
+                if len(calls) == 1:
+                    self.assertEqual_exe = exe
+                    scratch_dir = Path(cwd)
+                    assert not (scratch_dir / "evidence" / "builder-claim.md").exists()
+                    host_md = (scratch_dir / "evidence" / "HOST.md").read_text(encoding="utf-8")
+                    assert "supplied commit" in host_md
+                    rev_md = (scratch_dir / "REVIEW.md").read_text(encoding="utf-8")
+                    nonce = rev_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    b_m, e_m = review.make_markers(nonce)
+                    payload = {
+                        "schema": REVIEW_SCHEMA, "verdict": "CHANGES",
+                        "target": {"kind": "commit", "commit": supplied_sha},
+                        "requirements": [{"asked": "add returns a + b", "status": "not_met", "where": "calc.py:2"}],
+                        "findings": [{"id": "F1", "severity": "major", "location": "calc.py:2", "claim": "subtracts instead of adds", "evidence": "add(2, 3) == -1", "recommendation": "return a + b", "requirement": 1}],
+                        "prior": [],
+                        "runs": [{"command": "python3 -c 'import calc; assert calc.add(2,3)==5'", "ran": True, "exit_code": 1, "summary": "AssertionError", "why": ""}],
+                        "examined": ["candidate/calc.py"], "not_examined": [],
+                    }
+                    raw = (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": f"{b_m}\n{json.dumps(payload)}\n{e_m}", "usage": {"input_tokens": 120, "output_tokens": 45}}) + "\n").encode()
+                    return ExecResult(0, False, 1.5, raw, b"")
+                if len(calls) == 2:
+                    (Path(cwd) / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+                    _git(Path(cwd), "add", "calc.py")
+                    _git(Path(cwd), "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", "repair: return a + b")
+                    raw = (
+                        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "fixed add"}}) + "\n"
+                        + json.dumps({"type": "turn.completed", "usage": {"input_tokens": 90, "output_tokens": 30}}) + "\n"
+                    ).encode()
+                    return ExecResult(0, False, 2.5, raw, b"")
+                repaired_sha = export.git_head(repo)
+                rev_md = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                nonce = rev_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                b_m, e_m = review.make_markers(nonce)
+                payload = {
+                    "schema": REVIEW_SCHEMA, "verdict": "ACCEPT",
+                    "target": {"kind": "commit", "commit": repaired_sha},
+                    "requirements": [{"asked": "add returns a + b", "status": "met", "where": "calc.py:2"}],
+                    "findings": [],
+                    "prior": [{"id": "F1", "resolved": True, "reason": "add(2, 3) == 5"}],
+                    "runs": [{"command": "python3 -c 'import calc; assert calc.add(2,3)==5'", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                    "examined": ["candidate/calc.py"], "not_examined": [],
+                }
+                raw = (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": f"{b_m}\n{json.dumps(payload)}\n{e_m}", "usage": {"input_tokens": 110, "output_tokens": 40}}) + "\n").encode()
+                return ExecResult(0, False, 1.2, raw, b"")
+
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--review-existing", base_sha, "--max-repairs", "1", "--out", str(out_dir)],
+                which=which, runner=_InjectedRunner(), admission=LocalAdmission(stream=io.StringIO()),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["claude", "codex", "claude"])
+        final_sha = export.git_head(repo)
+        self.assertNotEqual(final_sha, supplied_sha)
+        self.assertFalse((out_dir / "round-0-builder-prompt.md").exists())
+        self.assertTrue((out_dir / "round-1-builder-prompt.md").exists())
+
+        rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(rep["accepted"])
+        self.assertEqual(rep["stop_reason"], "accepted_round_1")
+        self.assertEqual(rep["base_head"], base_sha)
+        self.assertEqual(rep["final_commit"], final_sha)
+        self.assertEqual(rep["initial_commit_source"], "supplied")
+        self.assertEqual(rep["rounds_completed"], 2)
+        self.assertEqual(rep["repair_rounds"], 1)
+        self.assertTrue(rep["rounds"][0]["supplied"])
+        self.assertIsNone(rep["rounds"][0]["builder_usage"])
+        self.assertEqual(rep["rounds"][0]["commit"], supplied_sha)
+        self.assertEqual(rep["rounds"][1]["commit"], final_sha)
+        self.assertEqual(rep["builder_usage_summary"]["runs"], 1)
+        self.assertEqual(rep["builder_usage_summary"]["kinds"]["input"], 90)
+        self.assertEqual(rep["reviewer_usage_summary"]["runs"], 2)
+
+        md = (out_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("Initial commit: supplied", md)
+        self.assertIn("author unknown", md)
+        self.assertIn("Builder: not run (first commit supplied", md)
+        self.assertIn("1 of 1 CLI runs", md)
+
+    def test_sortie_temp_dir_override_and_real_subprocess_env_isolation(self) -> None:
+        import json
+        from sortie_kit import agents, seat_env
+        from sortie_kit.runner import SubprocessRunner
+
+        repo = self.root / "d3_repo"
+        _init_repo(repo)
+        # Create a private 0700 controller scratch root under /tmp (<= 64 bytes) and point SORTIE_TEMP_DIR at it.
+        outer = temp_dir.make_temp_dir(repo)
+        old_override = os.environ.get("SORTIE_TEMP_DIR")
+        try:
+            os.environ["SORTIE_TEMP_DIR"] = outer.path
+            inner = temp_dir.make_temp_dir(repo)
+            try:
+                self.assertEqual(Path(inner.path).parent, Path(outer.path))
+                self.assertEqual(stat.S_IMODE(os.stat(inner.path).st_mode), 0o700)
+            finally:
+                self.assertTrue(inner.remove(15.0))
+                inner.close()
+
+            # Non-private 0755 SORTIE_TEMP_DIR must fail closed (never silently fall back to /tmp).
+            os.chmod(outer.path, 0o755)
+            try:
+                with self.assertRaises(Refused):
+                    temp_dir.make_temp_dir(repo)
+            finally:
+                os.chmod(outer.path, 0o700)
+        finally:
+            if old_override is None:
+                os.environ.pop("SORTIE_TEMP_DIR", None)
+            else:
+                os.environ["SORTIE_TEMP_DIR"] = old_override
+            self.assertTrue(outer.remove(15.0))
+            outer.close()
+
+        # Verify real subprocess env isolation for Codex seat, Claude seat, and setup_cmd.
+        which = lambda exe: f"/usr/bin/{exe}" if exe in ("claude", "codex") else None
+        cx = agents.resolve_builder("codex:gpt-6.1-sol", which=which)
+        cl = agents.resolve_builder("claude", which=which)
+        canaries = {
+            **os.environ,
+            "OPENAI_API_KEY": "real-openai-canary",
+            "CODEX_HOME": "/tmp/fake-codex-home",
+            "ANTHROPIC_API_KEY": "real-anth-canary",
+            "CLAUDE_CODE_OAUTH_TOKEN": "real-claude-canary",
+            "OPENROUTER_API_KEY": "real-unlisted-canary",
+            "AWS_SECRET_ACCESS_KEY": "real-aws-canary",
+            "GH_TOKEN": "real-gh-canary",
+        }
+        dump_code = "import json, os; print(json.dumps(dict(os.environ)))"
+        for label, env in (
+            ("codex", seat_env.build_seat_env(cx, base_env=canaries)),
+            ("claude", seat_env.build_seat_env(cl, base_env=canaries)),
+            ("setup", seat_env.build_setup_cmd_env(str(self.root), base_env=canaries)),
+        ):
+            res = SubprocessRunner().run([sys.executable, "-I", "-c", dump_code], cwd=repo, timeout_seconds=10.0, env=env)
+            self.assertEqual(res.exit_code, 0, label)
+            seen = json.loads(res.stdout.decode("utf-8"))
+            self.assertNotIn("OPENROUTER_API_KEY", seen, label)
+            self.assertNotIn("AWS_SECRET_ACCESS_KEY", seen, label)
+            self.assertNotIn("GH_TOKEN", seen, label)
+            if label == "codex":
+                self.assertEqual(seen.get("OPENAI_API_KEY"), "real-openai-canary")
+                self.assertNotIn("ANTHROPIC_API_KEY", seen)
+                self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", seen)
+            elif label == "claude":
+                self.assertEqual(seen.get("ANTHROPIC_API_KEY"), "real-anth-canary")
+                self.assertEqual(seen.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"), "1")
+                self.assertNotIn("OPENAI_API_KEY", seen)
+                self.assertNotIn("CODEX_HOME", seen)
+            else:
+                for k in ("OPENAI_API_KEY", "CODEX_HOME", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+                    self.assertNotIn(k, seen, (label, k))
+
+    def test_wave1_real_git_restore_and_repair_patch(self) -> None:
+        from sortie_kit import git_ops
+
+        repo = self.root / "w1_restore_repo"
+        _init_repo(repo)
+        (repo / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+        (repo / "app.py").write_text("VAL = 1\n", encoding="utf-8")
+        (repo / "collide.txt").write_text("orig-collide\n", encoding="utf-8")
+        _git(repo, "add", ".gitignore", "app.py", "collide.txt")
+        _git(repo, "commit", "-qm", "base")
+        base_sha = export.git_head(repo)
+
+        # Add a local submodule with submodule.recurse=true to ensure restore never touches dirty submodule contents.
+        sub_src = self.root / "w1_sub_src"
+        _init_repo(sub_src)
+        (sub_src / "sub.txt").write_text("sub-1\n", encoding="utf-8")
+        _git(sub_src, "add", "sub.txt")
+        _git(sub_src, "commit", "-qm", "sub base")
+        _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "submod")
+        _git(repo, "config", "submodule.recurse", "true")
+        (repo / "app.py").write_text("VAL = 2\n", encoding="utf-8")
+        _git(repo, "add", "app.py", ".gitmodules", "submod")
+        _git(repo, "commit", "-qm", "initial candidate")
+        initial_sha = export.git_head(repo)
+        initial_branch = git_ops.git_branch_name(repo)
+        self.assertTrue(initial_branch)
+
+        # Create gitignored .venv, in-repo untracked output directory, and dirty submodule file (all must stay untouched!).
+        (repo / ".venv").mkdir()
+        (repo / ".venv" / "keep.txt").write_text("venv-ok", encoding="utf-8")
+        (repo / "in-repo-out").mkdir()
+        (repo / "in-repo-out" / "report.json").write_text("{}", encoding="utf-8")
+        (repo / "submod" / "sub.txt").write_text("dirty-sub\n", encoding="utf-8")
+
+        # Install a reference-transaction hook (actually invoked by git reset) and a smudge filter (both must be suppressed).
+        hook_marker = repo / "hook_ran.txt"
+        filter_marker = repo / "filter_ran.txt"
+        hooks_dir = repo / ".git" / "hooks"
+        hooks_dir.mkdir(exist_ok=True)
+        hook_file = hooks_dir / "reference-transaction"
+        hook_file.write_text(f"#!/bin/sh\necho ran > {hook_marker}\nexit 1\n", encoding="utf-8")
+        os.chmod(hook_file, 0o755)
+        (repo / ".gitattributes").write_text("app.py filter=evil\n", encoding="utf-8")
+        _git(repo, "config", "filter.evil.smudge", f"sh -c 'echo smudge > {filter_marker}; cat'")
+
+        # Simulate a repair commit C2 that modifies app.py and deletes collide.txt.
+        (repo / "app.py").write_text("VAL = 3\n", encoding="utf-8")
+        _git(repo, "rm", "-q", "collide.txt")
+        _git(repo, "add", "app.py", ".gitattributes")
+        _git(repo, "commit", "-qm", "repair attempt")
+        repair_sha = export.git_head(repo)
+        self.assertNotEqual(repair_sha, initial_sha)
+
+        # Verify stage_review_copy writes evidence/repair.patch with the incremental diff (initial_sha..repair_sha).
+        td = temp_dir.make_temp_dir(repo)
+        try:
+            staged = export.stage_review_copy(
+                td, repo=repo, base_commit=base_sha, candidate_commit=repair_sha,
+                direction_text="dir", review_md_text="rev", host_md_text="host",
+                prior_commit=initial_sha,
+            )
+            rpatch = (Path(staged["path"]) / "evidence" / "repair.patch").read_text(encoding="utf-8")
+            self.assertIn("-VAL = 2", rpatch)
+            self.assertIn("+VAL = 3", rpatch)
+            self.assertNotIn("-VAL = 1", rpatch)
+        finally:
+            self.assertTrue(td.remove(15.0))
+            td.close()
+
+        # Refuses to restore if branch name or expected_head mismatches.
+        with self.assertRaises(Refused):
+            git_ops.git_restore_commit(repo, initial_sha, expected_branch="other-branch")
+        with self.assertRaises(Refused):
+            git_ops.git_restore_commit(repo, initial_sha, expected_branch=initial_branch, expected_head=base_sha)
+        self.assertEqual(export.git_head(repo), repair_sha)
+
+        # Refuses to restore if an untracked file collides with a path restored from initial_sha!
+        (repo / "collide.txt").write_text("precious-untracked\n", encoding="utf-8")
+        with self.assertRaises(Refused) as ctx_col:
+            git_ops.git_restore_commit(repo, initial_sha, expected_branch=initial_branch, expected_head=repair_sha)
+        self.assertIn("collides", str(ctx_col.exception))
+        self.assertEqual((repo / "collide.txt").read_text(encoding="utf-8"), "precious-untracked\n")
+        self.assertEqual(export.git_head(repo), repair_sha)
+        (repo / "collide.txt").unlink()
+
+        # Restores cleanly when no collision exists, leaving .venv, in-repo-out, and dirty submodule intact, with hook & filter suppressed.
+        restored = git_ops.git_restore_commit(repo, initial_sha, expected_branch=initial_branch, expected_head=repair_sha)
+        self.assertEqual(restored, initial_sha)
+        self.assertEqual(export.git_head(repo), initial_sha)
+        self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "VAL = 2\n")
+        self.assertEqual((repo / "collide.txt").read_text(encoding="utf-8"), "orig-collide\n")
+        self.assertEqual((repo / ".venv" / "keep.txt").read_text(encoding="utf-8"), "venv-ok")
+        self.assertEqual((repo / "in-repo-out" / "report.json").read_text(encoding="utf-8"), "{}")
+        self.assertEqual((repo / "submod" / "sub.txt").read_text(encoding="utf-8"), "dirty-sub\n")
+        self.assertFalse(hook_marker.exists())
+        self.assertFalse(filter_marker.exists())
+
+        # Detached HEAD restore works when expected_branch == "".
+        _git(repo, "checkout", "--detach", repair_sha)
+        self.assertEqual(git_ops.git_branch_name(repo), "")
+        self.assertEqual(git_ops.git_restore_commit(repo, initial_sha, expected_branch="", expected_head=repair_sha), initial_sha)
+        self.assertEqual(export.git_head(repo), initial_sha)
+
+    def test_wave2_real_git_rename_collision_and_file_boundary_gate(self) -> None:
+        from contextlib import redirect_stdout
+        import hashlib
+        import io
+        import json
+        from sortie_kit import cli, git_ops, review
+        from sortie_kit.models import REPAIR_SCOPE_SCHEMA, REVIEW_SCHEMA, ExecResult, LocalAdmission
+
+        repo = self.root / "w2_bound_repo"
+        _init_repo(repo)
+        (repo / "app.py").write_text("VAL = 1\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_compat.py").write_text("assert 1 == 1\n", encoding="utf-8")
+        _git(repo, "add", "app.py", "tests/test_compat.py")
+        _git(repo, "commit", "-qm", "base")
+        base_sha = export.git_head(repo)
+
+        # Supplied candidate C1 touches app.py only.
+        (repo / "app.py").write_text("VAL = 2\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-qm", "candidate")
+        c1_sha = export.git_head(repo)
+        branch = git_ops.git_branch_name(repo)
+
+        # 1. Verify _check_restore_collisions uses --no-renames: rename app.py -> moved.py + untracked app.py must refuse!
+        _git(repo, "mv", "app.py", "moved.py")
+        _git(repo, "commit", "-qm", "rename app")
+        c_rename = export.git_head(repo)
+        # git_diff_name_status --no-renames emits D + A rather than R100.
+        ns = git_ops.git_diff_name_status(repo, c1_sha, c_rename)
+        self.assertIn(("D", "app.py"), ns)
+        self.assertIn(("A", "moved.py"), ns)
+        (repo / "app.py").write_text("untracked-precious\n", encoding="utf-8")
+        with self.assertRaises(Refused) as ctx_rcol:
+            git_ops.git_restore_commit(repo, c1_sha, expected_branch=branch, expected_head=c_rename)
+        self.assertIn("collides", str(ctx_rcol.exception))
+        self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "untracked-precious\n")
+        self.assertEqual(export.git_head(repo), c_rename)
+        (repo / "app.py").unlink()
+        self.assertEqual(git_ops.git_restore_commit(repo, c1_sha, expected_branch=branch, expected_head=c_rename), c1_sha)
+
+        # 2. End-to-end real-Git repair_test_boundary_violation + clean restore of C1.
+        direction = self.root / "w2_direction.md"
+        direction.write_bytes(b"Fix app.py without altering tests/test_compat.py.\n")
+        scope_path = self.root / "w2_scope.json"
+        scope_path.write_text(json.dumps({
+            "schema": REPAIR_SCOPE_SCHEMA,
+            "direction_sha256": hashlib.sha256(direction.read_bytes()).hexdigest(),
+            "base_commit": base_sha,
+            "protected_behaviors": ["Keep tests/test_compat.py passing unchanged"],
+            "protected_paths": ["tests/test_compat.py"],
+        }), encoding="utf-8")
+        out_dir = self.root / "w2_out"
+        calls: list[str] = []
+        which = lambda exe: f"/usr/bin/{exe}" if exe in ("claude", "codex") else None
+
+        class _BoundaryRunner:
+            def run(self, argv, *, cwd, timeout_seconds, env=None):
+                exe = Path(argv[0]).name
+                calls.append(exe)
+                if exe == "codex":
+                    # Repair commits an edit to protected tests/test_compat.py!
+                    (repo / "app.py").write_text("VAL = 3\n", encoding="utf-8")
+                    (repo / "tests" / "test_compat.py").write_text("assert 2 == 2\n", encoding="utf-8")
+                    _git(repo, "add", "app.py", "tests/test_compat.py")
+                    _git(repo, "commit", "-qm", "bad repair touching protected test")
+                    raw = (
+                        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "repaired"}}) + "\n"
+                        + json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 10}}) + "\n"
+                    ).encode()
+                    return ExecResult(0, False, 0.5, raw, b"")
+                # Round 0 reviewer returns CHANGES.
+                rmd = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                self.assertIn("## Operator-Protected Behaviors", rmd)
+                nonce = rmd.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                b_m, e_m = review.make_markers(nonce)
+                payload = {
+                    "schema": REVIEW_SCHEMA, "verdict": "CHANGES", "target": {"kind": "commit", "commit": c1_sha},
+                    "requirements": [{"asked": "VAL is 3", "status": "not_met", "where": "app.py:1"}],
+                    "findings": [{"id": "F1", "severity": "major", "location": "app.py:1", "claim": "VAL is 2", "evidence": "app.py", "recommendation": "set VAL=3", "requirement": 1}],
+                    "prior": [], "runs": [{"command": "python3 tests/test_compat.py", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                    "examined": ["candidate/app.py"], "not_examined": [],
+                }
+                raw = (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": f"{b_m}\n{json.dumps(payload)}\n{e_m}", "usage": {"input_tokens": 60, "output_tokens": 20}}) + "\n").encode()
+                return ExecResult(0, False, 0.5, raw, b"")
+
+        # Bind self.assertIn cleanly on the runner instance.
+        runner = _BoundaryRunner()
+        runner.assertIn = self.assertIn
+        with redirect_stdout(io.StringIO()):
+            rc = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                 "--review-existing", base_sha, "--max-repairs", "1", "--repair-scope", str(scope_path), "--out", str(out_dir)],
+                which=which, runner=runner, admission=LocalAdmission(stream=io.StringIO()),
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls, ["claude", "codex"])  # Stopped before Round 1 review!
+        self.assertEqual(export.git_head(repo), c1_sha)
+        self.assertEqual((repo / "tests" / "test_compat.py").read_text(encoding="utf-8"), "assert 1 == 1\n")
+        rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["stop_reason"], "repair_test_boundary_violation")
+        self.assertTrue(rep["preserved_initial_commit"])
+        self.assertEqual(rep["final_commit"], c1_sha)
+        self.assertEqual(rep["rounds"][1]["boundary_violations"], [["M", "tests/test_compat.py"]])
+
+        # 3. B3: Staged deletion + untracked replacement at the same path must refuse restore without clobbering untracked file!
+        (repo / "app.py").write_text("VAL = 4\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-qm", "c3 edit")
+        c3_sha = export.git_head(repo)
+        _git(repo, "rm", "--cached", "-q", "tests/test_compat.py")
+        (repo / "tests" / "test_compat.py").write_text("precious-untracked-replacement\n", encoding="utf-8")
+        with self.assertRaises(Refused) as ctx_staged:
+            git_ops.git_restore_commit(repo, c1_sha, expected_branch=branch, expected_head=c3_sha)
+        self.assertIn("uncommitted tracked or staged changes", str(ctx_staged.exception))
+        self.assertEqual((repo / "tests" / "test_compat.py").read_text(encoding="utf-8"), "precious-untracked-replacement\n")
+        self.assertEqual(export.git_head(repo), c3_sha)
+        # Clean up staged deletion and restore cleanly.
+        _git(repo, "reset", "--hard", c3_sha)
+        self.assertEqual(git_ops.git_restore_commit(repo, c1_sha, expected_branch=branch, expected_head=c3_sha), c1_sha)
+
+        # 4. M2: diff.relative=true + subdirectory cwd still detects full repo-root-relative paths, blocks sibling scope, and refuses sortie run on subdir!
+        _git(repo, "config", "diff.relative", "true")
+        subdir = repo / "tests"
+        ns_sub = git_ops.git_diff_name_status(subdir, base_sha, c1_sha)
+        self.assertIn(("M", "app.py"), ns_sub)
+        self.assertTrue(os.path.samefile(git_ops.git_toplevel(subdir), repo))
+        from sortie_kit import repair_auth
+        sib_scope = repo / "sibling_in_root.json"
+        sib_scope.write_text(scope_path.read_text(encoding="utf-8"), encoding="utf-8")
+        with self.assertRaises(repair_auth.RepairScopeError) as ctx_m2:
+            repair_auth.load_repair_scope(
+                sib_scope, repo=subdir, direction_bytes=direction.read_bytes(), base_commit=base_sha,
+                extra_forbidden_roots=(git_ops.git_toplevel(subdir),),
+            )
+        self.assertEqual(ctx_m2.exception.stop_reason, "repair_auth_missing")
+        with redirect_stdout(io.StringIO()):
+            rc_sub = cli.main(
+                ["run", str(subdir), str(direction), "--builder", "codex:gpt-6.1-sol", "--dry-run"],
+                which=which, admission=LocalAdmission(stream=io.StringIO()),
+            )
+        self.assertEqual(rc_sub, 2)
+
+    def test_wave2b_part1_real_git_effective_protected_paths_m3(self) -> None:
+        from sortie_kit import git_ops, protected_paths, repair_auth
+
+        repo = self.root / "w2b_p1_repo"
+        _init_repo(repo)
+        (repo / "tests").mkdir()
+        (repo / "tests" / "old.py").write_text("assert 1\n", encoding="utf-8")
+        (repo / "dir_to_file").mkdir()
+        (repo / "dir_to_file" / "inner.txt").write_text("x\n", encoding="utf-8")
+        _git(repo, "add", "tests/old.py", "dir_to_file/inner.txt")
+        _git(repo, "commit", "-qm", "base")
+        base_sha = export.git_head(repo)
+
+        # Candidate removes tests/old.py, adds candidate-only tests/new.py, replaces dir_to_file/ with file dir_to_file.
+        _git(repo, "rm", "-rq", "tests/old.py", "dir_to_file")
+        (repo / "tests").mkdir(exist_ok=True)
+        (repo / "tests" / "new.py").write_text("assert 2\n", encoding="utf-8")
+        (repo / "dir_to_file").write_text("now a file\n", encoding="utf-8")
+        _git(repo, "add", "tests/new.py", "dir_to_file")
+        _git(repo, "commit", "-qm", "candidate")
+        cand_sha = export.git_head(repo)
+
+        base_tree = protected_paths.build_tree_snapshot(export.list_commit_tree(repo, base_sha))
+        cand_tree = protected_paths.build_tree_snapshot(export.list_commit_tree(repo, cand_sha))
+
+        # Valid classifications on real Git trees:
+        cls = protected_paths.classify_protected_paths(
+            ("tests/new.py", "tests/old.py", "tests/future.py", "dir_to_file"),
+            base_tree=base_tree, candidate_tree=cand_tree,
+        )
+        self.assertEqual(
+            [(c.path, c.status) for c in cls],
+            [
+                ("tests/new.py", "candidate_only"),
+                ("tests/old.py", "removed_since_base"),
+                ("tests/future.py", "reserved_future"),
+                ("dir_to_file", "candidate_only"),
+            ],
+        )
+        # Ordinary mode (base_tree only) rejects dir_to_file as directory:
+        with self.assertRaises(repair_auth.RepairScopeError) as ctx_ord:
+            protected_paths.classify_protected_paths(("dir_to_file",), base_tree=base_tree)
+        self.assertEqual(ctx_ord.exception.stop_reason, "repair_auth_contradictory")
+
+        # Directory and wrong-case paths refused:
+        for bad in ("tests", "Tests/new.py", "tests/NEW.py"):
+            with self.assertRaises(repair_auth.RepairScopeError) as ctx_bad:
+                protected_paths.classify_protected_paths((bad,), base_tree=base_tree, candidate_tree=cand_tree)
+            self.assertEqual(ctx_bad.exception.stop_reason, "repair_auth_contradictory")
+
+        # Repair mutations: edit candidate-only file, reintroduce removed file, add future file, chmod, symlink type change, case-only rename.
+        scope_obj = repair_auth.RepairScope(
+            path=self.root / "s.json", scope_sha256="a" * 64, direction_sha256="b" * 64,
+            base_commit=base_sha, protected_behaviors=(),
+            protected_paths=("tests/new.py", "tests/old.py", "tests/future.py", "dir_to_file"),
+        )
+        # 1. Reintroduce tests/old.py + add tests/future.py + chmod tests/new.py + symlink dir_to_file
+        (repo / "tests" / "old.py").write_text("back\n", encoding="utf-8")
+        (repo / "tests" / "future.py").write_text("added\n", encoding="utf-8")
+        os.chmod(repo / "tests" / "new.py", 0o755)
+        (repo / "dir_to_file").unlink()
+        os.symlink("tests/new.py", repo / "dir_to_file")
+        _git(repo, "add", "tests/old.py", "tests/future.py", "tests/new.py", "dir_to_file")
+        _git(repo, "commit", "-qm", "mutations")
+        mut_sha = export.git_head(repo)
+        v_mut = repair_auth.check_test_boundary(git_ops.git_diff_name_status(repo, cand_sha, mut_sha), scope_obj)
+        self.assertEqual({p for _, p in v_mut}, {"tests/new.py", "tests/old.py", "tests/future.py", "dir_to_file"})
+
+        # 2. Case-only rename on real Git (even on case-insensitive APFS via git mv -f)
+        _git(repo, "reset", "--hard", cand_sha)
+        _git(repo, "mv", "-f", "tests/new.py", "tests/NEW.py")
+        _git(repo, "commit", "-qm", "case rename")
+        ren_sha = export.git_head(repo)
+        v_ren = repair_auth.check_test_boundary(git_ops.git_diff_name_status(repo, cand_sha, ren_sha), scope_obj)
+        self.assertEqual(v_ren, [["D", "tests/new.py"]])
+
+    def test_wave2b_part2_real_git_live_protected_paths_and_restore_veto(self) -> None:
+        from contextlib import redirect_stdout
+        import hashlib
+        import io
+        import json
+        from sortie_kit import cli, git_ops, loop, protected_live, review
+        from sortie_kit.models import REPAIR_SCOPE_SCHEMA, REVIEW_SCHEMA, ExecResult, LocalAdmission
+
+        repo = self.root / "w2b_p2_repo"
+        _init_repo(repo)
+        (repo / ".gitignore").write_text("tests/ignored_prot.py\n", encoding="utf-8")
+        (repo / "app.py").write_text("VAL = 1\n", encoding="utf-8")
+        (repo / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "prot.py").write_text("assert 1 == 1\n", encoding="utf-8")
+        _git(repo, "add", ".gitignore", "app.py", "other.py", "tests/prot.py")
+        _git(repo, "commit", "-qm", "base")
+        base_sha = export.git_head(repo)
+
+        (repo / "app.py").write_text("VAL = 2\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-qm", "candidate")
+        c1_sha = export.git_head(repo)
+
+        real_git = loop.RealGitOps()
+        prot_tuple = ("tests/prot.py", "tests/ignored_prot.py", "tests/reserved_dest.py")
+
+        # 1. Clean baseline (plus unrelated dirty file -> still OK!).
+        (repo / "other.py").write_text("OTHER = 99\n", encoding="utf-8")
+        r_clean = protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review")
+        self.assertTrue(r_clean.ok)
+        _git(repo, "checkout", "--", "other.py")
+
+        # 2. Unstaged-only edit -> dirty.
+        (repo / "tests" / "prot.py").write_text("assert 2 == 2\n", encoding="utf-8")
+        r_unstg = protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review")
+        self.assertEqual(r_unstg.stop_reason, "repair_protected_path_dirty")
+
+        # 3. Staged-only edit, then reverted in worktree (disk matches HEAD, index differs!) -> dirty!
+        _git(repo, "add", "tests/prot.py")
+        (repo / "tests" / "prot.py").write_text("assert 1 == 1\n", encoding="utf-8")
+        r_stgrev = protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review")
+        self.assertEqual(r_stgrev.stop_reason, "repair_protected_path_dirty")
+        _git(repo, "reset", "-q", "HEAD", "tests/prot.py")
+
+        # 4. Staged rename in BOTH directions: (a) protected away, (b) other onto reserved protected path!
+        _git(repo, "mv", "tests/prot.py", "tests/moved.py")
+        self.assertEqual(protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review").stop_reason, "repair_protected_path_dirty")
+        _git(repo, "reset", "--hard", "-q", c1_sha)
+        _git(repo, "mv", "other.py", "tests/reserved_dest.py")
+        self.assertEqual(protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review").stop_reason, "repair_protected_path_dirty")
+        _git(repo, "reset", "--hard", "-q", c1_sha)
+
+        # 5. Ignored file added at expected-absent protected path (git status is EMPTY!) -> dirty!
+        (repo / "tests" / "ignored_prot.py").write_text("sneaky\n", encoding="utf-8")
+        self.assertEqual(git_ops.git_status_porcelain(repo), [])
+        self.assertEqual(protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review").stop_reason, "repair_protected_path_dirty")
+        (repo / "tests" / "ignored_prot.py").unlink()
+
+        # 6. assume-unchanged hides edit AND mode change (0755 -> 0655) from git status, yet live blob/mode check catches both -> dirty!
+        _git(repo, "update-index", "--assume-unchanged", "tests/prot.py")
+        (repo / "tests" / "prot.py").write_text("assume-unchanged-edit\n", encoding="utf-8")
+        self.assertEqual(git_ops.git_status_porcelain(repo), [])
+        self.assertEqual(protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review").stop_reason, "repair_protected_path_dirty")
+        _git(repo, "update-index", "--no-assume-unchanged", "tests/prot.py")
+        _git(repo, "checkout", "--", "tests/prot.py")
+
+        # 6b. 0755 -> 0655 owner execute bit loss under assume-unchanged -> dirty!
+        (repo / "tests" / "exec.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        os.chmod(repo / "tests" / "exec.sh", 0o755)
+        _git(repo, "add", "tests/exec.sh")
+        _git(repo, "commit", "-qm", "exec prot")
+        c1_exec = export.git_head(repo)
+        _git(repo, "update-index", "--assume-unchanged", "tests/exec.sh")
+        os.chmod(repo / "tests" / "exec.sh", 0o655)
+        self.assertEqual(
+            protected_live.verify_live_protected_paths(repo, commit=c1_exec, protected_paths=("tests/exec.sh",), git=real_git, checkpoint="pre_review").stop_reason,
+            "repair_protected_path_dirty",
+        )
+        _git(repo, "update-index", "--no-assume-unchanged", "tests/exec.sh")
+        _git(repo, "reset", "--hard", "-q", c1_sha)
+
+        # 7. skip-worktree (sparse) AND combined skip-worktree + assume-unchanged ('s') -> unverified!
+        _git(repo, "update-index", "--skip-worktree", "tests/prot.py")
+        self.assertEqual(protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review").stop_reason, "repair_protected_path_unverified")
+        _git(repo, "update-index", "--assume-unchanged", "tests/prot.py")
+        self.assertEqual(protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review").stop_reason, "repair_protected_path_unverified")
+        _git(repo, "update-index", "--no-assume-unchanged", "tests/prot.py")
+        _git(repo, "update-index", "--no-skip-worktree", "tests/prot.py")
+
+        # 8. Symlink substitution and deletion -> dirty!
+        (repo / "tests" / "prot.py").unlink()
+        self.assertEqual(protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review").stop_reason, "repair_protected_path_dirty")
+        os.symlink("../app.py", repo / "tests" / "prot.py")
+        self.assertEqual(protected_live.verify_live_protected_paths(repo, commit=c1_sha, protected_paths=prot_tuple, git=real_git, checkpoint="pre_review").stop_reason, "repair_protected_path_dirty")
+        _git(repo, "checkout", "--", "tests/prot.py")
+
+        # 9. End-to-end real-Git CLI: Round 0 returns CHANGES, repair commits source fix C2 + leaves uncommitted edit to tests/prot.py;
+        # pre_review stops before Round 1 review with exit 1, accepted=False, raw edit preserved, ZERO reset!
+        direction = self.root / "w2b_dir.md"
+        direction.write_bytes(b"Set VAL = 3 without modifying tests/prot.py.\n")
+        scope_path = self.root / "w2b_scope.json"
+        scope_path.write_text(json.dumps({
+            "schema": REPAIR_SCOPE_SCHEMA,
+            "direction_sha256": hashlib.sha256(direction.read_bytes()).hexdigest(),
+            "base_commit": base_sha,
+            "protected_behaviors": [],
+            "protected_paths": ["tests/prot.py", "tests/ignored_prot.py"],
+        }), encoding="utf-8")
+        out_dir = self.root / "w2b_p2_out"
+        which = lambda exe: f"/usr/bin/{exe}" if exe in ("claude", "codex") else None
+
+        class _DirtyProtRepairRunner:
+            def run(self, argv, *, cwd, timeout_seconds, env=None):
+                exe = Path(argv[0]).name
+                if exe == "codex":
+                    (repo / "app.py").write_text("VAL = 3\n", encoding="utf-8")
+                    _git(repo, "add", "app.py")
+                    _git(repo, "commit", "-qm", "source fix only")
+                    # Leave uncommitted edit on protected test!
+                    (repo / "tests" / "prot.py").write_text("uncommitted-local-edit\n", encoding="utf-8")
+                    raw = (
+                        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "fixed"}}) + "\n"
+                        + json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 10}}) + "\n"
+                    ).encode()
+                    return ExecResult(0, False, 0.5, raw, b"")
+                rmd = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                nonce = rmd.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                b_m, e_m = review.make_markers(nonce)
+                payload = {
+                    "schema": REVIEW_SCHEMA, "verdict": "CHANGES", "target": {"kind": "commit", "commit": c1_sha},
+                    "requirements": [{"asked": "VAL is 3", "status": "not_met", "where": "app.py:1"}],
+                    "findings": [{"id": "F1", "severity": "major", "location": "app.py:1", "claim": "VAL is 2", "evidence": "app.py", "recommendation": "set 3", "requirement": 1}],
+                    "prior": [], "runs": [{"command": "python3 tests/prot.py", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                    "examined": ["candidate/app.py"], "not_examined": [],
+                }
+                raw = (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": f"{b_m}\n{json.dumps(payload)}\n{e_m}", "usage": {"input_tokens": 60, "output_tokens": 20}}) + "\n").encode()
+                return ExecResult(0, False, 0.5, raw, b"")
+
+        with redirect_stdout(io.StringIO()):
+            rc = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                 "--review-existing", base_sha, "--max-repairs", "1", "--repair-scope", str(scope_path), "--out", str(out_dir)],
+                which=which, runner=_DirtyProtRepairRunner(), admission=LocalAdmission(stream=io.StringIO()),
+            )
+        self.assertEqual(rc, 1)
+        rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertFalse(rep["accepted"])
+        self.assertEqual(rep["stop_reason"], "repair_protected_path_dirty")
+        self.assertFalse(rep["preserved_initial_commit"])
+        self.assertEqual((repo / "tests" / "prot.py").read_text(encoding="utf-8"), "uncommitted-local-edit\n")
+        self.assertNotEqual(export.git_head(repo), c1_sha)  # HEAD stayed at C2, zero destructive reset!
+
+        # 10. Real-Git provisional ACCEPT refusal (pre_accept): clean repair C2, then tests/prot.py is dirtied
+        #     during Round 1 review just before reviewer returns ACCEPT. Verify exit 1, accepted=False, raw ACCEPT
+        #     retained, AND exact HEAD, raw index, and disk bytes preserved unchanged!
+        _git(repo, "reset", "--hard", "-q", c1_sha)
+        snap_before_refusal: dict[str, object] = {}
+
+        class _AcceptWithLateDirtyRunner:
+            def __init__(self) -> None:
+                self.rev_calls = 0
+
+            def run(self, argv, *, cwd, timeout_seconds, env=None):
+                exe = Path(argv[0]).name
+                if exe == "codex":
+                    (repo / "app.py").write_text("VAL = 3\n", encoding="utf-8")
+                    _git(repo, "add", "app.py")
+                    _git(repo, "commit", "-qm", "clean source fix")
+                    raw = (
+                        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "fixed"}}) + "\n"
+                        + json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 10}}) + "\n"
+                    ).encode()
+                    return ExecResult(0, False, 0.5, raw, b"")
+                self.rev_calls += 1
+                rmd = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                nonce = rmd.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                b_m, e_m = review.make_markers(nonce)
+                cur_head = export.git_head(repo)
+                if self.rev_calls == 1:
+                    payload = {
+                        "schema": REVIEW_SCHEMA, "verdict": "CHANGES", "target": {"kind": "commit", "commit": cur_head},
+                        "requirements": [{"asked": "VAL is 3", "status": "not_met", "where": "app.py:1"}],
+                        "findings": [{"id": "F1", "severity": "major", "location": "app.py:1", "claim": "VAL is 2", "evidence": "app.py", "recommendation": "set 3", "requirement": 1}],
+                        "prior": [], "runs": [{"command": "python3 tests/prot.py", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                        "examined": ["candidate/app.py"], "not_examined": [],
+                    }
+                else:
+                    # Create a gitignored protected file during Round 1 review just before ACCEPT!
+                    # git status --porcelain is blind to it (mutated_live_repo=False), so pre_accept MUST catch it!
+                    (repo / "tests" / "ignored_prot.py").write_text("late-dirty-during-accept\n", encoding="utf-8")
+                    snap_before_refusal["head"] = export.git_head(repo)
+                    snap_before_refusal["index"] = git_ops.git_ls_files_index(repo)
+                    snap_before_refusal["disk"] = (repo / "tests" / "ignored_prot.py").read_bytes()
+                    payload = {
+                        "schema": REVIEW_SCHEMA, "verdict": "ACCEPT", "target": {"kind": "commit", "commit": cur_head},
+                        "requirements": [
+                            {"asked": "VAL is 3", "status": "met", "where": "app.py:1"},
+                            {"asked": "note", "status": "disclosed", "where": "app.py:1"},
+                        ],
+                        "findings": [], "prior": [{"id": "F1", "resolved": True, "reason": "VAL is now 3"}],
+                        "runs": [{"command": "python3 tests/prot.py", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                        "examined": ["candidate/app.py"], "not_examined": [],
+                    }
+                raw = (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": f"{b_m}\n{json.dumps(payload)}\n{e_m}", "usage": {"input_tokens": 60, "output_tokens": 20}}) + "\n").encode()
+                return ExecResult(0, False, 0.5, raw, b"")
+
+        out_dir_acc = self.root / "w2b_p2_out_acc"
+        with redirect_stdout(io.StringIO()):
+            rc_acc = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                 "--review-existing", base_sha, "--max-repairs", "1", "--repair-scope", str(scope_path), "--out", str(out_dir_acc)],
+                which=which, runner=_AcceptWithLateDirtyRunner(), admission=LocalAdmission(stream=io.StringIO()),
+            )
+        self.assertEqual(rc_acc, 1)
+        rep_acc = json.loads((out_dir_acc / "report.json").read_text(encoding="utf-8"))
+        self.assertFalse(rep_acc["accepted"])
+        self.assertEqual(rep_acc["accepted_not_checked"], 0)
+        self.assertEqual(rep_acc["accepted_disclosed"], 0)
+        self.assertEqual(rep_acc["stop_reason"], "repair_protected_path_dirty")
+        self.assertEqual(rep_acc["rounds"][1]["review"]["verdict"], "ACCEPT")
+        self.assertFalse(rep_acc["preserved_initial_commit"])
+        # Exact HEAD, raw index, and disk bytes preserved unchanged!
+        self.assertEqual(export.git_head(repo), snap_before_refusal["head"])
+        self.assertEqual(git_ops.git_ls_files_index(repo), snap_before_refusal["index"])
+        self.assertEqual((repo / "tests" / "ignored_prot.py").read_bytes(), snap_before_refusal["disk"])
+        md_acc = (out_dir_acc / "report.md").read_text(encoding="utf-8")
+        self.assertIn("ACCEPT (controller refused)", md_acc)
+        self.assertIn("Controller check (`pre_accept`): refused (`repair_protected_path_dirty`)", md_acc)
+
+        # 11. M1 real-Git file-to-directory violation (file pkg -> dir pkg/sub.py):
+        #     (a) clean committed replacement restores pkg file back to C1 cleanly!
+        #     (b) extra untracked file inside pkg/ vetoes restore and preserves local bytes!
+        _git(repo, "reset", "--hard", "-q", c1_sha)
+        if (repo / "tests" / "ignored_prot.py").exists():
+            (repo / "tests" / "ignored_prot.py").unlink()
+        (repo / "pkg").write_text("orig-file\n", encoding="utf-8")
+        _git(repo, "add", "pkg")
+        _git(repo, "commit", "-qm", "c1 with pkg file")
+        c1_pkg = export.git_head(repo)
+        br = git_ops.git_branch_name(repo)
+        _git(repo, "rm", "-q", "pkg")
+        (repo / "pkg").mkdir()
+        (repo / "pkg" / "sub.py").write_text("x = 1\n", encoding="utf-8")
+        _git(repo, "add", "pkg/sub.py")
+        _git(repo, "commit", "-qm", "c2 replaces pkg file with dir")
+        c2_pkg = export.git_head(repo)
+
+        # (b) With an extra untracked file inside pkg/, both verify_live and git_restore_commit refuse and preserve it!
+        (repo / "pkg" / "keep.txt").write_text("precious-local\n", encoding="utf-8")
+        self.assertEqual(
+            protected_live.verify_live_protected_paths(repo, commit=c2_pkg, protected_paths=("pkg",), git=real_git, checkpoint="pre_restore").stop_reason,
+            "repair_protected_path_dirty",
+        )
+        with self.assertRaises(Refused):
+            git_ops.git_restore_commit(repo, c1_pkg, expected_branch=br, expected_head=c2_pkg)
+        self.assertEqual((repo / "pkg" / "keep.txt").read_text(encoding="utf-8"), "precious-local\n")
+        self.assertEqual(export.git_head(repo), c2_pkg)
+
+        # (a) Remove untracked file AND configure a repo clean/smudge filter (N6): clean committed dir pkg/sub.py
+        #     passes verify_live AND restores cleanly to file pkg with ZERO filter execution!
+        (repo / "pkg" / "keep.txt").unlink()
+        filt_marker = repo / "obs_filter_ran.txt"
+        (repo / ".gitattributes").write_text("pkg/sub.py filter=obsbad\n", encoding="utf-8")
+        _git(repo, "add", ".gitattributes")
+        _git(repo, "commit", "-qm", "c2 with gitattributes filter")
+        c2_pkg = export.git_head(repo)
+        _git(repo, "config", "filter.obsbad.clean", f"sh -c 'echo clean > {filt_marker}; cat'")
+        _git(repo, "config", "filter.obsbad.smudge", f"sh -c 'echo smudge > {filt_marker}; cat'")
+        self.assertTrue(
+            protected_live.verify_live_protected_paths(repo, commit=c2_pkg, protected_paths=("pkg",), git=real_git, checkpoint="pre_restore").ok
+        )
+        restored_sha = git_ops.git_restore_commit(repo, c1_pkg, expected_branch=br, expected_head=c2_pkg)
+        self.assertEqual(restored_sha, c1_pkg)
+        self.assertTrue((repo / "pkg").is_file())
+        self.assertEqual((repo / "pkg").read_text(encoding="utf-8"), "orig-file\n")
+        self.assertFalse(filt_marker.exists())
+
+        # 12. N4 real-Git literal pathspec collision: ':(literal)name' untracked file MUST NOT be approved via tracked 'name'!
+        (repo / "name").write_text("clean-tracked\n", encoding="utf-8")
+        (repo / ":(literal)name").write_text("orig-literal\n", encoding="utf-8")
+        _git(repo, "--literal-pathspecs", "add", "--", "name", ":(literal)name")
+        _git(repo, "commit", "-qm", "c1 with literal pathspec filename")
+        c1_lit = export.git_head(repo)
+        _git(repo, "--literal-pathspecs", "rm", "-q", "--", ":(literal)name")
+        _git(repo, "commit", "-qm", "c2 deletes literal pathspec filename")
+        c2_lit = export.git_head(repo)
+        (repo / ":(literal)name").write_text("precious-untracked-literal\n", encoding="utf-8")
+        with self.assertRaises(Refused):
+            git_ops.git_restore_commit(repo, c1_lit, expected_branch=br, expected_head=c2_lit)
+        self.assertEqual((repo / ":(literal)name").read_text(encoding="utf-8"), "precious-untracked-literal\n")
+        self.assertEqual(export.git_head(repo), c2_lit)
+
+    def test_wave2b_part3_compat_export_restore_and_default_runner_integration(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import hashlib
+        import io
+        import shutil
+        import sys
+        import time
+        from sortie_kit import cli, compat_isolation, compat_spec
+        from sortie_kit.compat_spec import (
+            CompatibilityError,
+            INERT_CONTROL_EXPECTED_STDOUT_SHA256,
+            INERT_CONTROL_PROBE_SHA256,
+        )
+        from sortie_kit.models import REPAIR_SCOPE_SCHEMA, REVIEW_SCHEMA, ExecResult, LocalAdmission
+
+        repo = self.root / "w2b_p3_repo"
+        base_sha = _init_repo(repo)
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-qm", "c1 initial candidate")
+        c1_sha = export.git_head(repo)
+
+        # 1. export_clean_candidate exports cleanly with skipped=0, enforces 5s minimum, and rejects gitlinks.
+        exp_scratch = self.root / "exp_clean"
+        exp_scratch.mkdir()
+        info = compat_isolation.export_clean_candidate(
+            repo=repo, commit=c1_sha, scratch_dir=exp_scratch, work_deadline=time.monotonic() + 20.0,
+        )
+        self.assertEqual(info["skipped"], 0)
+        self.assertTrue((Path(info["candidate_path"]) / "app.py").is_file())
+        with self.assertRaises(CompatibilityError) as ctx_b:
+            compat_isolation.export_clean_candidate(
+                repo=repo, commit=c1_sha, scratch_dir=exp_scratch, work_deadline=time.monotonic() + 2.0,
+            )
+        self.assertEqual(ctx_b.exception.reason, "insufficient_export_budget")
+
+        sub_repo = self.root / "w2b_p3_sub"
+        _init_repo(sub_repo)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_repo), "submod"],
+            check=True, capture_output=True, timeout=15,
+        )
+        _git(repo, "commit", "-qm", "commit with gitlink")
+        gl_sha = export.git_head(repo)
+        with self.assertRaises(CompatibilityError) as ctx_gl:
+            compat_isolation.export_clean_candidate(
+                repo=repo, commit=gl_sha, scratch_dir=exp_scratch, work_deadline=time.monotonic() + 20.0,
+            )
+        self.assertEqual(ctx_gl.exception.reason, "gitlink_in_tree")
+        _git(repo, "reset", "--hard", "-q", c1_sha)
+        if (repo / "submod").exists():
+            shutil.rmtree(repo / "submod", ignore_errors=True)
+
+        # 2. End-to-end CLI with real Git: clean mismatch restores C1, unconfirmed cleanup vetoes restore (keeps C2).
+        direction = self.root / "w2b_p3_dir.md"
+        direction.write_bytes(b"Update app.py while preserving compatibility.\n")
+        probe = self.root / "w2b_p3_probe.py"
+        probe.write_bytes(b"print('ok')\n")
+        probe_sha = hashlib.sha256(probe.read_bytes()).hexdigest()
+        exp_out = "b" * 64
+        rt_pin = "a" * 64
+        scope_path = self.root / "w2b_p3_scope.json"
+        scope_path.write_text(json.dumps({
+            "schema": REPAIR_SCOPE_SCHEMA,
+            "direction_sha256": hashlib.sha256(direction.read_bytes()).hexdigest(),
+            "base_commit": base_sha,
+            "protected_behaviors": ["Preserve VALUE == 1"],
+            "protected_paths": [],
+            "compatibility": {
+                "probe_path": str(probe),
+                "probe_sha256": probe_sha,
+                "expected_stdout_sha256": exp_out,
+                "runtime_sha256": rt_pin,
+            },
+        }), encoding="utf-8")
+
+        class _RealGitSeatRunner:
+            def __init__(self) -> None:
+                self.rev_n = 0
+
+            def run(self, argv: list[str], *, cwd: Path, timeout_seconds: float, env=None) -> ExecResult:
+                rmd = (Path(cwd) / "REVIEW.md") if (Path(cwd) / "REVIEW.md").is_file() else (Path(cwd).parent / "REVIEW.md")
+                if rmd.is_file():
+                    self.rev_n += 1
+                    txt = rmd.read_text(encoding="utf-8")
+                    nonce = txt.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    cur_sha = export.git_head(repo)
+                    if self.rev_n == 1:
+                        payload = {
+                            "schema": REVIEW_SCHEMA, "verdict": "CHANGES",
+                            "target": {"kind": "commit", "commit": cur_sha},
+                            "requirements": [{"asked": "fix", "status": "not_met", "where": "app.py:1"}],
+                            "findings": [{"id": "F1", "severity": "major", "location": "app.py:1", "claim": "fix", "evidence": "e", "recommendation": "r", "requirement": 1}],
+                            "runs": [{"command": "true", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                            "prior": [], "examined": ["app.py"], "not_examined": [],
+                        }
+                    else:
+                        payload = {
+                            "schema": REVIEW_SCHEMA, "verdict": "ACCEPT",
+                            "target": {"kind": "commit", "commit": cur_sha},
+                            "requirements": [{"asked": "fix", "status": "met", "where": "app.py:1"}],
+                            "findings": [],
+                            "runs": [{"command": "true", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                            "prior": [{"id": "F1", "resolved": True, "reason": "fixed"}], "examined": ["app.py"], "not_examined": [],
+                        }
+                    body = f"===BEGIN-SORTIE-REVIEW-{nonce}===\n{json.dumps(payload)}\n===END-SORTIE-REVIEW-{nonce}===\n"
+                    out_b = (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": body}) + "\n").encode("utf-8")
+                    return ExecResult(exit_code=0, timed_out=False, elapsed_seconds=0.1, stdout=out_b, stderr=b"")
+                (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+                _git(repo, "add", "app.py")
+                _git(repo, "commit", "-qm", "c2 repair")
+                out_b = (json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}) + "\n").encode("utf-8")
+                return ExecResult(exit_code=0, timed_out=False, elapsed_seconds=0.1, stdout=out_b, stderr=b"")
+
+        class _CompatOutcomeRunner:
+            def __init__(self, *, mode: str) -> None:
+                self.mode = mode
+
+            def dry_run(self, spec, *, deadline=None):
+                return {"mode": "dry_run", "valid": True, "live_isolation": "untested"}
+
+            def preflight(self, spec, *, run_id: str, deadline=None):
+                return {
+                    "started": True, "completed": True, "run_id": run_id, "round": -1, "commit": None,
+                    "inert_control": True, "runtime_sha256": spec.runtime_sha256,
+                    "probe_sha256": INERT_CONTROL_PROBE_SHA256,
+                    "expected_stdout_sha256": INERT_CONTROL_EXPECTED_STDOUT_SHA256,
+                    "status": "pass", "reason": "digest_match", "accepted": True,
+                    "launched": True, "leaf_created": True, "scratch_created": True, "scratch_removed": True,
+                    "isolation_confirmed": True, "gate_approved": True, "cleanup_confirmed": True,
+                    "removal_confirmed": True, "restore_vetoed": False, "timed_out": False,
+                    "interrupted": False, "overflow": False, "stream_read_error": None,
+                    "leftover_before_kill": False, "pre_kill_pop_unverified": False,
+                    "checkout_dirty_during_run": False, "exit_code": 0, "stdout_bytes": 12,
+                    "stderr_bytes": 0, "observed_stdout_sha256": INERT_CONTROL_EXPECTED_STDOUT_SHA256,
+                    "stderr_sha256": None, "elapsed_seconds": 0.1,
+                    "runtime_identity": {"runtime_sha256": spec.runtime_sha256, "st_dev": 1, "st_ino": 100, "mount_id": 80},
+                }
+
+            def check_commit(self, spec, *, repo, commit, run_id, round_num, deadline, expected_runtime_identity=None):
+                clean = self.mode == "mismatch"
+                return {
+                    "started": True, "completed": True, "run_id": run_id, "round": round_num, "commit": commit,
+                    "inert_control": False, "runtime_sha256": spec.runtime_sha256,
+                    "probe_sha256": spec.probe_sha256, "expected_stdout_sha256": spec.expected_stdout_sha256,
+                    "status": ("mismatch" if clean else "unverified"),
+                    "reason": ("digest_mismatch" if clean else "cleanup_unconfirmed"),
+                    "accepted": False, "launched": True, "leaf_created": True, "scratch_created": True,
+                    "scratch_removed": clean, "isolation_confirmed": True, "gate_approved": True,
+                    "cleanup_confirmed": clean, "removal_confirmed": clean, "restore_vetoed": not clean,
+                    "timed_out": False, "interrupted": False, "overflow": False, "stream_read_error": None,
+                    "leftover_before_kill": False, "pre_kill_pop_unverified": False,
+                    "checkout_dirty_during_run": False, "exit_code": 0, "stdout_bytes": 12,
+                    "stderr_bytes": 0, "observed_stdout_sha256": "c" * 64, "stderr_sha256": None,
+                    "elapsed_seconds": 0.1,
+                    "runtime_identity": {"runtime_sha256": spec.runtime_sha256, "st_dev": 1, "st_ino": 100, "mount_id": 80},
+                }
+
+        which = lambda name: f"/usr/bin/{name}" if name in ("codex", "claude") else None
+        out_mm = self.root / "w2b_p3_out_mm"
+        with redirect_stdout(io.StringIO()):
+            rc_mm = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                 "--review-existing", base_sha, "--max-repairs", "1", "--repair-scope", str(scope_path), "--out", str(out_mm)],
+                which=which, runner=_RealGitSeatRunner(), admission=LocalAdmission(stream=io.StringIO()),
+                sandbox_check=lambda seat, **_kw: seat, compat_runner=_CompatOutcomeRunner(mode="mismatch"),
+            )
+        self.assertEqual(rc_mm, 1)
+        rep_mm = json.loads((out_mm / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep_mm["stop_reason"], "repair_compatibility_mismatch")
+        self.assertTrue(rep_mm["preserved_initial_commit"])
+        self.assertEqual(export.git_head(repo), c1_sha)
+        self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+
+        out_uv = self.root / "w2b_p3_out_uv"
+        with redirect_stdout(io.StringIO()):
+            rc_uv = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                 "--review-existing", base_sha, "--max-repairs", "1", "--repair-scope", str(scope_path), "--out", str(out_uv)],
+                which=which, runner=_RealGitSeatRunner(), admission=LocalAdmission(stream=io.StringIO()),
+                sandbox_check=lambda seat, **_kw: seat, compat_runner=_CompatOutcomeRunner(mode="unverified_veto"),
+            )
+        self.assertEqual(rc_uv, 1)
+        rep_uv = json.loads((out_uv / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep_uv["stop_reason"], "repair_compatibility_unverified")
+        self.assertFalse(rep_uv["preserved_initial_commit"])
+        self.assertNotEqual(export.git_head(repo), c1_sha)
+        self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "VALUE = 2\n")
+        _git(repo, "reset", "--hard", "-q", c1_sha)
+
+        # 3. Default LinuxBwrapCompatRunner refuses unprovisioned runtime on ANY platform (dry-run exit 2, live exit 1, 0 model calls).
+        err_def = io.StringIO()
+        with redirect_stderr(err_def):
+            rc_dry = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                 "--review-existing", base_sha, "--repair-scope", str(scope_path), "--dry-run"],
+                which=which, admission=LocalAdmission(stream=err_def), sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc_dry, 2)
+        if sys.platform != "linux":
+            self.assertIn("unsupported_platform", err_def.getvalue())
+        else:
+            self.assertIn("repair_compatibility_unverified", err_def.getvalue())
+        out_def = self.root / "w2b_p3_out_def"
+        calls_def = []
+
+        class _NoCallRunner:
+            def run(self, *a, **kw):
+                calls_def.append(a)
+                raise AssertionError("model seat must not be called when compatibility preflight fails")
+
+        with redirect_stdout(io.StringIO()):
+            rc_live = cli.main(
+                ["run", str(repo), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                 "--review-existing", base_sha, "--repair-scope", str(scope_path), "--out", str(out_def)],
+                which=which, runner=_NoCallRunner(), admission=LocalAdmission(stream=io.StringIO()),
+                sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc_live, 1)
+        self.assertEqual(calls_def, [])
+        rep_def = json.loads((out_def / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep_def["stop_reason"], "repair_compatibility_unverified")
+        if sys.platform != "linux":
+            self.assertEqual(rep_def["compatibility_preflight"]["reason"], "unsupported_platform")
+        else:
+            self.assertIn(rep_def["compatibility_preflight"]["reason"], ("sandbox_unavailable", "cgroup_unavailable", "runtime_missing"))

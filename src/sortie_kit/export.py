@@ -179,7 +179,7 @@ class _Tree:
 
 
 def _parse_tree(
-    repo: Path, commit: str, timeout: float, *, collect: bool, label: str = "commit"
+    repo: Path, commit: str, timeout: float, *, collect: bool, label: str = "commit", include_trees: bool = False,
 ) -> tuple[list[tuple[str, str, int | None, tuple[str, ...]]], int, int]:
     if not COMMIT_RE.fullmatch(commit):
         raise Refused(f"{label} check requires a full 40-char commit SHA")
@@ -187,13 +187,16 @@ def _parse_tree(
     if bound <= 0:
         raise Refused(f"{label} listing timed out")
     deadline = time.monotonic() + bound
-    raw, _ = git_run(repo, ["ls-tree", "-r", "-z", "-l", commit], timeout=bound, max_bytes=MAX_LISTING_BYTES)
+    ls_args = ["ls-tree", "-r", "-t", "-z", "-l", commit] if include_trees else ["ls-tree", "-r", "-z", "-l", commit]
+    raw, _ = git_run(repo, ls_args, timeout=bound, max_bytes=MAX_LISTING_BYTES)
+    if raw and not raw.endswith(b"\0"):
+        raise Refused("malformed git ls-tree output")
     rows: list[tuple[str, str, int | None, tuple[str, ...]]] = []
-    file_count = total_bytes = 0
+    file_count = tree_count = total_bytes = 0
     for entry in raw.split(b"\0"):
         if not entry:
             continue
-        if file_count % 2048 == 0 and time.monotonic() >= deadline:
+        if (file_count + tree_count) % 2048 == 0 and time.monotonic() >= deadline:
             raise Refused(f"{label} listing timed out")
         meta, sep, rel_b = entry.partition(b"\t")
         fields = meta.decode("ascii", "replace").split() if sep else []
@@ -204,6 +207,13 @@ def _parse_tree(
         parts = tuple(rel.split("/"))
         if not parts or len(parts) > MAX_PATH_DEPTH or any(not p or p in (".", "..") or p.lower() == ".git" or "\x00" in p for p in parts):
             raise Refused(f"unsafe path in commit tree: {mask_line(rel, max_len=120)}")
+        if include_trees and mode == "040000" and kind == "tree":
+            tree_count += 1
+            if tree_count > MAX_EXPORT_FILES:
+                raise Refused(f"{label} {commit[:12]} tree directory count exceeds limit ({MAX_EXPORT_FILES:,})")
+            if collect:
+                rows.append((mode, oid, None, parts))
+            continue
         if mode == SUBMODULE_MODE and kind == "commit":
             size: int | None = None
         elif kind == "blob" and (mode in FILE_MODES or mode == LINK_MODE):
@@ -233,14 +243,21 @@ def _parse_tree(
     return rows, file_count, total_bytes
 
 
-def check_export_bounds(repo: Path, commit: str, *, timeout: float = 15.0) -> tuple[int, int]:
+def check_export_bounds(repo: Path, commit: str, *, timeout: float = 15.0, label: str = "baseline commit") -> tuple[int, int]:
     """Verify that `commit` is within export file/byte limits and has safe tree paths."""
-    _, file_count, total_bytes = _parse_tree(repo, commit, timeout, collect=False, label="baseline commit")
+    _, file_count, total_bytes = _parse_tree(repo, commit, timeout, collect=False, label=label)
     return file_count, total_bytes
 
 
 def _listing(repo: Path, commit: str, timeout: float) -> list[tuple[str, str, int | None, tuple[str, ...]]]:
     return _parse_tree(repo, commit, timeout, collect=True, label="candidate commit")[0]
+
+
+def list_commit_tree(
+    repo: Path, commit: str, *, timeout: float = 15.0, label: str = "commit",
+) -> list[tuple[str, str, int | None, tuple[str, ...]]]:
+    """Return bounded, fully parsed git ls-tree -r -t rows [(mode, oid, size, parts), ...] for commit."""
+    return _parse_tree(repo, commit, timeout, collect=True, label=label, include_trees=True)[0]
 
 
 def _link_leaves_tree(parts: tuple[str, ...], target: str) -> bool:
@@ -394,17 +411,25 @@ def stage_review_copy(
     temp_dir: TempDir, *, repo: Path, base_commit: str, candidate_commit: str,
     direction_text: str, review_md_text: str, host_md_text: str,
     builder_claim_text: str = "", allow_incomplete: bool = False, seconds: float = 60.0,
+    prior_commit: str | None = None,
 ) -> dict[str, Any]:
     """Populate a TempDir strictly through its dir_fd and verify identity before return."""
     temp_dir.unreplaced()
     assert temp_dir.fd is not None
     fd = temp_dir.fd
+    deadline = time.monotonic() + max(5.0, float(seconds))
 
-    patch = git_diff_patch(repo, base_commit, candidate_commit, timeout=min(60.0, max(5.0, seconds)))
+    def _rem() -> float:
+        r = deadline - time.monotonic()
+        if r <= 0:
+            raise Refused("staging review copy timed out")
+        return r
+
+    patch = git_diff_patch(repo, base_commit, candidate_commit, timeout=min(60.0, _rem()))
     diff_stats = git_diff_numstat(repo, base_commit, candidate_commit)
     skipped = export_commit(
         repo, candidate_commit, "candidate", into_fd=fd,
-        dest_path=os.path.join(temp_dir.path, "candidate"), seconds=seconds,
+        dest_path=os.path.join(temp_dir.path, "candidate"), seconds=_rem(),
     )
     if skipped > 0 and not allow_incomplete:
         raise Refused(f"refusing incomplete export for executable review ({skipped} path(s) skipped)")
@@ -418,6 +443,9 @@ def stage_review_copy(
         write_file_fd(ev_fd, "HOST.md", host_md_text.encode("utf-8"), 0o600)
         if builder_claim_text.strip():
             write_file_fd(ev_fd, "builder-claim.md", builder_claim_text.encode("utf-8"), 0o600)
+        if prior_commit is not None and prior_commit != candidate_commit:
+            repair_patch = git_diff_patch(repo, prior_commit, candidate_commit, timeout=min(60.0, _rem()))
+            write_file_fd(ev_fd, "repair.patch", repair_patch, 0o600)
     finally:
         os.close(ev_fd)
 

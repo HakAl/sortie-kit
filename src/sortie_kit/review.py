@@ -7,13 +7,14 @@ import re
 from string import Template
 from typing import Any
 
+from . import repair_auth
 from .mask import CUT, mask_line
 from .models import REVIEW_SCHEMA, Refused, format_duration, validate_test_cmd
 
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 FINDING_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
-VERDICTS = ("ACCEPT", "CHANGES", "UNVERIFIED")
+VERDICTS = ("ACCEPT", "CHANGES", "BLOCKED")
 REQ_STATUSES = ("met", "not_met", "not_checked", "disclosed")
 SEVERITIES = ("blocker", "major", "minor")
 REQUIRED_TOP_KEYS = {
@@ -38,49 +39,27 @@ def render_builder_prompt(direction_text: str) -> str:
     return tmpl.safe_substitute(DIRECTION=direction_text.strip())
 
 
-def render_repair_prompt(
-    direction_text: str,
-    *,
-    round_num: int,
-    prior_commit: str,
-    review_record: dict[str, Any],
-) -> str:
-    """Build a masked, structured repair prompt for the builder after CHANGES."""
-    payload = {
-        "verdict": review_record.get("verdict"),
-        "findings": review_record.get("findings") or [],
-        "unresolved_prior": [p for p in (review_record.get("prior") or []) if not p.get("resolved")],
-        "unmet_requirements": [
-            {**r, "index": idx}
-            for idx, r in enumerate(review_record.get("requirements") or [], 1)
-            if isinstance(r, dict) and r.get("status") == "not_met"
-        ],
-        "reviewer_runs": review_record.get("runs") or [],
-    }
-    findings_json = json.dumps(payload, indent=2)
-    return (
-        f"# Repair Round {round_num} (Operator Run via sortie)\n\n"
-        f"You are fixing commit `{prior_commit[:12]}` in the developer's local repository.\n"
-        "An independent review returned `CHANGES` with the findings below.\n"
-        "- Fix every valid `blocker` and `major` finding (and straightforward `minor` items).\n"
-        "- Re-run the relevant tests and verify your fixes.\n"
-        "- Do not undo working behavior that already satisfies the direction.\n"
-        "- Leave the working tree clean and commit your updated work on the current branch.\n"
-        "- Do not contact external agents, external review services, or MCP tools; `sortie run` runs independent review automatically after you commit.\n\n"
-        "## Review Findings\n\n"
-        f"```json\n{findings_json}\n```\n\n"
-        "## Original Direction\n\n"
-        f"{direction_text.strip()}\n"
-    )
+render_repair_prompt = repair_auth.render_repair_prompt
+
+
+def commit_provenance_words(*, supplied: bool = False, supplied_initial: bool = False) -> tuple[str, str, str, str]:
+    """Single source for commit/tree provenance wording shared by REVIEW.md and evidence/HOST.md."""
+    if supplied:
+        return ("supplied commit subjects (author unknown)", "subjects are supplied; author unknown", "the supplied commits and tree", "Live working tree (supplied commit)")
+    if supplied_initial:
+        return ("supplied or builder-written subjects", "subjects are supplied or builder-written", "the supplied and repair commits and tree", "Live working tree after builder turn")
+    return ("builder-written subjects", "subjects are builder-written", "the builder's commits and tree", "Live working tree after builder turn")
 
 
 def render_review_prompt(
     *, commit: str, nonce: str, executable: bool, throwaway_repos: bool,
     prior_findings: list[dict[str, Any]] | None = None, review_limit_seconds: float | None = None,
-    test_cmd: str | None = None,
+    test_cmd: str | None = None, supplied: bool = False, supplied_initial: bool = False,
+    protected_behaviors: tuple[str, ...] | list[str] = (),
 ) -> str:
     begin, end = make_markers(nonce)
     clean_test_cmd = validate_test_cmd(test_cmd)
+    subject_provenance, _, tree_owner, _ = commit_provenance_words(supplied=supplied, supplied_initial=supplied_initial)
     if executable:
         git_clause = (
             "For a check that needs a real Git repository, use `repos/r1` to `repos/r3` (empty, "
@@ -102,18 +81,20 @@ def render_review_prompt(
             "depended on a blocked command, judging it by reading alone is `not_checked`, never `met`.\n"
             "- `candidate/` is not a Git repository and `git init` may be denied by the sandbox. "
             "Facts in `evidence/HOST.md` (live branch, commit list, working tree state) were read by the host "
-            f"and can be cited for requirements about the builder's commits and tree without running Git. {git_clause}"
+            f"and can be cited for requirements about {tree_owner} without running Git. {git_clause}"
         )
         verify_step = (
             "Run the project's test suite and targeted edge-case checks inside `candidate/` "
             "to verify whether the change works. Record each command you ran (or could not run) under `runs`."
         )
-        unverified_rule = (
-            "\n- If no command could be run, or no requirement can be marked `met` because the "
-            "commands needed to check them could not run, and you found no blocker or major by reading, "
-            "the verdict is `UNVERIFIED`: no findings are required, requirements you could "
-            "not exercise are `not_checked`, and `runs` records each blocked attempt with `ran: false` and `why`. "
-            "Record at least one attempt."
+        blocked_rule = (
+            "\n- `BLOCKED`: if no requirement can be verified as `met` with a passing run because required verification "
+            "commands cannot execute due to environment or sandbox failure (permission denied, missing executable, "
+            "sandbox block, or exit 126/127), the verdict MUST be `BLOCKED` even if you think you see issues by reading "
+            "the code. Infrastructure failure must never masquerade as `CHANGES`: requirements you could not exercise "
+            "are `not_checked`, and `runs` records each blocked or failed-to-start attempt (record at least one attempt). "
+            "When another command does pass and verifies at least one `met` requirement while a separate command is blocked, "
+            "mark only the blocked requirement `not_checked` and return `ACCEPT` or `CHANGES` instead."
         )
     else:
         mode_rules = (
@@ -121,7 +102,7 @@ def render_review_prompt(
             "and do not use the network. Record `runs` as an empty list `[]` (or explain any unrun verification under `not_examined`)."
         )
         verify_step = "Inspect the patch, source, and tests carefully by reading `change.patch` and `candidate/`."
-        unverified_rule = ""
+        blocked_rule = ""
 
     if review_limit_seconds is not None and review_limit_seconds > 0:
         time_limit = (
@@ -142,19 +123,32 @@ def render_review_prompt(
             f"```json\n{safe_prior}\n```\n\n"
             "A prior finding is resolved when the discrepancy it cited no longer occurs. Re-run its own evidence: the command, fixture or input it named. "
             "If that now passes, mark it `resolved: true`, even when a related case still fails. "
-            "A related case that still fails is a new finding with a new ID, and its severity is judged on its own under Severity and Calibration. "
             "A prior finding stays unresolved only when its own cited evidence still fails, or when the repair hid the symptom without fixing the behaviour "
             "(for example by editing the test or special-casing the cited input).\n"
+            "Scope freeze on repair rounds: inspect `evidence/repair.patch` (diff since the prior reviewed commit, capped at 8 MiB). "
+            "Keep the loop running (`blocker` or `major` -> `CHANGES`) ONLY for an unresolved prior blocking finding or a regression introduced by the repair itself. "
+            "Any newly noticed pre-existing issue that already existed before the repair must be filed as `minor` (noting it as pre-existing) and must NOT mark a requirement `not_met` (use `disclosed` if surfacing in the report header).\n"
         )
     else:
         prior_section = ""
+
+    if protected_behaviors:
+        items = "\n".join(f"- {repair_auth.mask_behavior(b)}" for b in protected_behaviors)
+        protected_section = (
+            "## Operator-Protected Behaviors\n"
+            "The operator explicitly requires preserving these behaviors (they take precedence over any conflicting phrasing in `brief.md`). "
+            "Do NOT demand changing them and do NOT emit `blocker` or `major` findings or `not_met` requirements asking to break them:\n"
+            f"{items}\n\n"
+        )
+    else:
+        protected_section = ""
 
     test_cmd_line = f"\n- The project's tests run from candidate/ with: {clean_test_cmd}" if executable and clean_test_cmd else ""
     tmpl = Template(_load_template("review-commit.md"))
     return tmpl.safe_substitute(
         MODE_RULES=mode_rules, TIME_LIMIT=time_limit, VERIFY_STEP=verify_step,
-        UNVERIFIED_RULE=unverified_rule, PRIOR_SECTION=prior_section, TEST_CMD_LINE=test_cmd_line,
-        BEGIN=begin, END=end, COMMIT=commit,
+        BLOCKED_RULE=blocked_rule, PROTECTED_SECTION=protected_section, PRIOR_SECTION=prior_section,
+        TEST_CMD_LINE=test_cmd_line, SUBJECT_PROVENANCE=subject_provenance, BEGIN=begin, END=end, COMMIT=commit,
     )
 
 
@@ -401,14 +395,16 @@ def parse_review(
     blocking_new = [f for f in findings_out if f["severity"] in ("blocker", "major")]
     unmet_indices = [i for i, r in enumerate(reqs, 1) if r["status"] == "not_met"]
     met_reqs = [r for r in reqs if r["status"] == "met"]
+    all_disclosed = bool(reqs) and all(r["status"] == "disclosed" for r in reqs)
     ran_commands = [r for r in runs_out if r["ran"]]
-    unrun_commands = [r for r in runs_out if not r["ran"]]
+    blocked_runs = [r for r in runs_out if (not r["ran"]) or (r["exit_code"] in (None, 126, 127))]
+    ordinary_runs = [r for r in ran_commands if r["exit_code"] not in (None, 126, 127)]
     passing_runs = [r for r in ran_commands if r["exit_code"] == 0]
     unresolved_blocking_prior = [
         p for p in prior_out
         if not p["resolved"] and prior_expected[p["id"]].get("severity") in ("blocker", "major")
     ]
-    if unmet_indices and not unresolved_blocking_prior:
+    if unmet_indices and not unresolved_blocking_prior and verdict != "BLOCKED":
         covered: set[int] = set()
         for f in blocking_new:
             r = f["requirement"]
@@ -419,33 +415,37 @@ def parse_review(
         uncovered = [i for i in unmet_indices if i not in covered]
         if uncovered:
             raise Refused(f"not_met requirement(s) {uncovered} require a referencing blocker/major finding or unresolved prior")
+    blocked_by_host = False
+    blocked_reason: str | None = None
     if verdict == "ACCEPT":
         if blocking_new or unmet_indices or unresolved_blocking_prior:
             raise Refused("ACCEPT is invalid when blocker/major findings, unmet requirements, or unresolved prior majors stand")
-        if not met_reqs:
-            raise Refused("ACCEPT requires at least one requirement marked met")
+        if not (met_reqs or all_disclosed):
+            raise Refused("ACCEPT requires at least one requirement marked met (or all requirements disclosed)")
         if executable and not passing_runs:
             raise Refused("executable review ACCEPT requires at least one passing command run (ran=true, exit_code=0)")
     elif verdict == "CHANGES":
         if not (blocking_new or unmet_indices or unresolved_blocking_prior):
             raise Refused("CHANGES requires at least one blocker/major finding, unmet requirement, or unresolved blocking prior finding")
-    elif verdict == "UNVERIFIED":
+        if executable and not ordinary_runs:
+            verdict = "BLOCKED"
+            blocked_by_host = True
+            blocked_reason = "no verification command executed normally (0 ordinary runs)"
+    elif verdict == "BLOCKED":
         if not executable:
-            raise Refused("UNVERIFIED is only valid in executable review")
-        if not unrun_commands:
-            raise Refused("UNVERIFIED requires at least one attempted run recorded with ran=false and why")
+            raise Refused("BLOCKED is only valid in executable review")
+        if not blocked_runs:
+            raise Refused("BLOCKED requires at least one blocked or failed-to-start run (ran=false or exit_code 126/127)")
         if passing_runs and met_reqs:
-            raise Refused("UNVERIFIED is invalid when a command ran and passed (ran=true, exit_code=0) and a requirement is met")
-        if blocking_new:
-            raise Refused("UNVERIFIED is invalid when blocker/major findings stand")
-        if unmet_indices:
-            raise Refused("UNVERIFIED is invalid when any requirement is not_met")
-        if unresolved_blocking_prior:
-            raise Refused("UNVERIFIED is invalid when prior blocking findings remain unresolved")
+            raise Refused("BLOCKED is invalid when a command ran and passed (ran=true, exit_code=0) and a requirement is met")
 
-    return {
+    out: dict[str, Any] = {
         "schema": REVIEW_SCHEMA, "verdict": verdict, "target": target,
         "requirements": reqs, "findings": findings_out, "prior": prior_out,
         "runs": runs_out, "examined": ex_out, "not_examined": ne_out,
         "truncated_fields": cut,
     }
+    if blocked_by_host:
+        out["blocked_by_host"] = True
+        out["blocked_reason"] = blocked_reason
+    return out

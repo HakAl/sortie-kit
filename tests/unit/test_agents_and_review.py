@@ -51,7 +51,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((rev_alias.model, rev_alias.model_resolution, rev_alias.model_is_alias), ("sonnet", "explicit", True))
         # Builder default for bare "claude" stays Sonnet (not changed to Opus).
         cl_builder = agents.resolve_builder("claude", which=which)
-        self.assertEqual((cl_builder.agent, cl_builder.model, cl_builder.mode, cl_builder.effort, cl_builder.model_resolution), ("claude", "claude-sonnet-5-5", "builder", "not set", None))
+        self.assertEqual((cl_builder.agent, cl_builder.model, cl_builder.mode, cl_builder.effort, cl_builder.model_resolution), ("claude", "claude-sonnet-5-5", "builder", "high", None))
         self.assertEqual(cl_builder.known_aliases, ("opus", "sonnet", "haiku", "opusplan"))
 
     def test_reviewer_model_resolution_pin_validation_and_family_conflicts(self) -> None:
@@ -184,7 +184,7 @@ class AgentTests(unittest.TestCase):
         # the agy web-search note for both review-run and review-read agy profiles, never for an agy builder.
         which_all = _fake_which({"claude", "codex", "agy"})
         codex_max_builder = agents.resolve_builder("codex:gpt-5.1-codex-max", which=which_all)
-        self.assertEqual(codex_max_builder.effort, "not set")
+        self.assertEqual(codex_max_builder.effort, "high")
         self.assertIs(codex_max_builder.effort_in_model_name, False)
         agy_builder = agents.resolve_builder("agy:gemini-4-neon-high", which=which_all)
         self.assertEqual(agy_builder.effort, "high")
@@ -313,7 +313,7 @@ class AgentTests(unittest.TestCase):
             if key == "headless_argv":
                 self.assertEqual(settings["sandbox"], expected_sandbox)
                 self.assertIs(settings["permissions"]["blockWritesOutsideWorkingDirectories"], True)
-                self.assertNotIn("--effort", args)
+                self.assertEqual(args[args.index("--effort") + 1], "high")
             elif key == "review_argv":
                 self.assertIs(settings["useAutoModeDuringPlan"], False)
                 self.assertEqual(args[args.index("--effort") + 1], "xhigh")
@@ -330,12 +330,16 @@ class AgentTests(unittest.TestCase):
         from sortie_kit.models import extract_effort
         raw_cl = json.loads(pkg_files("sortie_kit").joinpath("data", "agents", "claude.json").read_text(encoding="utf-8"))
         self.assertNotIn("--effort", raw_cl["interactive_argv"])
-        self.assertNotIn("--effort", raw_cl["headless_argv"])
+        self.assertEqual(raw_cl["headless_argv"][raw_cl["headless_argv"].index("--effort") + 1], "high")
         for pname in agents.list_builtin_names():
             prof = agents.load_profile(pname)
             for bform in ("headless_argv", "headless_network_argv"):
                 if prof.get(bform) is not None:
-                    self.assertEqual(extract_effort(prof[bform]), "not set", (pname, bform))
+                    exp_b = "not set" if pname == "agy" else "high"
+                    self.assertEqual(extract_effort(prof[bform]), exp_b, (pname, bform))
+            if pname == "agy":
+                for model_id in prof["models"]:
+                    self.assertNotEqual(extract_effort(prof["headless_argv"], model_id), "not set", model_id)
             for rform in ("review_argv", "review_run_argv"):
                 self.assertIsNotNone(prof.get(rform), (pname, rform))
                 exp_eff = "high" if pname == "agy" else "xhigh"
@@ -386,9 +390,9 @@ class ReviewContractTests(unittest.TestCase):
         # Ensure template has no fenced ```json block inside markers.
         between = prompt.split("===BEGIN-SORTIE-REVIEW-deadbeef===")[1].split("===END-SORTIE-REVIEW-deadbeef===")[0]
         self.assertNotIn("```", between)
-        self.assertIn("the verdict is `UNVERIFIED`", prompt)
-        self.assertIn("If no command could be run, or no requirement can be marked `met`", prompt)
-        self.assertIn("Record at least one attempt.", prompt)
+        self.assertIn("verdict MUST be `BLOCKED`", prompt)
+        self.assertIn("permission denied, missing executable, sandbox block, or exit 126/127", prompt)
+        self.assertIn("record at least one attempt", prompt)
         self.assertIn("do not commit to the live repository", prompt)
         self.assertIn("Every command runs inside the sandbox; never ask to run one outside it or with elevated permissions.", prompt)
         self.assertIn("record it under `runs` with `ran: false` and the error in `why`,", prompt)
@@ -413,6 +417,7 @@ class ReviewContractTests(unittest.TestCase):
         )
         self.assertIn("do not use the network", ro_prompt)
         self.assertNotIn("elevated permissions", ro_prompt)
+        self.assertNotIn("BLOCKED", ro_prompt)
         self.assertNotIn("UNVERIFIED", ro_prompt)
         self.assertNotIn("repos/r1", ro_prompt)
         self.assertNotIn("No throwaway Git repository is available", ro_prompt)
@@ -424,7 +429,7 @@ class ReviewContractTests(unittest.TestCase):
         rule_f = (
             "3. In `change.patch`, find every edit or deletion of a test or an expected-output file "
             "that existed before this change. Such a file states what the repository meant before the task. "
-            "Unless the brief asks for that behaviour to change, treat the edit as a defect in the code, "
+            "Unless the brief explicitly asks for that behaviour to change, treat the edit as a defect in the code, "
             "not a correction of the file: report it as a `major` finding whose fix is to restore the file "
             "and make the code satisfy it. Where the brief can be read two ways, the unedited files decide."
         )
@@ -438,20 +443,23 @@ class ReviewContractTests(unittest.TestCase):
         ):
             how = p_text.split("## How to Review\n", 1)[1].split("\n## ", 1)[0].splitlines()
             self.assertEqual([line.split(" ", 1)[0] for line in how], ["1.", "2.", "3.", "4.", "5.", "6."])
-            self.assertEqual(how[2], rule_f)
+            self.assertTrue(how[2].startswith(rule_f), how[2])
+            self.assertIn("requirement conflict", how[2])
             self.assertTrue(how[3].startswith(verify_prefix), how[3])
         # throwaway_repos is required (keyword-only, no default).
         with self.assertRaises(TypeError):
             review.render_review_prompt(commit=COMMIT, nonce="deadbeef", executable=True)  # type: ignore[call-arg]
-        # Rule R: verbatim in repair-round prompts (both modes) between prior JSON and Output Format; absent at round 0.
+        # Rule R + scope freeze: verbatim in repair-round prompts (both modes) between prior JSON and Output Format; absent at round 0.
         rule_r = (
             "A prior finding is resolved when the discrepancy it cited no longer occurs. "
             "Re-run its own evidence: the command, fixture or input it named. "
             "If that now passes, mark it `resolved: true`, even when a related case still fails. "
-            "A related case that still fails is a new finding with a new ID, and its severity is judged "
-            "on its own under Severity and Calibration. A prior finding stays unresolved only when its "
-            "own cited evidence still fails, or when the repair hid the symptom without fixing the "
-            "behaviour (for example by editing the test or special-casing the cited input)."
+            "A prior finding stays unresolved only when its own cited evidence still fails, or when "
+            "the repair hid the symptom without fixing the behaviour (for example by editing the test "
+            "or special-casing the cited input).\n"
+            "Scope freeze on repair rounds: inspect `evidence/repair.patch` (diff since the prior reviewed commit, capped at 8 MiB). "
+            "Keep the loop running (`blocker` or `major` -> `CHANGES`) ONLY for an unresolved prior blocking finding or a regression introduced by the repair itself. "
+            "Any newly noticed pre-existing issue that already existed before the repair must be filed as `minor` (noting it as pre-existing) and must NOT mark a requirement `not_met` (use `disclosed` if surfacing in the report header)."
         )
         self.assertNotIn(rule_r, prompt)
         self.assertNotIn(rule_r, ro_prompt)
@@ -838,9 +846,9 @@ class ReviewContractTests(unittest.TestCase):
         with self.assertRaises(Refused):
             review.parse_review(deep, begin_marker=begin3, end_marker=end3, expected_commit=COMMIT)
 
-    def test_unverified_verdict_contract(self) -> None:
-        base_unv = self._valid_obj(
-            verdict="UNVERIFIED",
+    def test_blocked_verdict_contract(self) -> None:
+        base_blk = self._valid_obj(
+            verdict="BLOCKED",
             requirements=[{"asked": "passes tests", "status": "not_checked", "where": ""}],
             findings=[],
             runs=[
@@ -848,9 +856,9 @@ class ReviewContractTests(unittest.TestCase):
                 {"command": "swift build", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked swiftpm"},
             ],
         )
-        t_ok, b_ok, e_ok = self._wrap(base_unv)
+        t_ok, b_ok, e_ok = self._wrap(base_blk)
         parsed = review.parse_review(t_ok, begin_marker=b_ok, end_marker=e_ok, expected_commit=COMMIT, executable=True)
-        self.assertEqual(parsed["verdict"], "UNVERIFIED")
+        self.assertEqual(parsed["verdict"], "BLOCKED")
         self.assertEqual(len(parsed["runs"]), 2)
 
         # Refused in read-only mode.
@@ -858,35 +866,35 @@ class ReviewContractTests(unittest.TestCase):
             review.parse_review(t_ok, begin_marker=b_ok, end_marker=e_ok, expected_commit=COMMIT, executable=False)
         self.assertIn("executable", str(ctx_ro.exception))
 
-        # Refused when runs is empty (must record at least one attempt).
-        t_empty, b_empty, e_empty = self._wrap({**base_unv, "runs": []})
+        # Refused when runs is empty (must record at least one blocked attempt).
+        t_empty, b_empty, e_empty = self._wrap({**base_blk, "runs": []})
         with self.assertRaises(Refused) as ctx_empty:
             review.parse_review(t_empty, begin_marker=b_empty, end_marker=e_empty, expected_commit=COMMIT, executable=True)
-        self.assertIn("at least one attempted run", str(ctx_empty.exception))
+        self.assertIn("blocked or failed-to-start run", str(ctx_empty.exception))
 
         # Five recorded ran=false attempts still parse cleanly.
         five_runs = [
             {"command": f"swift test --filter t{i}", "ran": False, "exit_code": None, "summary": "", "why": f"blocked {i}"}
             for i in range(5)
         ]
-        t_five, b_five, e_five = self._wrap({**base_unv, "runs": five_runs})
+        t_five, b_five, e_five = self._wrap({**base_blk, "runs": five_runs})
         self.assertEqual(len(review.parse_review(t_five, begin_marker=b_five, end_marker=e_five, expected_commit=COMMIT, executable=True)["runs"]), 5)
 
-        # Refused when no ran=false attempt is recorded, or when a command ran and passed AND a requirement is met.
+        # Refused when no blocked/126/127 run is recorded, or when a command ran and passed AND a requirement is met.
         t_ran, b_ran, e_ran = self._wrap({
-            **base_unv,
+            **base_blk,
             "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "failed", "why": ""}],
         })
         with self.assertRaises(Refused) as ctx_ran:
             review.parse_review(t_ran, begin_marker=b_ran, end_marker=e_ran, expected_commit=COMMIT, executable=True)
-        self.assertIn("at least one attempted run", str(ctx_ran.exception))
+        self.assertIn("blocked or failed-to-start run", str(ctx_ran.exception))
 
         mixed_runs = [
             {"command": "swift build", "ran": True, "exit_code": 0, "summary": "built", "why": ""},
             {"command": "swift test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked"},
         ]
         t_mix_met, b_mix_met, e_mix_met = self._wrap({
-            **base_unv,
+            **base_blk,
             "requirements": [{"asked": "passes tests", "status": "met", "where": "a.py:1"}],
             "runs": mixed_runs,
         })
@@ -895,7 +903,6 @@ class ReviewContractTests(unittest.TestCase):
         self.assertIn("ran=true, exit_code=0", str(ctx_mix.exception))
 
         # Gate probe cases A to E (mixed ran=true + ran=false and all-blocked runs).
-        # Case A: ACCEPT with mixed runs and blocked requirement marked met -> valid ACCEPT.
         t_a, b_a, e_a = self._wrap(self._valid_obj(
             verdict="ACCEPT",
             requirements=[{"asked": "passes loopback test", "status": "met", "where": "a.py:1"}],
@@ -903,7 +910,6 @@ class ReviewContractTests(unittest.TestCase):
         ))
         self.assertEqual(review.parse_review(t_a, begin_marker=b_a, end_marker=e_a, expected_commit=COMMIT, executable=True)["verdict"], "ACCEPT")
 
-        # Case B: ACCEPT with mixed runs, one met + one not_checked -> valid ACCEPT.
         t_b, b_b, e_b = self._wrap(self._valid_obj(
             verdict="ACCEPT",
             requirements=[
@@ -914,99 +920,192 @@ class ReviewContractTests(unittest.TestCase):
         ))
         self.assertEqual(review.parse_review(t_b, begin_marker=b_b, end_marker=e_b, expected_commit=COMMIT, executable=True)["verdict"], "ACCEPT")
 
-        # Case C: all requirements not_checked + mixed runs -> valid as UNVERIFIED, refused as ACCEPT and CHANGES.
-        t_c_unv, b_c_unv, e_c_unv = self._wrap({**base_unv, "runs": mixed_runs})
-        self.assertEqual(review.parse_review(t_c_unv, begin_marker=b_c_unv, end_marker=e_c_unv, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
+        # Case C: all requirements not_checked + mixed runs -> valid as BLOCKED, refused as ACCEPT and CHANGES.
+        t_c_blk, b_c_blk, e_c_blk = self._wrap({**base_blk, "runs": mixed_runs})
+        self.assertEqual(review.parse_review(t_c_blk, begin_marker=b_c_blk, end_marker=e_c_blk, expected_commit=COMMIT, executable=True)["verdict"], "BLOCKED")
         for bad_verdict in ("ACCEPT", "CHANGES"):
-            t_c_bad, b_c_bad, e_c_bad = self._wrap({**base_unv, "verdict": bad_verdict, "runs": mixed_runs})
+            t_c_bad, b_c_bad, e_c_bad = self._wrap({**base_blk, "verdict": bad_verdict, "runs": mixed_runs})
             with self.assertRaises(Refused):
                 review.parse_review(t_c_bad, begin_marker=b_c_bad, end_marker=e_c_bad, expected_commit=COMMIT, executable=True)
 
-        # Case D: ACCEPT with only ran=false -> refused; Case E: UNVERIFIED with only ran=false -> valid (above, and even with a host-met req).
+        # Case D: ACCEPT with only ran=false -> refused; Case E: BLOCKED with only ran=false -> valid (even with host-met req).
         t_e_host, b_e_host, e_e_host = self._wrap({
-            **base_unv,
+            **base_blk,
             "requirements": [
                 {"asked": "single commit on branch", "status": "met", "where": "evidence/HOST.md"},
                 {"asked": "passes tests", "status": "not_checked", "where": "blocked"},
             ],
         })
-        self.assertEqual(review.parse_review(t_e_host, begin_marker=b_e_host, end_marker=e_e_host, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
+        self.assertEqual(review.parse_review(t_e_host, begin_marker=b_e_host, end_marker=e_e_host, expected_commit=COMMIT, executable=True)["verdict"], "BLOCKED")
         t_d, b_d, e_d = self._wrap({
-            **base_unv, "verdict": "ACCEPT",
+            **base_blk, "verdict": "ACCEPT",
             "requirements": [{"asked": "passes tests", "status": "met", "where": "a.py:1"}],
         })
         with self.assertRaises(Refused) as ctx_d:
             review.parse_review(t_d, begin_marker=b_d, end_marker=e_d, expected_commit=COMMIT, executable=True)
         self.assertIn("ran=true, exit_code=0", str(ctx_d.exception))
 
-        # Failing ran=true (exit 1) + ran=false, all not_checked, no findings -> valid UNVERIFIED, refused ACCEPT/CHANGES.
+        # Failing ran=true (exit 1) + ran=false, all not_checked, no findings -> valid BLOCKED, refused ACCEPT/CHANGES.
         failing_mixed = [
             {"command": "pytest", "ran": True, "exit_code": 1, "summary": "failed", "why": ""},
             {"command": "net_test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked"},
         ]
-        t_m2, b_m2, e_m2 = self._wrap({**base_unv, "runs": failing_mixed})
-        self.assertEqual(review.parse_review(t_m2, begin_marker=b_m2, end_marker=e_m2, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
+        t_m2, b_m2, e_m2 = self._wrap({**base_blk, "runs": failing_mixed})
+        self.assertEqual(review.parse_review(t_m2, begin_marker=b_m2, end_marker=e_m2, expected_commit=COMMIT, executable=True)["verdict"], "BLOCKED")
         for bad_verdict in ("ACCEPT", "CHANGES"):
-            t_m2b, b_m2b, e_m2b = self._wrap({**base_unv, "verdict": bad_verdict, "runs": failing_mixed})
+            t_m2b, b_m2b, e_m2b = self._wrap({**base_blk, "verdict": bad_verdict, "runs": failing_mixed})
             with self.assertRaises(Refused):
                 review.parse_review(t_m2b, begin_marker=b_m2b, end_marker=e_m2b, expected_commit=COMMIT, executable=True)
 
-        # Host-evidence met + not_checked with mixed runs: exit 0 -> refused UNVERIFIED, valid ACCEPT (with not_checked); exit 1 -> valid UNVERIFIED, refused ACCEPT/CHANGES.
+        # Host-evidence met + not_checked with mixed runs: exit 0 -> refused BLOCKED, valid ACCEPT; exit 1 -> valid BLOCKED.
         host_reqs = [
             {"asked": "single commit on branch", "status": "met", "where": "evidence/HOST.md"},
             {"asked": "passes tests", "status": "not_checked", "where": "blocked"},
         ]
-        t_m1u, b_m1u, e_m1u = self._wrap({**base_unv, "requirements": host_reqs, "runs": mixed_runs})
+        t_m1u, b_m1u, e_m1u = self._wrap({**base_blk, "requirements": host_reqs, "runs": mixed_runs})
         with self.assertRaises(Refused) as ctx_m1u:
             review.parse_review(t_m1u, begin_marker=b_m1u, end_marker=e_m1u, expected_commit=COMMIT, executable=True)
         self.assertIn("ran=true, exit_code=0", str(ctx_m1u.exception))
-        t_m1a, b_m1a, e_m1a = self._wrap({**base_unv, "verdict": "ACCEPT", "requirements": host_reqs, "runs": mixed_runs})
+        t_m1a, b_m1a, e_m1a = self._wrap({**base_blk, "verdict": "ACCEPT", "requirements": host_reqs, "runs": mixed_runs})
         parsed_m1a = review.parse_review(t_m1a, begin_marker=b_m1a, end_marker=e_m1a, expected_commit=COMMIT, executable=True)
         self.assertEqual(parsed_m1a["verdict"], "ACCEPT")
         self.assertEqual([r["status"] for r in parsed_m1a["requirements"]], ["met", "not_checked"])
-        t_m1fu, b_m1fu, e_m1fu = self._wrap({**base_unv, "requirements": host_reqs, "runs": failing_mixed})
-        self.assertEqual(review.parse_review(t_m1fu, begin_marker=b_m1fu, end_marker=e_m1fu, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
+        t_m1fu, b_m1fu, e_m1fu = self._wrap({**base_blk, "requirements": host_reqs, "runs": failing_mixed})
+        self.assertEqual(review.parse_review(t_m1fu, begin_marker=b_m1fu, end_marker=e_m1fu, expected_commit=COMMIT, executable=True)["verdict"], "BLOCKED")
         for v in ("ACCEPT", "CHANGES"):
-            t_m1f, b_m1f, e_m1f = self._wrap({**base_unv, "verdict": v, "requirements": host_reqs, "runs": failing_mixed})
+            t_m1f, b_m1f, e_m1f = self._wrap({**base_blk, "verdict": v, "requirements": host_reqs, "runs": failing_mixed})
             with self.assertRaises(Refused):
                 review.parse_review(t_m1f, begin_marker=b_m1f, end_marker=e_m1f, expected_commit=COMMIT, executable=True)
 
-        # Disclosed-only requirements with mixed runs (exit 0 or exit 1) -> valid UNVERIFIED, refused ACCEPT and CHANGES.
-        disc_reqs = [{"asked": "known limitation", "status": "disclosed", "where": "a.py:1"}]
+        # Disclosed-only requirements: valid BLOCKED with mixed/failing runs; valid ACCEPT with passing run; refused ACCEPT with failing_mixed.
+        disc_reqs = [{"asked": "known conflict", "status": "disclosed", "where": "a.py:1"}]
         for runs_case in (mixed_runs, failing_mixed):
-            t_du, b_du, e_du = self._wrap({**base_unv, "requirements": disc_reqs, "runs": runs_case})
-            self.assertEqual(review.parse_review(t_du, begin_marker=b_du, end_marker=e_du, expected_commit=COMMIT, executable=True)["verdict"], "UNVERIFIED")
-            for bad_verdict in ("ACCEPT", "CHANGES"):
-                t_db, b_db, e_db = self._wrap({**base_unv, "verdict": bad_verdict, "requirements": disc_reqs, "runs": runs_case})
-                with self.assertRaises(Refused):
-                    review.parse_review(t_db, begin_marker=b_db, end_marker=e_db, expected_commit=COMMIT, executable=True)
+            t_du, b_du, e_du = self._wrap({**base_blk, "requirements": disc_reqs, "runs": runs_case})
+            self.assertEqual(review.parse_review(t_du, begin_marker=b_du, end_marker=e_du, expected_commit=COMMIT, executable=True)["verdict"], "BLOCKED")
+        t_da, b_da, e_da = self._wrap({**base_blk, "verdict": "ACCEPT", "requirements": disc_reqs, "runs": mixed_runs})
+        self.assertEqual(review.parse_review(t_da, begin_marker=b_da, end_marker=e_da, expected_commit=COMMIT, executable=True)["verdict"], "ACCEPT")
+        t_df, b_df, e_df = self._wrap({**base_blk, "verdict": "ACCEPT", "requirements": disc_reqs, "runs": failing_mixed})
+        with self.assertRaises(Refused):
+            review.parse_review(t_df, begin_marker=b_df, end_marker=e_df, expected_commit=COMMIT, executable=True)
 
-        # Refused when a major finding stands.
+        # BLOCKED preserves read-only findings, not_met reqs, and unresolved prior findings for operator visibility without launching repairs.
         major = {
             "id": "F1", "severity": "major", "location": "a.py:1",
             "claim": "bug", "evidence": "bad code", "recommendation": "fix", "requirement": None,
         }
-        t_maj, b_maj, e_maj = self._wrap({**base_unv, "findings": [major]})
-        with self.assertRaises(Refused) as ctx_maj:
-            review.parse_review(t_maj, begin_marker=b_maj, end_marker=e_maj, expected_commit=COMMIT, executable=True)
-        self.assertIn("blocker/major", str(ctx_maj.exception))
-
-        # Refused when any requirement is not_met or a prior blocking finding is unresolved.
+        t_maj, b_maj, e_maj = self._wrap({**base_blk, "findings": [major]})
+        self.assertEqual(review.parse_review(t_maj, begin_marker=b_maj, end_marker=e_maj, expected_commit=COMMIT, executable=True)["verdict"], "BLOCKED")
         t_unmet, b_unmet, e_unmet = self._wrap({
-            **base_unv,
+            **base_blk,
             "requirements": [{"asked": "passes tests", "status": "not_met", "where": "a.py:1"}],
         })
-        with self.assertRaises(Refused):
-            review.parse_review(t_unmet, begin_marker=b_unmet, end_marker=e_unmet, expected_commit=COMMIT, executable=True)
-
+        self.assertEqual(review.parse_review(t_unmet, begin_marker=b_unmet, end_marker=e_unmet, expected_commit=COMMIT, executable=True)["verdict"], "BLOCKED")
         prior = [{"id": "F0", "severity": "major", "claim": "old bug"}]
         t_pr, b_pr, e_pr = self._wrap({
-            **base_unv,
+            **base_blk,
             "prior": [{"id": "F0", "resolved": False, "reason": "still broken"}],
         })
-        with self.assertRaises(Refused) as ctx_pr:
-            review.parse_review(t_pr, begin_marker=b_pr, end_marker=e_pr, expected_commit=COMMIT, prior_findings=prior, executable=True)
-        self.assertIn("prior", str(ctx_pr.exception))
+        self.assertEqual(review.parse_review(t_pr, begin_marker=b_pr, end_marker=e_pr, expected_commit=COMMIT, prior_findings=prior, executable=True)["verdict"], "BLOCKED")
+
+    def test_wave1_calibration_blocked_host_promotion_and_repair_scope(self) -> None:
+        # Fix 1: Prompt explicitly establishes zero findings / Round-0 ACCEPT and conflict disclosure.
+        prompt = review.render_review_prompt(commit=COMMIT, nonce="w1a", executable=True, throwaway_repos=True)
+        self.assertIn("zero findings", prompt.lower())
+        self.assertIn("disclosed", prompt)
+        self.assertIn("BLOCKED", prompt)
+        self.assertNotIn("UNVERIFIED", prompt)
+
+        # Fix 1: All-disclosed requirements with passing run is valid ACCEPT (all not_checked still refused).
+        t_disc_ok, b_d, e_d = self._wrap(self._valid_obj(
+            verdict="ACCEPT",
+            requirements=[{"asked": "brief vs existing test conflict", "status": "disclosed", "where": "test.py:10"}],
+            findings=[{"id": "F1", "severity": "minor", "location": "test.py:10", "claim": "conflict", "evidence": "brief vs test", "recommendation": "confirm with user", "requirement": 1}],
+            runs=[{"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+        ))
+        self.assertEqual(review.parse_review(t_disc_ok, begin_marker=b_d, end_marker=e_d, expected_commit=COMMIT, executable=True)["verdict"], "ACCEPT")
+        t_nc_bad, b_nc, e_nc = self._wrap(self._valid_obj(
+            verdict="ACCEPT",
+            requirements=[{"asked": "unchecked", "status": "not_checked", "where": ""}],
+            runs=[{"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+        ))
+        with self.assertRaises(Refused):
+            review.parse_review(t_nc_bad, begin_marker=b_nc, end_marker=e_nc, expected_commit=COMMIT, executable=True)
+
+        # Fix 2: Explicit BLOCKED allows exit 126/127 or ran=false, even with read-only findings; refused on empty/ordinary runs.
+        major_f = {"id": "F1", "severity": "major", "location": "a.py:1", "claim": "bug", "evidence": "read code", "recommendation": "fix", "requirement": None}
+        for blk_runs in (
+            [{"command": "jest", "ran": False, "exit_code": None, "summary": "", "why": "Permission denied"}],
+            [{"command": "jest", "ran": True, "exit_code": 127, "summary": "jest: Permission denied", "why": ""}],
+            [{"command": "jest", "ran": True, "exit_code": 126, "summary": "not executable", "why": ""}],
+        ):
+            t_b, b_m, e_m = self._wrap(self._valid_obj(
+                verdict="BLOCKED",
+                requirements=[{"asked": "tests pass", "status": "not_checked", "where": ""}],
+                findings=[major_f],
+                runs=blk_runs,
+            ))
+            p_b = review.parse_review(t_b, begin_marker=b_m, end_marker=e_m, expected_commit=COMMIT, executable=True)
+            self.assertEqual(p_b["verdict"], "BLOCKED")
+            self.assertFalse(p_b.get("blocked_by_host", False))
+            self.assertEqual(len(p_b["findings"]), 1)
+
+        # Fix 2: Host promotes CHANGES -> BLOCKED when executable=True and 0 ordinary runs executed.
+        for bad_chg_runs in (
+            [],
+            [{"command": "jest", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked"}],
+            [{"command": "jest", "ran": True, "exit_code": None, "summary": "killed", "why": ""}],
+            [{"command": "jest", "ran": True, "exit_code": 127, "summary": "jest: Permission denied", "why": ""}],
+            [{"command": "jest", "ran": True, "exit_code": 126, "summary": "Permission denied", "why": ""}],
+        ):
+            t_p, b_p, e_p = self._wrap(self._valid_obj(
+                verdict="CHANGES",
+                requirements=[{"asked": "req", "status": "not_met", "where": "a.py:1"}],
+                findings=[{**major_f, "requirement": 1}],
+                runs=bad_chg_runs,
+            ))
+            p_prom = review.parse_review(t_p, begin_marker=b_p, end_marker=e_p, expected_commit=COMMIT, executable=True)
+            self.assertEqual(p_prom["verdict"], "BLOCKED")
+            self.assertTrue(p_prom.get("blocked_by_host"))
+            self.assertTrue(p_prom.get("blocked_reason"))
+
+        # Fix 2: Read-only CHANGES (executable=False, runs=[]) is NEVER promoted to BLOCKED.
+        t_ro_chg, b_rc, e_rc = self._wrap(self._valid_obj(
+            verdict="CHANGES",
+            requirements=[{"asked": "req", "status": "not_met", "where": "a.py:1"}],
+            findings=[{**major_f, "requirement": 1}],
+            runs=[],
+        ))
+        p_ro = review.parse_review(t_ro_chg, begin_marker=b_rc, end_marker=e_rc, expected_commit=COMMIT, executable=False)
+        self.assertEqual(p_ro["verdict"], "CHANGES")
+        self.assertFalse(p_ro.get("blocked_by_host", False))
+
+        # Fix 2: Ordinary run (exit 1) alongside a 126/ran=false run keeps CHANGES (NOT promoted).
+        t_ord, b_o, e_o = self._wrap(self._valid_obj(
+            verdict="CHANGES",
+            requirements=[{"asked": "req", "status": "not_met", "where": "a.py:1"}],
+            findings=[{**major_f, "requirement": 1}],
+            runs=[
+                {"command": "./helper.sh", "ran": True, "exit_code": 126, "summary": "not executable", "why": ""},
+                {"command": "pytest", "ran": True, "exit_code": 1, "summary": "1 failed", "why": ""},
+            ],
+        ))
+        p_ord = review.parse_review(t_ord, begin_marker=b_o, end_marker=e_o, expected_commit=COMMIT, executable=True)
+        self.assertEqual(p_ord["verdict"], "CHANGES")
+        self.assertFalse(p_ord.get("blocked_by_host", False))
+
+        # Fix 3: Repair-round review prompt references evidence/repair.patch and freezes scope; repair prompt asks for minimal edits.
+        rep_rev_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="w1r", executable=True, throwaway_repos=True,
+            prior_findings=[{**major_f, "requirement": 1}],
+        )
+        self.assertIn("evidence/repair.patch", rep_rev_prompt)
+        self.assertIn("pre-existing", rep_rev_prompt.lower())
+        self.assertIn("regression", rep_rev_prompt.lower())
+        minor_f = {"id": "F2", "severity": "minor", "location": "test.py:9", "claim": "brief vs existing test conflict", "evidence": "conflict", "recommendation": "confirm", "requirement": None}
+        rep_b_prompt = review.render_repair_prompt("Fix add", round_num=1, prior_commit=COMMIT, review_record={"verdict": "CHANGES", "findings": [major_f, minor_f]})
+        self.assertIn("smallest", rep_b_prompt.lower())
+        self.assertIn('"F1"', rep_b_prompt)
+        self.assertNotIn('"F2"', rep_b_prompt)
 
     def test_overlong_review_strings_truncate_visibly_and_empty_after_mask_refused(self) -> None:
         long_cmd = "python3 -c 'print(1)' && " + ("arg " * 200) + "api_key=SecretTokenValue99"

@@ -1,154 +1,14 @@
-"""Symlink-safe output directory writer (dir_fd + O_NOFOLLOW) and compact Markdown report."""
+"""Compact Markdown report and report finalization."""
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-import secrets
-import stat
 from typing import Any
 
 from .mask import mask_line
-from .models import Refused, format_duration
+from .models import REPAIR_AUTH_STOP_REASONS, format_duration
+from .out_dir import OutDir
 from .usage import ORDER as _USAGE_ORDER
-
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-
-
-def _write_all(fd: int, data: bytes) -> None:
-    mv = memoryview(data)
-    sent = 0
-    while sent < len(mv):
-        sent += os.write(fd, mv[sent:])
-
-
-def _validate_leaf(name: str) -> None:
-    if not name or "/" in name or name in (".", "..") or "\x00" in name:
-        raise Refused(f"invalid output file name: {name!r}")
-
-
-def _check_no_user_symlinks(target: Path) -> None:
-    parts = target.parts
-    cur = Path(parts[0])
-    for idx, part in enumerate(parts[1:], 1):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            raise Refused(f"output path cannot contain '..': {target}")
-        cur = cur / part
-        try:
-            info = os.lstat(cur)
-        except FileNotFoundError:
-            break
-        except OSError as exc:
-            raise Refused(f"cannot inspect output path {cur}: {exc}") from exc
-        if stat.S_ISLNK(info.st_mode):
-            if idx == 1 and info.st_uid == 0 and idx < len(parts) - 1:
-                continue
-            raise Refused(f"refusing symlink component in output path: {part!r}")
-
-
-class OutDir:
-    """Output directory anchored by dir_fd with O_NOFOLLOW exclusive writes."""
-
-    def __init__(self, path: Path, *, anchor: Path | None = None) -> None:
-        self.path = path
-        self.fd: int | None = None
-        self._open_anchored(anchor)
-
-    def _open_anchored(self, anchor: Path | None) -> None:
-        if anchor is not None:
-            anchor_real = Path(os.path.realpath(anchor))
-            try:
-                rel = self.path.relative_to(anchor)
-            except ValueError:
-                rel = self.path.relative_to(anchor_real)
-            if any(p == ".." for p in rel.parts):
-                raise Refused(f"output path escapes anchor: {self.path}")
-            try:
-                cur_fd = os.open(anchor_real, _DIR_FLAGS)
-            except OSError as exc:
-                raise Refused(f"cannot open output anchor {anchor}: {exc}") from exc
-            tail = [p for p in rel.parts if p not in ("", ".")]
-        else:
-            target = self.path if self.path.is_absolute() else (Path.cwd() / self.path)
-            _check_no_user_symlinks(target)
-            tail_rev: list[str] = []
-            base = target
-            while not os.path.lexists(base):
-                if base.parent == base:
-                    raise Refused(f"output path has no existing ancestor: {target}")
-                tail_rev.append(base.name)
-                base = base.parent
-            tail = list(reversed(tail_rev))
-            try:
-                cur_fd = os.open(os.path.realpath(base), _DIR_FLAGS)
-            except OSError as exc:
-                raise Refused(f"cannot open output directory {base}: {exc}") from exc
-
-        try:
-            for part in tail:
-                if part == "..":
-                    raise Refused(f"output path cannot contain '..': {self.path}")
-                created = False
-                try:
-                    info = os.lstat(part, dir_fd=cur_fd)
-                    if stat.S_ISLNK(info.st_mode):
-                        raise Refused(f"refusing symlink component in output path: {part!r}")
-                    nxt = os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
-                except FileNotFoundError:
-                    os.mkdir(part, 0o700, dir_fd=cur_fd)
-                    nxt = os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
-                    created = True
-                os.close(cur_fd)
-                cur_fd = nxt
-                if created:
-                    os.fchmod(cur_fd, 0o700)
-            info = os.fstat(cur_fd)
-            if info.st_uid != os.getuid():
-                raise Refused(f"output directory is not owned by current user: {self.path}")
-            if anchor is None:
-                try:
-                    os.lstat("report.json", dir_fd=cur_fd)
-                    raise Refused(f"output directory already contains report.json: {self.path}")
-                except FileNotFoundError:
-                    pass
-            self.fd = cur_fd
-        except BaseException:
-            os.close(cur_fd)
-            raise
-
-    def write_bytes(self, name: str, data: bytes) -> None:
-        _validate_leaf(name)
-        if self.fd is None:
-            raise Refused("output directory handle is closed")
-        tmp_name = f".{name}.{secrets.token_hex(4)}.tmp"
-        fd = os.open(tmp_name, _CREATE_FLAGS, 0o600, dir_fd=self.fd)
-        try:
-            _write_all(fd, data)
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        try:
-            info = os.lstat(name, dir_fd=self.fd)
-            if stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
-                os.unlink(tmp_name, dir_fd=self.fd)
-                raise Refused(f"refusing to overwrite symlink or directory in output dir: {name!r}")
-        except FileNotFoundError:
-            pass
-        os.replace(tmp_name, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
-
-    def write_text(self, name: str, text: str) -> None:
-        self.write_bytes(name, text.encode("utf-8"))
-
-    def close(self) -> None:
-        if self.fd is not None:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-            self.fd = None
 
 
 def _accepting_caveats(report: dict[str, Any]) -> tuple[int, int, list[dict[str, Any]]]:
@@ -169,16 +29,22 @@ def _accepting_caveats(report: dict[str, Any]) -> tuple[int, int, list[dict[str,
     return nc, disc, items
 
 
-def _unrun_entries(runs: Any) -> list[tuple[str, str]]:
+def _blocked_run_entries(runs: Any) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
     seen_why: set[str] = set()
     for run in runs if isinstance(runs, list) else []:
-        if isinstance(run, dict) and not run.get("ran"):
-            why = mask_line(str(run.get("why") or ""), max_len=2000)
-            if why and why not in seen_why:
-                seen_why.add(why)
-                cmd = mask_line(str(run.get("command") or ""), max_len=120)
-                entries.append((cmd, why))
+        if not isinstance(run, dict):
+            continue
+        if not run.get("ran"):
+            detail = mask_line(str(run.get("why") or ""), max_len=2000)
+        elif run.get("exit_code") in (None, 126, 127):
+            detail = mask_line(str(run.get("summary") or run.get("why") or f"exited {run.get('exit_code')}"), max_len=2000)
+        else:
+            continue
+        if detail and detail not in seen_why:
+            seen_why.add(detail)
+            cmd = mask_line(str(run.get("command") or ""), max_len=120)
+            entries.append((cmd, detail))
     return entries
 
 
@@ -230,8 +96,13 @@ def final_review_summary(
             "resolved_prior": resolved_prior,
             "unmet_requirements": unmet_requirements,
         }
-        if rev.get("verdict") == "UNVERIFIED":
-            summary["unrun_reasons"] = [why for _, why in _unrun_entries(rev.get("runs"))]
+        blocked_reasons = [why for _, why in _blocked_run_entries(rev.get("runs"))]
+        if rev.get("verdict") in ("BLOCKED", "UNVERIFIED") or blocked_reasons:
+            summary["unrun_reasons"] = blocked_reasons
+        if rev.get("verdict") in ("BLOCKED", "UNVERIFIED") and rev.get("blocked_by_host"):
+            summary["blocked_by_host"] = True
+            if rev.get("blocked_reason"):
+                summary["blocked_reason"] = mask_line(str(rev["blocked_reason"]), max_len=300)
         return summary
     return None
 
@@ -277,14 +148,18 @@ def _format_usage_line(role: str, summary: Any) -> str | None:
 def render_report_md(report: dict[str, Any]) -> str:
     nc, disc, caveat_items = _accepting_caveats(report)
     caveats = ([f"{nc} not_checked"] if nc else []) + ([f"{disc} disclosed"] if disc else [])
+    summary_commit = report.get("unaccepted_commit") or report.get("final_commit")
     summary = final_review_summary(
-        report.get("rounds") or [], accepted=bool(report.get("accepted")), final_commit=report.get("final_commit")
+        report.get("rounds") or [], accepted=bool(report.get("accepted")), final_commit=summary_commit
     )
     rev_info = report["reviewer"]
     if report["accepted"]:
         outcome = f"ACCEPTED ({', '.join(caveats)})" if caveats else "ACCEPTED"
-    elif summary and summary.get("verdict") == "UNVERIFIED" and report.get("stop_reason") == "review_unverified":
-        outcome = "NOT ACCEPTED (unverified: commands the review needed could not run)"
+    elif summary and summary.get("verdict") in ("BLOCKED", "UNVERIFIED") and report.get("stop_reason") in ("review_blocked", "review_unverified"):
+        promo = "; promoted from CHANGES by host" if summary.get("blocked_by_host") else ""
+        outcome = f"NOT ACCEPTED (blocked: verification environment could not execute{promo})"
+    elif report.get("stop_reason") in REPAIR_AUTH_STOP_REASONS:
+        outcome = f"NOT ACCEPTED ({report['stop_reason']})"
     else:
         rem = []
         if summary:
@@ -311,23 +186,60 @@ def render_report_md(report: dict[str, Any]) -> str:
         model_disp = f"`{rev_info['model']}` ({id_status})"
     else:
         model_disp = f"`{rev_info['model']}`"
+    b_info = report["builder"]
+    b_effort = b_info.get("effort")
+    b_eff_part = f", effort=`{b_effort}`" if b_effort else ""
+    b_ls = f", local_sockets={'on' if b_info['local_sockets_enabled'] else 'off'}" if "local_sockets_enabled" in b_info else ""
+    r_ls = f", local_sockets={'on' if rev_info['local_sockets_enabled'] else 'off'}" if "local_sockets_enabled" in rev_info else ""
     lines.extend([
         f"- Stop reason: `{report['stop_reason']}` (rounds={report['rounds_completed']}, repairs={report['repair_rounds']})",
-        f"- Builder: `{report['builder']['agent']}:{report['builder']['model']}` ({report['builder']['family']})",
-        f"- Reviewer: provider=`{provider}`, model={model_disp}, effort=`{effort}`, resolution=`{res_how}` "
+        f"- Builder: `{b_info['agent']}:{b_info['model']}`{b_eff_part}{b_ls} ({b_info['family']})",
+        f"- Reviewer: provider=`{provider}`, model={model_disp}, effort=`{effort}`, resolution=`{res_how}`{r_ls} "
         f"({rev_info['family']}, {rev_info['mode']})",
     ])
+    for role_label, info in (("builder", b_info), ("reviewer", rev_info)):
+        if info.get("local_sockets_note"):
+            lines.append(f"- Sandbox note ({role_label}): {info['local_sockets_note']}")
     if rev_info.get("override_hint"):
         hint_line = f"- Reviewer override: {rev_info['override_hint']}"
         hint_logs = [p for p in (rev_info.get("override_hint_logs") or []) if isinstance(p, str) and p]
         if hint_logs:
             hint_line += " (logs: " + ", ".join(_md_code(p) for p in hint_logs) + ")"
         lines.append(hint_line)
+    preserve_note = ""
+    if report.get("preserved_initial_commit"):
+        unacc = report.get("unaccepted_commit")
+        preserve_note = f" (original commit preserved; unaccepted repair `{unacc[:12]}` not kept on HEAD)" if isinstance(unacc, str) and unacc else " (original commit preserved)"
     lines.extend([
-        f"- Commits: base=`{report['base_head'][:12]}` final=`{report['final_commit'][:12]}`",
-        f"- Elapsed: {format_duration(report['total_elapsed_seconds'])} "
-        f"(builder={format_duration(report['total_builder_seconds'])}, "
-        f"review={format_duration(report['total_review_seconds'])})",
+        f"- Commits: base=`{report['base_head'][:12]}` final=`{report['final_commit'][:12]}`{preserve_note}",
+        *([f"- Observed final HEAD: `{str(report['observed_final_head'])[:12]}` (moved after review)"] if report.get("observed_final_head") else []),
+        *(["- Initial commit: supplied (round 0 not built by sortie-kit; author unknown to the kit)"] if report.get("initial_commit_source") == "supplied" else []),
+        *([f"- Preserve warning: `{report['preserve_error']}`"] if report.get("preserve_error") else []),
+        *([f"- Preserve note: {report['preserve_skipped_reason']}"] if report.get("preserve_skipped_reason") else []),
+        *([f"- Restore protected check: refused (`{report['restore_protected_check'].get('stop_reason')}`)"] if isinstance(report.get("restore_protected_check"), dict) and not report["restore_protected_check"].get("ok") else []),
+        *([f"- Leftover untracked paths after restore ({len(report['leftover_untracked_paths'])}): {', '.join(_md_code(str(p)) for p in report['leftover_untracked_paths'][:8])}"] if report.get("leftover_untracked_paths") else []),
+        *(
+            [f"- Repair scope: `{report['repair_scope'].get('path', '')}` (sha256=`{str(report['repair_scope'].get('scope_sha256') or '')[:12]}`, protected_behaviors={len(report['repair_scope'].get('protected_behaviors') or [])}, protected_paths={len(report['repair_scope'].get('protected_paths') or [])})"]
+            + (["- Protected paths: " + ", ".join(f"{_md_code(mask_line(str(item.get('path') or ''), max_len=160))} ({mask_line(str(item.get('status') or ''), max_len=40)})" for item in (report["repair_scope"].get("protected_path_statuses") or []) if isinstance(item, dict))] if report["repair_scope"].get("protected_path_statuses") else [])
+            + (
+                [
+                    f"- Compatibility check: probe={_md_code(mask_line(str(report['repair_scope']['compatibility'].get('probe_path') or ''), max_len=160))} "
+                    f"(probe=`{str(report['repair_scope']['compatibility'].get('probe_sha256') or '')[:12]}`, "
+                    f"expected_stdout=`{str(report['repair_scope']['compatibility'].get('expected_stdout_sha256') or '')[:12]}`, "
+                    f"runtime=`{str(report['repair_scope']['compatibility'].get('runtime_sha256') or '')[:12]}`)"
+                ]
+                if isinstance(report["repair_scope"].get("compatibility"), dict) else []
+            )
+            if isinstance(report.get("repair_scope"), dict) else []
+        ),
+        *(
+            [
+                f"- Compatibility preflight: `{mask_line(str(report['compatibility_preflight'].get('status') or ''), max_len=40)}` "
+                f"(`{mask_line(str(report['compatibility_preflight'].get('reason') or ''), max_len=120)}`)"
+            ]
+            if isinstance(report.get("compatibility_preflight"), dict) else []
+        ),
+        f"- Elapsed: {format_duration(report['total_elapsed_seconds'])} (builder={format_duration(report['total_builder_seconds'])}, review={format_duration(report['total_review_seconds'])})",
     ])
     for role, key in (("builder", "builder_usage_summary"), ("reviewer", "reviewer_usage_summary")):
         usage_line = _format_usage_line(role, report.get(key))
@@ -361,6 +273,8 @@ def render_report_md(report: dict[str, Any]) -> str:
             resolved_ids = ", ".join(f"`{fid}`" for fid in summary["resolved_prior"])
             lines.append(f"- Resolved prior findings in final round: {resolved_ids}")
         lines.append("")
+    if report.get("repair_scope_error"):
+        lines.extend([f"> Repair scope error: `{report['repair_scope_error']}`", ""])
     if report.get("host_error"):
         lines.extend([f"> Host error: `{report['host_error']}`", ""])
     if report.get("same_family_review"):
@@ -370,20 +284,50 @@ def render_report_md(report: dict[str, Any]) -> str:
         commit = (rnd.get("commit") or "")[:12]
         rev = rnd.get("review") or {}
         verdict = rev.get("verdict") or rev.get("error") or "no review"
-        lines.append(f"## Round {rnum} (`{commit}`): {verdict}")
-        b_obs = round_observed_models(rnd.get("builder_usage"))
-        b_obs_part = f" observed_model=`{', '.join(b_obs)}`" if b_obs else ""
-        lines.append(
-            f"- Builder: exit={rnd['builder_exit']} timed_out={rnd['builder_timed_out']} "
-            f"elapsed={format_duration(rnd['builder_seconds'])} dirty_paths={len(rnd.get('dirty_paths') or [])}{b_obs_part}"
-        )
+        failed_chks = [c for c in (rnd.get("protected_path_checks") or []) if isinstance(c, dict) and not c.get("ok")]
+        acc_refused = rnd.get("accept_refused_reason")
+        refused_tag = " (controller refused)" if (verdict == "ACCEPT" and (failed_chks or acc_refused)) else ""
+        lines.append(f"## Round {rnum} (`{commit}`): {verdict}{refused_tag}")
+        if rnd.get("supplied"):
+            lines.append("- Builder: not run (first commit supplied; author unknown to sortie-kit)")
+        else:
+            b_obs = round_observed_models(rnd.get("builder_usage"))
+            b_obs_part = f" observed_model=`{', '.join(b_obs)}`" if b_obs else ""
+            lines.append(
+                f"- Builder: exit={rnd['builder_exit']} timed_out={rnd['builder_timed_out']} "
+                f"elapsed={format_duration(rnd['builder_seconds'])} dirty_paths={len(rnd.get('dirty_paths') or [])}{b_obs_part}"
+            )
         if rnd.get("builder_error"):
             lines.append(f"- Builder error: `{rnd['builder_error']}`")
         if rnd.get("builder_error_tail"):
             lines.append(f"- Builder tail: `{rnd['builder_error_tail'][-1]}`")
+        if rnd.get("boundary_violations"):
+            bvs = ", ".join(f"{st} {_md_code(mask_line(str(p), max_len=200))}" for st, p in rnd["boundary_violations"][:8])
+            lines.append(f"- Boundary violations ({len(rnd['boundary_violations'])}): {bvs}")
+        for chk in failed_chks:
+            details = ", ".join(
+                f"{f.get('status')} {_md_code(mask_line(str(f.get('path') or ''), max_len=160))} ({mask_line(str(f.get('reason') or ''), max_len=120)})"
+                for f in (chk.get("findings") or [])[:4] if isinstance(f, dict)
+            )
+            lines.append(f"- Controller check (`{chk.get('checkpoint')}`): refused (`{chk.get('stop_reason')}`){(': ' + details) if details else ''}")
+        if acc_refused and not any(c.get("stop_reason") == acc_refused for c in failed_chks):
+            lines.append(f"- Controller refusal: `{mask_line(str(acc_refused), max_len=120)}`")
+        cc = rnd.get("compatibility_check")
+        if isinstance(cc, dict):
+            obs_s = str(cc.get("observed_stdout_sha256") or "")[:12] or "none"
+            exp_s = str(cc.get("expected_stdout_sha256") or "")[:12] or "none"
+            lines.append(
+                f"- Compatibility check: `{mask_line(str(cc.get('status') or ''), max_len=40)}` "
+                f"(reason=`{mask_line(str(cc.get('reason') or ''), max_len=120)}`, "
+                f"observed_stdout=`{obs_s}`, expected_stdout=`{exp_s}`, "
+                f"exit={cc.get('exit_code')}, elapsed={format_duration(float(cc.get('elapsed_seconds') or 0.0))})"
+            )
+        ra = rnd.get("repair_authorization")
+        if isinstance(ra, dict) and not ra.get("authorized"):
+            lines.append(f"- Repair authorization: stopped (`{ra.get('stop_reason')}`)")
         if rev:
             runs = rev.get("runs") if isinstance(rev.get("runs"), list) else []
-            not_run_n = sum(1 for r in runs if isinstance(r, dict) and not r.get("ran"))
+            not_run_n = sum(1 for r in runs if isinstance(r, dict) and ((not r.get("ran")) or r.get("exit_code") in (None, 126, 127)))
             runs_part = f"runs={len(runs)} ({not_run_n} not run)" if not_run_n else f"runs={len(runs)}"
             r_obs = round_observed_models(rev.get("usage"))
             obs_part = f" observed_model=`{', '.join(r_obs)}`" if r_obs else ""
@@ -392,7 +336,7 @@ def render_report_md(report: dict[str, Any]) -> str:
                 f"elapsed={format_duration(rev.get('elapsed_seconds') or 0.0)} "
                 f"{runs_part}{obs_part}"
             )
-            for cmd, why in _unrun_entries(runs):
+            for cmd, why in _blocked_run_entries(runs):
                 lines.append(f"- Not run: {_md_code(cmd) if cmd else '(command omitted)'}: {why}")
             if rev.get("error"):
                 lines.append(f"- Review error: `{rev['error']}`")

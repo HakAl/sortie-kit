@@ -10,6 +10,8 @@ import shutil
 from typing import Any, Callable
 
 from .models import Refused, Seat
+from .sandbox_probe import validate_sandbox_local_sockets
+from .seat_env import validate_profile_env, validate_seat_env
 from .usage import NAMED as OUTPUT_FORMS
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -25,6 +27,7 @@ ALLOWED_FIELDS = {
     "headless_network_argv", "headless_output", "models", "default_model",
     "unlisted_family", "review_argv", "review_model", "review_model_resolution",
     "review_output", "review_run_argv", "review_run_output", "effort_in_model_name",
+    "sandbox_local_sockets", "env",
 }
 
 
@@ -166,6 +169,9 @@ def validate_profile(value: Any, expected_name: str | None = None) -> dict[str, 
     eimn = value.get("effort_in_model_name", False)
     if type(eimn) is not bool:
         raise Refused("effort_in_model_name must be a boolean")
+    local_sockets = validate_sandbox_local_sockets(value.get("sandbox_local_sockets"))
+    fams = set(models.values()) | ({unlisted} if unlisted else set()) | ({review_resolution["family"]} if review_resolution and review_resolution.get("family") else set())
+    prof_env = validate_profile_env(value.get("env"), executable=exe, allowed_families=fams)
     return {
         "name": name,
         "executable": exe,
@@ -182,6 +188,8 @@ def validate_profile(value: Any, expected_name: str | None = None) -> dict[str, 
         "review_run_argv": review_run_argv,
         "review_run_output": _check_output_form(value.get("review_run_output"), "review_run_output"),
         "effort_in_model_name": eimn,
+        "sandbox_local_sockets": local_sockets,
+        "env": prof_env,
     }
 
 
@@ -273,7 +281,9 @@ def resolve_builder(
     aliases = tuple(res_cfg.get("aliases") or ())
     res_fam = res_cfg.get("family") if res_cfg.get("method") == "alias" and chosen_model in aliases else None
     family = _resolve_family(profile, chosen_model, family_override, resolution_family=res_fam)
-    return Seat(
+    local_cfg = profile.get("sandbox_local_sockets")
+    default_local_on = bool(local_cfg and local_cfg["kind"] == "claude-settings" and not network)
+    seat = Seat(
         role="builder",
         agent=agent,
         model=chosen_model,
@@ -285,7 +295,13 @@ def resolve_builder(
         model_is_alias=chosen_model in aliases,
         known_aliases=aliases,
         effort_in_model_name=profile["effort_in_model_name"],
+        sandbox_local_sockets=local_cfg,
+        local_sockets_enabled=default_local_on,
+        network_enabled=bool(network),
+        env=profile["env"],
     )
+    validate_seat_env(seat)
+    return seat
 
 
 def resolve_reviewer(
@@ -374,7 +390,9 @@ def _seat_for_reviewer_profile(
     else:
         model, method, res_family = profile["review_model"], "pin", None
     family = _resolve_family(profile, model, family_override, resolution_family=res_family)
-    return Seat(
+    local_cfg = profile.get("sandbox_local_sockets") if executable_review else None
+    default_local_on = bool(local_cfg and local_cfg["kind"] == "claude-settings")
+    seat = Seat(
         role="reviewer",
         agent=profile["name"],
         model=model,
@@ -387,10 +405,15 @@ def _seat_for_reviewer_profile(
         model_is_alias=(method == "alias") or (model in aliases),
         known_aliases=aliases,
         effort_in_model_name=profile["effort_in_model_name"],
+        sandbox_local_sockets=local_cfg,
+        local_sockets_enabled=default_local_on,
+        env=profile["env"],
     )
+    validate_seat_env(seat)
+    return seat
 
 
 def render_argv(seat: Seat, *, prompt: str, cwd: Path) -> list[str]:
-    """Expand whole-argument placeholders into a concrete argv list."""
+    """Expand whole-argument placeholders and runtime local-socket settings into a concrete argv list."""
     mapping = {"{prompt}": prompt, "{model}": seat.model, "{cwd}": str(cwd)}
-    return [seat.executable] + [mapping.get(item, item) for item in seat.argv_template]
+    return [seat.executable] + [mapping.get(item, item) for item in seat.effective_template(cwd=cwd)]

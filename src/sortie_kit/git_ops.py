@@ -17,9 +17,11 @@ SAFE_GIT_PAIRS: tuple[tuple[str, str], ...] = (
     ("core.fsmonitor", "false"),
     ("core.hooksPath", "/dev/null"),
     ("diff.external", ""),
+    ("diff.relative", "false"),
     ("core.autocrlf", "false"),
     ("log.showSignature", "false"),
     ("advice.graftFileDeprecated", "false"),
+    ("submodule.recurse", "false"),
 )
 
 
@@ -48,6 +50,10 @@ def git_run(
         raise Refused(f"git {args[0]} failed: {res.error}")
     if res.timed_out:
         raise Refused(f"git {args[0]} timed out")
+    if not res.cleanup_confirmed:
+        raise Refused(f"git {args[0]} process cleanup not confirmed")
+    if not res.pipe_drained:
+        raise Refused(f"git {args[0]} output pipe not drained")
     if res.exit_code != 0:
         err = res.stderr.decode("utf-8", "replace").strip()[:200]
         raise Refused(f"git {args[0]} exited {res.exit_code}: {err}")
@@ -56,16 +62,18 @@ def git_run(
     return res.stdout, res.stdout_truncated
 
 
-def _filter_disable_pairs(repo: Path) -> tuple[tuple[str, str], ...]:
+def _filter_disable_pairs(repo: Path, *, timeout: float = 10.0) -> tuple[tuple[str, str], ...]:
     """Scan filter.<name>.* keys with -z and neutralize via GIT_CONFIG_KEY/VALUE (safe for '=' in names)."""
+    if timeout <= 0:
+        raise Refused("failed to inspect repository git filter configuration")
     res = run_command(
         ["git", "-C", str(repo), "config", "--includes", "-z", "--name-only", "--get-regexp", r"^filter\."],
         cwd=repo,
-        timeout_seconds=10.0,
+        timeout_seconds=min(10.0, timeout),
         env=git_env(),
         max_stdout_bytes=256 * 1024,
     )
-    if res.error or res.timed_out:
+    if res.error or res.timed_out or not res.cleanup_confirmed or not res.pipe_drained:
         raise Refused("failed to inspect repository git filter configuration")
     if res.exit_code not in (0, 1):
         raise Refused(f"git config filter scan exited {res.exit_code}")
@@ -98,9 +106,161 @@ def git_head(repo: Path, *, timeout: float = 30.0) -> str:
     return sha
 
 
+def git_branch_name(repo: Path, *, timeout: float = 10.0) -> str:
+    """Return the current branch name, or empty string when HEAD is detached."""
+    raw, _ = git_run(repo, ["branch", "--show-current"], timeout=timeout)
+    try:
+        return raw.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError as exc:
+        raise Refused("current branch name is not valid UTF-8") from exc
+
+
+def git_toplevel(repo: Path, *, timeout: float = 10.0) -> Path:
+    """Return the canonical Git working-tree root directory for repo."""
+    raw, _ = git_run(repo, ["rev-parse", "--show-toplevel"], timeout=timeout)
+    text = raw.removesuffix(b"\n").decode("utf-8", "surrogateescape")
+    if not text:
+        raise Refused("could not determine git repository root")
+    return Path(text)
+
+
+def _is_clean_committed_obstruction(
+    repo: Path, rel: str, *, deadline: float, extra_pairs: tuple[tuple[str, str], ...],
+) -> bool:
+    """Return True iff rel is literally tracked at HEAD with zero uncommitted, untracked, or ignored entries under it."""
+    rem1 = deadline - time.monotonic()
+    if rem1 <= 0:
+        raise Refused("restore commit timed out")
+    raw_tree, _ = git_run(
+        repo, ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", rel],
+        extra_pairs=extra_pairs, timeout=min(10.0, rem1),
+    )
+    if not raw_tree:
+        return False
+    tree_paths = [p.decode("utf-8", "surrogateescape") for p in raw_tree.split(b"\x00") if p]
+    if not tree_paths or not any(tp == rel or tp.startswith(rel + "/") for tp in tree_paths):
+        return False
+    rem2 = deadline - time.monotonic()
+    if rem2 <= 0:
+        raise Refused("restore commit timed out")
+    raw_st, _ = git_run(
+        repo,
+        ["--literal-pathspecs", "status", "--porcelain=v1", "-uall", "--ignored", "--ignore-submodules=dirty", "-z", "--", rel],
+        extra_pairs=extra_pairs, timeout=min(10.0, rem2),
+    )
+    return raw_st == b""
+
+
+def _check_restore_collisions(
+    repo: Path, target_commit: str, *, deadline: float, extra_pairs: tuple[tuple[str, str], ...],
+) -> None:
+    """Refuse if any path restored from target_commit collides with an untracked/ignored file on disk."""
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise Refused("restore commit timed out")
+    root = git_toplevel(repo, timeout=min(10.0, rem))
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise Refused("restore commit timed out")
+    raw, _ = git_run(repo, ["diff", "--no-renames", "--diff-filter=A", "--name-only", "-z", "HEAD", target_commit], timeout=rem)
+    if not raw:
+        return
+    clean_cache: set[str] = set()
+    for item in raw.split(b"\x00"):
+        if not item:
+            continue
+        if deadline - time.monotonic() <= 0:
+            raise Refused("restore commit timed out")
+        rel = item.decode("utf-8", "surrogateescape")
+        parts = rel.split("/")
+        cur = root
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            if os.path.lexists(cur):
+                if idx == len(parts) - 1 or not os.path.isdir(cur) or os.path.islink(cur):
+                    sub_rel = "/".join(parts[: idx + 1])
+                    if sub_rel in clean_cache:
+                        continue
+                    if _is_clean_committed_obstruction(repo, sub_rel, deadline=deadline, extra_pairs=extra_pairs):
+                        clean_cache.add(sub_rel)
+                        continue
+                    raise Refused("refusing to restore commit: untracked or ignored path collides with restored tree")
+
+
+def git_restore_commit(
+    repo: Path, commit: str, *, expected_branch: str, expected_head: str | None = None, timeout: float = 30.0,
+) -> str:
+    """Safely restore HEAD and tracked files to commit without touching untracked files or submodules."""
+    if not COMMIT_RE.fullmatch(commit):
+        raise Refused("restore requires a full 40-char commit SHA")
+    if float(timeout) <= 0:
+        raise Refused("restore commit timed out")
+    deadline = time.monotonic() + float(timeout)
+
+    def _rem() -> float:
+        r = deadline - time.monotonic()
+        if r <= 0:
+            raise Refused("restore commit timed out")
+        return r
+
+    cur_branch = git_branch_name(repo, timeout=min(10.0, _rem()))
+    if cur_branch != expected_branch:
+        was = expected_branch or "detached HEAD"
+        now = cur_branch or "detached HEAD"
+        raise Refused(f"refusing to restore commit: branch changed from {was!r} to {now!r}")
+    if expected_head is not None:
+        cur_head = git_head(repo, timeout=min(10.0, _rem()))
+        if cur_head != expected_head:
+            raise Refused(f"refusing to restore commit: HEAD moved from {expected_head[:12]} to {cur_head[:12]}")
+    status_lines = git_status_porcelain(repo, timeout=min(10.0, _rem()))
+    if any(not line.startswith("?? ") for line in status_lines):
+        raise Refused("refusing to restore commit: working tree or index has uncommitted tracked or staged changes")
+    extra = _filter_disable_pairs(repo, timeout=min(10.0, _rem()))
+    _check_restore_collisions(repo, commit, deadline=deadline, extra_pairs=extra)
+    git_run(repo, ["reset", "--hard", commit], extra_pairs=extra, timeout=_rem())
+    head_after = git_head(repo, timeout=min(10.0, _rem()))
+    if head_after != commit:
+        raise Refused(f"restore did not land on expected commit {commit[:12]} (HEAD is {head_after[:12]})")
+    return head_after
+
+
+def git_resolve_commit(repo: Path, ref: str, *, timeout: float = 30.0) -> str:
+    """Resolve a user-supplied Git ref to a canonical 40-char commit SHA."""
+    if not isinstance(ref, str) or not ref or ref.startswith("-") or any(c.isspace() or ord(c) < 32 for c in ref):
+        raise Refused(f"invalid commit reference for --review-existing: {ref!r}")
+    try:
+        raw, _ = git_run(repo, ["rev-parse", "--verify", f"{ref}^{{commit}}"], timeout=timeout)
+    except Refused as exc:
+        raise Refused(f"could not resolve --review-existing base {ref!r}: {exc}") from exc
+    sha = raw.decode("ascii", "replace").strip()
+    if not COMMIT_RE.fullmatch(sha):
+        raise Refused(f"could not resolve --review-existing base {ref!r} to a 40-char SHA")
+    return sha
+
+
+def git_is_ancestor(repo: Path, ancestor: str, descendant: str, *, timeout: float = 30.0) -> bool:
+    """Return True if ancestor is an ancestor commit of descendant."""
+    if not COMMIT_RE.fullmatch(ancestor) or not COMMIT_RE.fullmatch(descendant):
+        raise Refused("ancestry check requires full 40-char commit SHAs")
+    res = run_command(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=repo, timeout_seconds=timeout, env=git_env(), max_stdout_bytes=64 * 1024, max_stderr_bytes=64 * 1024,
+    )
+    if res.error:
+        raise Refused(f"git merge-base failed: {res.error}")
+    if res.timed_out:
+        raise Refused("git merge-base timed out")
+    if res.exit_code == 0:
+        return True
+    if res.exit_code == 1:
+        return False
+    err = res.stderr.decode("utf-8", "replace").strip()[:200]
+    raise Refused(f"git merge-base exited {res.exit_code}: {err}")
+
+
 def git_common_dir(repo: Path) -> Path:
     raw, _ = git_run(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-    text = raw.decode("utf-8", "replace").strip()
+    text = raw.removesuffix(b"\n").decode("utf-8", "surrogateescape")
     if not text:
         raise Refused("could not determine git common directory")
     return Path(text)
@@ -135,11 +295,11 @@ def _parse_porcelain_z(raw: bytes) -> list[str]:
     return out
 
 
-def git_status_porcelain(repo: Path) -> list[str]:
-    extra = _filter_disable_pairs(repo)
+def git_status_porcelain(repo: Path, *, timeout: float = 30.0) -> list[str]:
+    extra = _filter_disable_pairs(repo, timeout=min(10.0, timeout))
     raw, _ = git_run(
         repo, ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=dirty"],
-        extra_pairs=extra, max_bytes=4 * 1024 * 1024, allow_truncated=False,
+        extra_pairs=extra, timeout=timeout, max_bytes=4 * 1024 * 1024, allow_truncated=False,
     )
     return _parse_porcelain_z(raw)
 
@@ -172,6 +332,62 @@ def git_diff_numstat(repo: Path, base: str, candidate: str) -> dict[str, int]:
     return {"files_touched": files, "lines_added": added, "lines_deleted": deleted}
 
 
+def git_diff_name_status(repo: Path, base: str, candidate: str, *, timeout: float = 30.0) -> list[tuple[str, str]]:
+    """Return [(status, path), ...] for base..candidate with rename detection disabled."""
+    if not COMMIT_RE.fullmatch(base) or not COMMIT_RE.fullmatch(candidate):
+        raise Refused("diff name-status requires full 40-char commit SHAs")
+    raw, _ = git_run(
+        repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z", base, candidate],
+        timeout=timeout, max_bytes=4 * 1024 * 1024, allow_truncated=False,
+    )
+    if not raw:
+        return []
+    if not raw.endswith(b"\x00"):
+        raise Refused("malformed git diff --name-status -z output")
+    parts = raw.removesuffix(b"\x00").split(b"\x00")
+    if len(parts) % 2 != 0:
+        raise Refused("malformed git diff --name-status -z output")
+    return [
+        (parts[i].decode("ascii", "replace"), parts[i + 1].decode("utf-8", "surrogateescape"))
+        for i in range(0, len(parts), 2)
+    ]
+
+
+def git_ls_files_index(
+    repo: Path, *, timeout: float = 15.0, max_bytes: int = 8 * 1024 * 1024,
+) -> list[tuple[str, str, str, int, str]]:
+    """Return [(tag, mode, oid, stage, path), ...] from bounded git ls-files --stage -v -z."""
+    raw, _ = git_run(
+        repo, ["ls-files", "--stage", "-v", "-z"],
+        timeout=timeout, max_bytes=max_bytes, allow_truncated=False,
+    )
+    if not raw:
+        return []
+    if not raw.endswith(b"\x00"):
+        raise Refused("malformed git ls-files --stage -v -z output")
+    out: list[tuple[str, str, str, int, str]] = []
+    for entry in raw.removesuffix(b"\x00").split(b"\x00"):
+        if not entry:
+            continue
+        meta, sep, path_b = entry.partition(b"\t")
+        fields = meta.decode("ascii", "replace").split() if sep else []
+        if len(fields) != 4 or len(fields[0]) != 1 or not COMMIT_RE.fullmatch(fields[2]) or fields[3] not in ("0", "1", "2", "3"):
+            raise Refused("malformed git ls-files --stage -v -z entry")
+        out.append((fields[0], fields[1], fields[2], int(fields[3]), path_b.decode("utf-8", "surrogateescape")))
+    return out
+
+
+def git_read_blob(repo: Path, oid: str, *, timeout: float = 15.0, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+    """Read exact raw bytes of a committed Git blob object within max_bytes."""
+    if not COMMIT_RE.fullmatch(oid):
+        raise Refused("git_read_blob requires a full 40-char object SHA")
+    raw, _ = git_run(
+        repo, ["cat-file", "blob", oid],
+        timeout=timeout, max_bytes=max_bytes, allow_truncated=False,
+    )
+    return raw
+
+
 def git_branch_and_commits(
     repo: Path, base: str, candidate: str, *, timeout: float = 5.0,
 ) -> tuple[str | None, list[tuple[str, str]] | None]:
@@ -180,8 +396,7 @@ def git_branch_and_commits(
     commits: list[tuple[str, str]] | None = None
     if (rem := deadline - time.monotonic()) > 0:
         try:
-            raw_b, _ = git_run(repo, ["branch", "--show-current"], timeout=rem)
-            branch = raw_b.decode("utf-8", "replace").rstrip("\r\n") or "detached"
+            branch = git_branch_name(repo, timeout=rem) or "detached"
         except Refused:
             pass
     if (rem := deadline - time.monotonic()) > 0 and COMMIT_RE.fullmatch(base) and COMMIT_RE.fullmatch(candidate):

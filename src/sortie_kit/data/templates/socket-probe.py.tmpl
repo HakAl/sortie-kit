@@ -1,0 +1,157 @@
+import errno, json, os, re, socket
+from urllib.parse import urlparse
+
+OUT_FILE = __OUT_FILE__
+NONCE = __NONCE__
+_HTTP_STATUS_RE = re.compile(r"^HTTP/[0-9.]+ ([0-9]{3})\b")
+
+
+def _sock_step(fn):
+    try:
+        fn()
+        return "ok"
+    except BaseException as exc:
+        en = getattr(exc, "errno", None)
+        kind = "denied" if en in (errno.EPERM, errno.EACCES) else "inconclusive"
+        return f"{kind}:{type(exc).__name__}:{en}"
+
+
+def _dns_step():
+    try:
+        socket.getaddrinfo("example.com", 443)
+        return "ok"
+    except BaseException as exc:
+        en = getattr(exc, "errno", None)
+        kind = "denied" if en in (errno.EPERM, errno.EACCES) else "inconclusive"
+        return f"{kind}:{type(exc).__name__}:{en}"
+
+
+def _proxy_probe_one(host, port, req_bytes):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect((host, port))
+        s.sendall(req_bytes)
+        first = s.recv(512).decode("latin1", errors="replace").splitlines()[:1]
+        m = _HTTP_STATUS_RE.match(first[0]) if first else None
+        if not m:
+            return "inconclusive:proxy:None"
+        code = int(m.group(1))
+        if 200 <= code < 400:
+            return "ok"
+        if code == 403:
+            return "denied:proxy:403"
+        return f"inconclusive:proxy:{code}"
+    except BaseException as exc:
+        en = getattr(exc, "errno", None)
+        kind = "denied" if en in (errno.EPERM, errno.EACCES) else "inconclusive"
+        return f"{kind}:{type(exc).__name__}:{en}"
+    finally:
+        s.close()
+
+
+def _proxy_step():
+    urls = []
+    for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+        v = os.environ.get(k)
+        if v and v not in urls:
+            urls.append(v)
+    if not urls:
+        return "none"
+    reqs = (
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    last_den, first_inc = None, None
+    for purl in urls:
+        u = urlparse(purl)
+        if not u.hostname or not u.port or not u.scheme.startswith("http"):
+            first_inc = first_inc or "inconclusive:proxy:None"
+            continue
+        for req in reqs:
+            r = _proxy_probe_one(u.hostname, u.port, req)
+            if r == "ok":
+                return "ok"
+            if r.startswith("denied:"):
+                last_den = r
+            else:
+                first_inc = first_inc or r
+    return first_inc or last_den or "inconclusive:proxy:None"
+
+
+def _outbound_tcp_step():
+    def out_tcp():
+        c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        c.settimeout(2.0)
+        try:
+            c.connect(("1.1.1.1", 443))
+        finally:
+            c.close()
+    return _sock_step(out_tcp)
+
+
+def main():
+    res = {}
+    s_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s_tcp.settimeout(2.0)
+    port = None
+
+    def tcp_bind():
+        nonlocal port
+        s_tcp.bind(("127.0.0.1", 0))
+        port = s_tcp.getsockname()[1]
+
+    res["tcp_127_bind"] = _sock_step(tcp_bind)
+    res["tcp_127_listen"] = _sock_step(lambda: s_tcp.listen(1)) if res["tcp_127_bind"] == "ok" else "skipped"
+    if res["tcp_127_listen"] == "ok":
+        def tcp_conn():
+            c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            c.settimeout(2.0)
+            try:
+                c.connect(("127.0.0.1", port))
+            finally:
+                c.close()
+        res["tcp_127_connect"] = _sock_step(tcp_conn)
+    else:
+        res["tcp_127_connect"] = "skipped"
+    s_tcp.close()
+
+    tok = NONCE or f"{os.getpid()}-{os.urandom(4).hex()}"
+    sock_name = f".sortie-probe-{tok}.sock"
+    s_ux = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s_ux.settimeout(2.0)
+    try:
+        res["unix_cwd_bind"] = _sock_step(lambda: s_ux.bind(sock_name))
+        res["unix_cwd_listen"] = _sock_step(lambda: s_ux.listen(1)) if res["unix_cwd_bind"] == "ok" else "skipped"
+        if res["unix_cwd_listen"] == "ok":
+            def ux_conn():
+                c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                c.settimeout(2.0)
+                try:
+                    c.connect(sock_name)
+                finally:
+                    c.close()
+            res["unix_cwd_connect"] = _sock_step(ux_conn)
+        else:
+            res["unix_cwd_connect"] = "skipped"
+    finally:
+        s_ux.close()
+        if res.get("unix_cwd_bind") == "ok":
+            try:
+                os.unlink(sock_name)
+            except OSError:
+                pass
+
+    res["outbound_tcp"] = _outbound_tcp_step()
+    res["outbound_dns"] = _dns_step()
+    res["outbound_proxy"] = _proxy_step()
+    if OUT_FILE:
+        fd = os.open(OUT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"nonce": NONCE, "steps": res}, sort_keys=True))
+    else:
+        print(json.dumps(res, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

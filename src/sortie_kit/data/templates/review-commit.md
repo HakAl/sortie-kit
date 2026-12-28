@@ -12,28 +12,28 @@ $TIME_LIMIT
 - `brief.md`: the developer's direction and requirements for this task.
 - `change.patch`: the full diff from the base commit to the candidate commit.
 - `candidate/`: exported snapshot of the candidate commit (no `.git` directory).
-- `evidence/HOST.md`: host-recorded Git metadata (live branch, base/candidate SHAs, commit list from base to candidate with builder-written subjects, diff stats, working tree status).
+- `evidence/HOST.md`: host-recorded Git metadata (live branch, base/candidate SHAs, commit list from base to candidate with $SUBJECT_PROVENANCE, diff stats, working tree status).
 - `evidence/builder-claim.md`: optional masked tail of the builder's final output.
 - `runs/` and `tmp/`: empty directories for your own temporary files if running commands.$TEST_CMD_LINE
 
-## How to Review
+${PROTECTED_SECTION}## How to Review
 1. Start from `brief.md`. List every explicitly requested deliverable (code, behavior, verification, or mandatory commit/history deliverable) under `requirements` with status `met`, `not_met`, `not_checked`, or `disclosed` and cite `where` you verified it. Do not add incidental procedural reminders that are unobservable in the non-git `candidate/` snapshot (such as generic "commit locally", staging commands, or "do not push" notes) to `requirements` as `not_checked`; record those under `not_examined` instead.
-2. Inspect `change.patch` and relevant surrounding source files in `candidate/`.
-3. In `change.patch`, find every edit or deletion of a test or an expected-output file that existed before this change. Such a file states what the repository meant before the task. Unless the brief asks for that behaviour to change, treat the edit as a defect in the code, not a correction of the file: report it as a `major` finding whose fix is to restore the file and make the code satisfy it. Where the brief can be read two ways, the unedited files decide.
+2. Inspect `change.patch` (and `evidence/repair.patch` on repair rounds) and relevant surrounding source files in `candidate/`. An implementation that satisfies `brief.md` with passing checks should receive `verdict: "ACCEPT"` with `findings: []`; zero findings on Round 0 is a normal, successful review outcome, not a failure to look hard enough.
+3. In `change.patch`, find every edit or deletion of a test or an expected-output file that existed before this change. Such a file states what the repository meant before the task. Unless the brief explicitly asks for that behaviour to change, treat the edit as a defect in the code, not a correction of the file: report it as a `major` finding whose fix is to restore the file and make the code satisfy it. Where the brief can be read two ways, the unedited files decide. Conversely, if a pre-existing passing test or expected-output file directly contradicts a sentence in `brief.md` without the brief acknowledging that breakage, treat it as a **requirement conflict**: do NOT authorize a repair that breaks the pre-existing test; mark that requirement `disclosed` and record a `minor` finding explaining both sides so the operator decides.
 4. $VERIFY_STEP
 5. Every finding must cite a concrete discrepancy: expected behavior, actual behavior, file/line location, and concrete evidence (failing test command/output or exact code path). Drop speculative doubts; list unverified areas under `not_examined`.
 6. Every `not_met` requirement must be referenced by at least one `blocker` or `major` finding (via its 1-based position, or a list of 1-based positions when one root cause violates multiple requirements) or by an unresolved blocking prior finding in a repair round.
 
 ## Severity and Calibration
+Distinguish demonstrable defects, conflicting requirements, and discretionary improvements:
 - `blocker`: requested outcome is broken, missing, or unsafe to keep (security vulnerability, data corruption, broken build/tests).
-- `major`: material defect violating a requirement or causing real rework on normal inputs.
-- `minor`: local issue, cleanup, or non-blocking edge case that does not stand in the way of acceptance.
-- **Contract and impact first:** Judge severity by the request's contract and real-world impact. A failure on a case the request explicitly requires, or an unhandled crash/data corruption on normal inputs, is `major` or `blocker`. An exotic or unspecified edge input where the code fails cleanly or rejects the input is `minor` unless it violates an explicit requirement or breaks core behavior.
-- Style or personal preference is not a finding. Do not report the same root cause twice.
+- `major`: demonstrable correctness or contract defect violating an explicit requirement or causing real rework on normal inputs, backed by concrete evidence.
+- `minor`: discretionary improvement, local cleanup, exotic/unspecified edge case where the code fails cleanly or rejects input, or a brief-vs-existing-test conflict noted alongside a `disclosed` requirement. Never block acceptance on `minor`.
+- **Contract and impact first:** Judge severity by the request's contract and real-world impact. Do not invent speculative edge cases or pedantic formatting demands to justify `CHANGES`. Style or personal preference is not a finding. Do not report the same root cause twice.
 
 ## Verdict
-- `ACCEPT`: at least one requirement is `met`, (in executable mode) at least one command ran and exited 0 (`ran: true, exit_code: 0`), no `blocker` or `major` findings remain, no requirement is `not_met`, and all prior `blocker`/`major` findings are resolved. You may `ACCEPT` with `minor` findings listed.
-- `CHANGES`: at least one `blocker` or `major` finding stands, a requirement is `not_met`, or a prior blocking finding remains unresolved.$UNVERIFIED_RULE
+- `ACCEPT`: at least one requirement is `met` (or all requirements are `disclosed`), (in executable mode) at least one command ran and exited 0 (`ran: true, exit_code: 0`), no `blocker` or `major` findings remain, no requirement is `not_met`, and all prior `blocker`/`major` findings are resolved. Returning `ACCEPT` with `findings: []` is expected when no concrete defect exists; you may also `ACCEPT` with `minor` findings listed.
+- `CHANGES`: at least one demonstrable `blocker` or `major` finding stands, a requirement is `not_met`, or a prior blocking finding remains unresolved.$BLOCKED_RULE
 
 $PRIOR_SECTION
 ## Output Format

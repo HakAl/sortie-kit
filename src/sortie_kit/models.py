@@ -10,6 +10,18 @@ from typing import Any, Protocol, TextIO
 
 REVIEW_SCHEMA = "sortie.review.v1"
 REPORT_SCHEMA = "sortie.report.v1"
+REPAIR_SCOPE_SCHEMA = "sortie.repair_scope.v1"
+REPAIR_AUTH_STOP_REASONS: tuple[str, ...] = (
+    "repair_auth_missing",
+    "repair_auth_stale",
+    "repair_auth_contradictory",
+    "repair_scope_unresolvable",
+    "repair_test_boundary_violation",
+    "repair_protected_path_dirty",
+    "repair_protected_path_unverified",
+    "repair_compatibility_mismatch",
+    "repair_compatibility_unverified",
+)
 
 MAX_DURATION_SECONDS = 24 * 3600
 DEFAULT_REVIEW_LIMIT = "15m"
@@ -148,6 +160,12 @@ class Seat:
     model_is_alias: bool = False
     known_aliases: tuple[str, ...] = ()
     effort_in_model_name: bool = False
+    sandbox_local_sockets: dict[str, Any] | None = None
+    local_sockets_enabled: bool = False
+    local_sockets_note: str | None = None
+    network_enabled: bool = False
+    force_closed_network: bool = False
+    env: tuple[tuple[str, str], ...] = ()
 
     @property
     def effort(self) -> str:
@@ -161,15 +179,24 @@ class Seat:
     def skip_model_names(self) -> tuple[str, ...]:
         return self.known_aliases or ((self.model,) if self.is_alias else ())
 
-    def display_argv(self) -> str:
+    def effective_template(self, cwd: Path | None = None) -> list[str]:
+        from .sandbox_probe import apply_local_sockets_argv
+        return apply_local_sockets_argv(
+            list(self.argv_template),
+            cfg=self.sandbox_local_sockets, cwd=cwd, mode=self.mode,
+            enabled=self.local_sockets_enabled, network_enabled=self.network_enabled,
+            force_closed=self.force_closed_network,
+        )
+
+    def display_argv(self, cwd: Path | None = None) -> str:
         """Human-readable command line with placeholders left intact (no prompt secrets)."""
-        return shlex.join([self.executable, *self.argv_template])
+        return shlex.join([self.executable, *self.effective_template(cwd=cwd)])
 
     def to_dict(self) -> dict[str, Any]:
         from .mask import FLAG_SECRET, LEFT_OUT, mask_line
         masked_argv: list[str] = []
         mask_next = False
-        for item in self.argv_template:
+        for item in self.effective_template():
             if mask_next:
                 masked_argv.append(LEFT_OUT)
                 mask_next = False
@@ -184,6 +211,12 @@ class Seat:
         }
         if self.model_resolution is not None:
             out["model_resolution"] = mask_line(self.model_resolution, max_len=160)
+        if self.sandbox_local_sockets is not None or self.local_sockets_note is not None:
+            out["local_sockets_enabled"] = self.local_sockets_enabled
+        if self.local_sockets_note is not None:
+            out["local_sockets_note"] = mask_line(self.local_sockets_note, max_len=360)
+        if self.env:
+            out["env_keys"] = [k for k, _ in self.env]
         return out
 
 
@@ -217,6 +250,10 @@ class RunConfig:
     out_dir: Path | None = None
     dry_run: bool = False
     same_family_review: bool = False
+    review_existing_base: str | None = None
+    pass_env: tuple[str, ...] = ()
+    repair_scope_path: Path | None = None
+    repair_scope: Any = None
 
 
 class Admission(Protocol):
@@ -241,12 +278,13 @@ class LocalAdmission:
         r_cmd = mask_line(config.reviewer.display_argv())
         res_method = mask_line(config.reviewer.model_resolution, max_len=160) if config.reviewer.model_resolution else None
         res_label = res_method or "not recorded"
+        b_effort = config.builder.effort
         r_effort = config.reviewer.effort
         lines = [
             "sortie-kit v2 (local unsigned admission)",
             f"  repo:      {config.repo}",
             f"  direction: {config.direction_path}",
-            f"  builder:   {config.builder.agent}:{config.builder.model} ({config.builder.family})",
+            f"  builder:   {config.builder.agent}:{config.builder.model}, effort={b_effort} ({config.builder.family})",
             f"             {b_cmd}",
             f"  reviewer:  provider={config.reviewer.agent}, model={config.reviewer.model}, "
             f"effort={r_effort}, resolution={res_label} ({config.reviewer.family}, {config.reviewer.mode})",
@@ -254,9 +292,57 @@ class LocalAdmission:
             f"  budget:    {format_duration(config.duration_seconds)} total, "
             f"{format_duration(config.review_limit_seconds)}/review, max_repairs={config.max_repairs}",
         ]
+        if config.review_existing_base is not None:
+            raw_b = config.review_existing_base
+            base_disp = raw_b[:12] if (len(raw_b) == 40 and all(c in "0123456789abcdef" for c in raw_b)) else mask_line(raw_b, max_len=120)
+            lines.append(f"  mode:      review-existing (base={base_disp}, candidate=HEAD; round 0 supplied, builder runs only on repair)")
+        scope_obj = config.repair_scope
+        scope_masked = mask_line(str(config.repair_scope_path), max_len=240) if config.repair_scope_path is not None else None
+        if scope_obj is not None:
+            s_path = mask_line(str(scope_obj.path), max_len=240)
+            statuses = getattr(scope_obj, "path_classifications", ()) or ()
+            res_n = sum(1 for item in statuses if item.get("status") in ("reserved_future", "provisional_absent"))
+            res_part = f", reserved_or_provisional={res_n}" if res_n else ""
+            lines.append(
+                f"  repair_scope: {s_path} (sha256={scope_obj.scope_sha256[:12]}, "
+                f"protected_behaviors={len(scope_obj.protected_behaviors)}, protected_paths={len(scope_obj.protected_paths)}{res_part})"
+            )
+            for item in statuses:
+                if isinstance(item, dict):
+                    lines.append(f"  protected_path: {mask_line(str(item.get('path') or ''), max_len=200)} ({mask_line(str(item.get('status') or ''), max_len=40)})")
+            compat_obj = getattr(scope_obj, "compatibility", None)
+            if compat_obj is not None:
+                iso_note = ", live_isolation=untested" if config.dry_run else ""
+                lines.append(
+                    f"  compat:    probe={mask_line(str(compat_obj.probe_path), max_len=160)} "
+                    f"(probe_sha256={compat_obj.probe_sha256[:12]}, expected_stdout={compat_obj.expected_stdout_sha256[:12]}, "
+                    f"runtime={compat_obj.runtime_sha256[:12]}{iso_note})"
+                )
+        elif scope_masked:
+            lines.append(f"  repair_scope: {scope_masked}")
+        for label, seat in (("builder", config.builder), ("reviewer", config.reviewer)):
+            if seat.local_sockets_note:
+                lines.append(f"  sandbox:   {label} ({seat.agent}): {mask_line(seat.local_sockets_note, max_len=360)}")
+            if seat.env:
+                lines.append(f"  env_keys:  {label} ({seat.agent}): {', '.join(k for k, _ in seat.env)}")
+        from . import seat_env as seat_env_mod
+        clean_pass = seat_env_mod.validate_pass_env(config.pass_env)
+        seat_env_mod.validate_pass_env_against_seats(clean_pass, (config.builder, config.reviewer))
+        if clean_pass:
+            lines.append(f"  pass_env:  {', '.join(clean_pass)}")
+        is_exec = config.reviewer.mode == "review-run"
+        drop_passable, drop_reserved, drop_other = seat_env_mod.dropped_known_env(
+            (config.builder, config.reviewer), pass_env=clean_pass,
+        )
+        if drop_passable:
+            lines.append(f"  env_drop:  {', '.join(drop_passable)} (not passed to seats/setup_cmd)")
+            lines.append("             pass explicit names with --pass-env NAME")
+        if drop_reserved:
+            lines.append(f"  env_drop:  {', '.join(drop_reserved)} (reserved or credential-bearing proxy; cannot be passed via --pass-env)")
+        if drop_other:
+            lines.append(f"  env_drop:  {drop_other} other caller variable(s) not passed (names omitted)")
         if config.same_family_review:
             lines.append("  warning:   same-family review (builder and reviewer share model family)")
-        is_exec = config.reviewer.mode == "review-run"
         if is_exec:
             lines.append("  isolation: reviewer runs inside a disposable scratch copy under its CLI sandbox")
         if config.reviewer.agent == "agy":
@@ -273,13 +359,27 @@ class LocalAdmission:
         self.stream.flush()
         out: dict[str, Any] = {
             "kind": "local-unsigned", "builder_cmd": b_cmd, "reviewer_cmd": r_cmd,
+            "builder_effort": b_effort,
             "reviewer_provider": config.reviewer.agent, "reviewer_model": config.reviewer.model,
             "reviewer_effort": r_effort,
         }
         if res_method is not None:
             out["reviewer_model_resolution"] = res_method
+        if config.review_existing_base is not None:
+            raw_b = config.review_existing_base
+            out["review_existing_base"] = raw_b if (len(raw_b) == 40 and all(c in "0123456789abcdef" for c in raw_b)) else mask_line(raw_b, max_len=120)
         if setup_masked and is_exec:
             out["setup_cmd"] = setup_masked
         if test_masked and is_exec:
             out["test_cmd"] = test_masked
+        if config.builder.env:
+            out["builder_env_keys"] = [k for k, _ in config.builder.env]
+        if config.reviewer.env:
+            out["reviewer_env_keys"] = [k for k, _ in config.reviewer.env]
+        if clean_pass:
+            out["pass_env"] = list(clean_pass)
+        if scope_obj is not None:
+            out["repair_scope"] = scope_obj.to_report_dict()
+        elif scope_masked:
+            out["repair_scope_path"] = scope_masked
         return out

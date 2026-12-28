@@ -19,6 +19,7 @@ from typing import Callable
 from .models import Refused, safe_os_error
 
 NAMED_ENV = ("TMPDIR", "TEMP", "TMP")
+OVERRIDE_ENV = "SORTIE_TEMP_DIR"
 DEFAULT_BASES = ("/tmp",)
 PREFIX = "sortie-"
 REMOVE_SECONDS = 30.0
@@ -59,10 +60,14 @@ def find_git_checkout(path: str, ceiling: str | None = None) -> str | None:
     return None
 
 
-def is_guarded_parent(info: os.stat_result, *, own: bool = False) -> bool:
+def is_guarded_parent(info: os.stat_result, *, own: bool = False, private: bool = False) -> bool:
     if info.st_mode & stat.S_ISVTX and info.st_uid == 0:
         return True
-    return bool(own and info.st_uid == os.getuid() and ((not info.st_mode & 0o022) or (info.st_mode & stat.S_ISVTX)))
+    if not (own and info.st_uid == os.getuid()):
+        return False
+    if private:
+        return stat.S_IMODE(info.st_mode) == 0o700
+    return bool((not info.st_mode & 0o022) or (info.st_mode & stat.S_ISVTX))
 
 
 def is_anchored(real: str, *, ceiling: str | None = None, own: bool = False) -> bool:
@@ -84,7 +89,8 @@ def is_anchored(real: str, *, ceiling: str | None = None, own: bool = False) -> 
 
 
 def usable_bases(
-    repo: Path | str, *, bases: list[str] | tuple[str, ...] | None = None, ceiling: str | None = None, own: bool = False
+    repo: Path | str, *, bases: list[str] | tuple[str, ...] | None = None, ceiling: str | None = None,
+    own: bool = False, private: bool = False,
 ) -> list[str]:
     repo_real = os.path.realpath(str(repo))
     found: list[str] = []
@@ -96,7 +102,7 @@ def usable_bases(
             continue
         if (
             real in found or not os.path.isabs(real) or len(os.fsencode(real)) > MAX_BASE_BYTES
-            or not stat.S_ISDIR(info.st_mode) or not is_guarded_parent(info, own=own)
+            or not stat.S_ISDIR(info.st_mode) or not is_guarded_parent(info, own=own, private=private)
             or not is_anchored(real, ceiling=ceiling, own=own) or not os.access(real, os.W_OK | os.X_OK)
             or real == repo_real or real.startswith(repo_real.rstrip(os.sep) + os.sep)
             or find_git_checkout(real, ceiling) is not None
@@ -316,15 +322,21 @@ def make_temp_dir(
     own: bool = False,
 ) -> TempDir:
     """Create a mode-0700 short-path temp directory in the first trusted base."""
+    private = False
+    if bases is None and OVERRIDE_ENV in os.environ:
+        override = os.environ[OVERRIDE_ENV]
+        if not override or "\x00" in override or not os.path.isabs(override):
+            raise Refused(f"{OVERRIDE_ENV} must be a non-empty absolute path")
+        bases, own, private = (override,), True, True
     failed: list[str] = []
-    for where in usable_bases(repo, bases=bases, ceiling=ceiling, own=own):
+    for where in usable_bases(repo, bases=bases, ceiling=ceiling, own=own, private=private):
         parent_fd: int | None = None
         fd: int | None = None
         leaf: str | None = None
         try:
             parent_fd = os.open(where, DIR_OPEN_FLAGS)
             if (
-                not is_guarded_parent(os.fstat(parent_fd), own=own)
+                not is_guarded_parent(os.fstat(parent_fd), own=own, private=private)
                 or not os.path.samestat(os.fstat(parent_fd), os.stat(where))
             ):
                 raise _HostError("base directory changed during validation")

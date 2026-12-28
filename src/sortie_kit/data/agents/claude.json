@@ -40,8 +40,14 @@
     "--strict-mcp-config",
     "--model",
     "{model}",
+    "--effort",
+    "high",
     "{prompt}"
   ],
+  "sandbox_local_sockets": {
+    "kind": "claude-settings",
+    "default": true
+  },
   "models": {
     "claude-fable-5-2": "claude",
     "claude-opus-5-5": "claude",

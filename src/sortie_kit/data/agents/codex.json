@@ -16,6 +16,8 @@
     "workspace-write",
     "--add-dir",
     ".git",
+    "-c",
+    "model_reasoning_effort=high",
     "--model",
     "{model}",
     "--cd",
@@ -30,6 +32,8 @@
     "--add-dir",
     ".git",
     "-c",
+    "model_reasoning_effort=high",
+    "-c",
     "sandbox_workspace_write.network_access=true",
     "--model",
     "{model}",
@@ -37,6 +41,14 @@
     "{cwd}",
     "{prompt}"
   ],
+  "sandbox_local_sockets": {
+    "kind": "codex-network-proxy",
+    "default": false,
+    "requires_feature": "network_proxy",
+    "tested_versions": [
+      "0.172.0"
+    ]
+  },
   "models": {},
   "default_model": null,
   "unlisted_family": "gpt",
