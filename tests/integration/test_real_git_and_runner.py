@@ -32,6 +32,8 @@ def _git(repo: Path, *args: str) -> str:
 def _init_repo(path: Path) -> str:
     path.mkdir(parents=True)
     _git(path, "init", "-q")
+    _git(path, "config", "user.name", "Test")
+    _git(path, "config", "user.email", "test@localhost")
     (path / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
     (path / "test_app.py").write_text(
         "import unittest\nfrom app import add\nclass T(unittest.TestCase):\n"
