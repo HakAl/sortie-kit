@@ -2798,3 +2798,59 @@ class RealOsIntegrationTests(unittest.TestCase):
         self.assertTrue(rep2["accepted"])
         self.assertEqual(rep2["rounds"][0]["verify_gate"]["outcome"], "baseline_failed")
         self.assertEqual(rep2["rounds"][1]["verify_gate"]["outcome"], "passed")
+
+    def test_real_git_sortie_review_default_base_single_cli_no_builder(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        from sortie_kit import cli
+        from sortie_kit.models import ExecResult, LocalAdmission
+        repo = self.root / "rev_cli_repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        (repo / "app.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "base")
+        base_sha = export.git_head(repo)
+        (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "fix add")
+        cand_sha = export.git_head(repo)
+        brief = self.root / "rev_brief.md"
+        brief.write_text("Make add(a, b) return a + b.\n", encoding="utf-8")
+        out_dir = self.root / "rev_out"
+        only_claude = lambda name: "/usr/bin/claude" if name == "claude" else None
+
+        class _RevRunner:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def run(self, argv, *, cwd, timeout_seconds, env=None) -> ExecResult:
+                self.calls += 1
+                review_md = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                nonce = review_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                payload = {
+                    "schema": "sortie.review.v1", "target": {"kind": "commit", "commit": cand_sha},
+                    "verdict": "ACCEPT",
+                    "requirements": [{"asked": "add returns sum", "status": "met", "where": "app.py:2"}],
+                    "runs": [{"command": "python3 -c 'import app; assert app.add(2,3)==5'", "ran": True, "exit_code": 0, "summary": "ok"}],
+                    "findings": [], "prior": [], "examined": ["app.py"], "not_examined": [],
+                }
+                txt = f"===BEGIN-SORTIE-REVIEW-{nonce}===\n{json.dumps(payload)}\n===END-SORTIE-REVIEW-{nonce}===\n"
+                return ExecResult(0, False, 0.1, (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": txt}) + "\n").encode("utf-8"), b"")
+
+        runner = _RevRunner()
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc = cli.main(
+                ["review", str(repo), "--brief", str(brief), "--out", str(out_dir)],
+                which=only_claude, runner=runner, admission=LocalAdmission(stream=io.StringIO()),
+                sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(runner.calls, 1)
+        rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(rep["accepted"])
+        self.assertIsNone(rep["builder"])
+        self.assertEqual(rep["base_head"], base_sha)
+        self.assertEqual(rep["final_commit"], cand_sha)
+        self.assertEqual(rep["initial_commit_source"], "supplied")
+        self.assertEqual(export.git_head(repo), cand_sha)

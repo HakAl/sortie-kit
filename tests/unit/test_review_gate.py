@@ -420,8 +420,10 @@ class ReviewGateTests(unittest.TestCase):
         self.assertTrue(rep2["review_skipped"])
         self.assertEqual(rep2["stop_reason"], "review_skipped_by_policy")
         self.assertEqual(rep2["review_gate"]["decision"], "skip")
-        self.assertIn("# sortie-kit Report: REVIEW SKIPPED BY POLICY", stdout_buf.getvalue())
-        self.assertIn("## Round 0 (`111111111111`): review skipped by policy", stdout_buf.getvalue())
+        self.assertIn("Review skipped by policy", stdout_buf.getvalue())
+        rep_md = (out_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("# sortie-kit Report: REVIEW SKIPPED BY POLICY", rep_md)
+        self.assertIn("## Round 0 (`111111111111`): review skipped by policy", rep_md)
         self.assertIn("review_when: auto (min_lines=40, min_bytes=3072, max_skip_files=2)", stderr_buf.getvalue())
 
     def test_auto_triggers_on_all_guard_conditions(self) -> None:

@@ -81,7 +81,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish GitHub pre-release
+    name: Publish GitHub release
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -103,6 +103,33 @@ jobs:
           cd "$RUNNER_TEMP/dist"
           sha256sum -c SHA256SUMS
           gh release create "$TAG" --repo "$REPO" *.whl *.tar.gz SHA256SUMS \
-            --prerelease \
             --title "sortie-kit $TAG" \
             --generate-notes
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: pypi
+      url: https://pypi.org/p/sortie-kit
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify checksums
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          rm -f SHA256SUMS
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist

@@ -1,4 +1,4 @@
-"""Architectural and speed guardrail harness for sortie-kit v2.
+"""Architectural and speed guardrail harness for sortie-kit.
 
 Run locally and in CI:
     python3 tests/check_harness.py

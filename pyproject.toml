@@ -5,16 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sortie-kit"
 dynamic = ["version"]
-description = "Lean build + executable-review + bounded-repair loop for coding agent CLIs"
+description = "Give your coding agent's work a second opinion from an agent that can actually run it."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",

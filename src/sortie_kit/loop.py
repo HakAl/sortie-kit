@@ -48,9 +48,10 @@ def run_loop(
     review_gate.validate_review_policy(config)
     verify_gate.validate_verify_config(config)
     pass_env = seat_env.validate_pass_env(config.pass_env)
-    seat_env.validate_seat_env(config.builder)
-    seat_env.validate_seat_env(config.reviewer)
-    seat_env.validate_pass_env_against_seats(pass_env, (config.builder, config.reviewer))
+    active_seats = (config.builder, config.reviewer) if config.builder is not None else (config.reviewer,)
+    for _seat in active_seats:
+        seat_env.validate_seat_env(_seat)
+    seat_env.validate_pass_env_against_seats(pass_env, active_seats)
     if pass_env != config.pass_env:
         config = replace(config, pass_env=pass_env)
 
@@ -151,7 +152,8 @@ def run_loop(
             schema=REPORT_SCHEMA, run_id=run_id, repo=repo, direction_path=direction_path,
             base_head=base_head, candidate_head=candidate_head,
             extra_fields={**supplied_fields, **scope_fields, **compat_fields},
-            pass_env=pass_env, admit_record=admit_record, builder_dict=config.builder.to_dict(),
+            pass_env=pass_env, admit_record=admit_record,
+            builder_dict=config.builder.to_dict() if config.builder is not None else None,
             reviewer_dict=_reviewer_report_dict(config, []), same_family_review=config.same_family_review,
         )
 
@@ -470,7 +472,7 @@ def run_loop(
                 "accepted_disclosed": accepted_disclosed, "stop_reason": stop_reason or "unknown",
                 "final_review_summary": report_mod.final_review_summary(rounds, accepted=accepted, final_commit=summary_commit),
                 "host_error": host_error, "admission": admit_record,
-                "builder": config.builder.to_dict(), "reviewer": reviewer_dict,
+                "builder": config.builder.to_dict() if config.builder is not None else None, "reviewer": reviewer_dict,
                 "same_family_review": config.same_family_review,
                 "rounds_completed": len(rounds), "repair_rounds": max(0, len(rounds) - 1),
                 "total_elapsed_seconds": round(clock() - t_start, 3),

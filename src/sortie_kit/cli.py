@@ -1,4 +1,4 @@
-"""CLI entry point for sortie-kit v2: `sortie run`, `sortie doctor`, `sortie report`."""
+"""CLI entry point for sortie-kit: `sortie review`, `sortie run`, `sortie doctor`, `sortie report`."""
 from __future__ import annotations
 
 import argparse
@@ -8,72 +8,9 @@ import shutil
 import sys
 from typing import Callable
 
-from . import __version__, agents, compat_phase, loop, mask, protected_paths, repair_auth, review_gate, sandbox_probe, seat_env, verify_gate
-from .models import DEFAULT_REVIEW_LIMIT, Refused, RunConfig, parse_duration, validate_test_cmd
-
-
-def _parse_family_overrides(items: list[str]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for item in items:
-        role, sep, fam = item.partition("=")
-        role = role.strip().lower()
-        fam = fam.strip().lower()
-        if not sep or role not in ("builder", "reviewer") or not fam or role in out:
-            raise Refused("use --family builder=FAMILY or --family reviewer=FAMILY (each at most once)")
-        out[role] = fam
-    return out
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="sortie",
-        description="Lean build + executable-review + bounded-repair loop for coding agent CLIs.",
-    )
-    parser.add_argument("--version", action="version", version=f"sortie-kit {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    run_p = sub.add_parser("run", help="Run a build -> review -> repair loop on a local Git repo")
-    run_p.add_argument("repo", type=Path, help="Path to target Git repository")
-    run_p.add_argument("direction", type=Path, help="Path to direction markdown file")
-    run_p.add_argument("--builder", required=True, help="Builder seat AGENT[:MODEL] (e.g. codex:gpt-6.1-sol)")
-    run_p.add_argument("--reviewer", default=None, help="Reviewer seat AGENT[:MODEL] (auto-picked cross-family if omitted)")
-    run_p.add_argument("--duration", default="30m", help="Total wall-clock budget (default: 30m)")
-    run_p.add_argument("--review-limit", default=DEFAULT_REVIEW_LIMIT, help=f"Per-review timeout (default: {DEFAULT_REVIEW_LIMIT})")
-    run_p.add_argument("--max-repairs", type=int, default=None, help="Max repair rounds after initial review (default: 2; 0 with --review-existing)")
-    run_p.add_argument("--builder-network", action="store_true", help="Enable network access for builder if profile supports it")
-    run_p.add_argument("--reviewer-reads", action="store_true", help="Use read-only reviewer instead of sandboxed executable reviewer")
-    run_p.add_argument("--allow-same-family", action="store_true", help="Allow reviewer from the same model family as builder")
-    run_p.add_argument("--family", action="append", default=[], help="Model family override: builder=FAM or reviewer=FAM")
-    run_p.add_argument("--setup-cmd", default=None, help="Optional shell command to prepare candidate/ before executable review (and before --verify-repair-cmd when enabled)")
-    run_p.add_argument("--test-cmd", default=None, help="Optional test command stated in executable REVIEW.md (not run by host)")
-    run_p.add_argument("--verify-repair-cmd", default=None, metavar="CMD", help="Optional host shell command run in disposable candidate/ on C0 and ACCEPTed repairs to veto regressions")
-    run_p.add_argument("--verify-timeout", default=None, metavar="DURATION", help=f"Per-command timeout for --verify-repair-cmd (default: {verify_gate.DEFAULT_VERIFY_TIMEOUT})")
-    run_p.add_argument("--out", type=Path, default=None, help="Output directory for logs and reports")
-    ls_grp = run_p.add_mutually_exclusive_group()
-    ls_grp.add_argument("--local-sockets", dest="local_sockets", action="store_true", default=None, help="Allow local sockets in sandbox (claude default: on, codex default: off, agy: refused)")
-    ls_grp.add_argument("--no-local-sockets", dest="local_sockets", action="store_false", help="Keep local sockets off in sandbox")
-    run_p.add_argument("--probe-sandbox", action="store_true", help="Run live sandbox socket probe before starting")
-    run_p.add_argument("--pass-env", action="append", default=[], metavar="NAME", help="Pass an exact environment variable name to seats, setup_cmd, and verify_repair_cmd (repeatable; no patterns or reserved names)")
-    run_p.add_argument("--review-existing", default=None, metavar="BASE", help="Review existing HEAD against BASE commit (skips round 0 build; defaults --max-repairs to 0 unless set explicitly)")
-    run_p.add_argument("--review-when", choices=review_gate.REVIEW_WHEN_CHOICES, default="always", help="When to run review after round 0 build: always (default), auto (skip tiny clean diffs), or never")
-    run_p.add_argument("--review-min-lines", type=int, default=None, metavar="N", help=f"With --review-when auto, minimum changed lines that trigger review (default: {review_gate.DEFAULT_REVIEW_MIN_LINES})")
-    run_p.add_argument("--review-min-bytes", type=int, default=None, metavar="N", help=f"With --review-when auto, minimum patch bytes that trigger review (default: {review_gate.DEFAULT_REVIEW_MIN_BYTES})")
-    run_p.add_argument("--review-max-skip-files", type=int, default=None, metavar="N", help=f"With --review-when auto, maximum touched files allowed to skip review (default: {review_gate.DEFAULT_REVIEW_MAX_SKIP_FILES})")
-    run_p.add_argument("--repair-scope", type=Path, default=None, metavar="PATH", help="Optional trusted sortie.repair_scope.v1 JSON file outside the repo (binds protected behaviors and protected paths)")
-    run_p.add_argument("--dry-run", action="store_true", help="Validate seats and print exact commands without running")
-
-    doc_p = sub.add_parser("doctor", help="Check installed agent CLIs and probe sandbox socket isolation")
-    doc_p.add_argument("--profile", action="append", default=[], help="Profile name to check/probe (repeatable; defaults to built-ins)")
-    doc_p.add_argument("--role", choices=("builder", "review-run", "both"), default="both", help="Seat role(s) to probe (default: both)")
-    doc_ls = doc_p.add_mutually_exclusive_group()
-    doc_ls.add_argument("--local-sockets", dest="local_sockets", action="store_true", default=None, help="Probe with local sockets enabled")
-    doc_ls.add_argument("--no-local-sockets", dest="local_sockets", action="store_false", help="Probe with local sockets off")
-    doc_p.add_argument("--pass-env", action="append", default=[], metavar="NAME", help="Pass an exact environment variable name to sandbox probes (repeatable)")
-    doc_p.add_argument("--no-probe", action="store_true", help="Check installed CLIs only without running live sandbox probes")
-
-    rep_p = sub.add_parser("report", help="Print summary from a completed run directory")
-    rep_p.add_argument("run_dir", type=Path, help="Path to a run output directory containing report.json")
-    return parser
+from . import __version__, agents, cli_args, compat_phase, loop, mask, protected_paths, repair_auth, review_gate, sandbox_probe, seat_env, terminal, verify_gate
+from .cli_args import build_parser as build_parser, parse_family_overrides as _parse_family_overrides
+from .models import LocalAdmission, Refused, RunConfig, parse_duration, validate_test_cmd
 
 
 def _is_sandboxed_argv(argv: tuple[str, ...] | None) -> bool:
@@ -123,6 +60,12 @@ def _cmd_doctor(
             had_error = True
         out.write(f"  {name:8s} executable={exe or 'not found'}  review-run={'yes' if can_run else 'no (read-only)'}\n")
     out.write(f"Summary: {installed} CLI(s) installed, {run_capable} executable-review capable\n")
+    if installed == 1 and run_capable == 1:
+        only_name = installed_profiles[0][0]
+        out.write(
+            f"Single CLI installed ({only_name}): run 'sortie review --brief task.md' to review commits "
+            "(add --fix --allow-same-family to also repair).\n"
+        )
     if not probe or not installed_profiles:
         return 0 if (installed > 0 and not had_error) else 1
     roles = ("builder", "review-run") if role == "both" else (role,)
@@ -174,11 +117,68 @@ def _cmd_report(run_dir: Path, *, stream=None) -> int:
     return 0
 
 
+def _resolve_seats_for_review(
+    args: argparse.Namespace, *, max_repairs: int, executable_review: bool,
+    families: dict[str, str], which: Callable[[str], str | None],
+) -> tuple[agents.Seat | None, agents.Seat, bool]:
+    if max_repairs == 0:
+        if args.builder is not None:
+            raise Refused("--builder requires --fix or --max-repairs >= 1 in sortie review")
+        if args.builder_network:
+            raise Refused("--builder-network requires --fix or --max-repairs >= 1 in sortie review")
+        if "builder" in families:
+            raise Refused("--family builder=... requires --fix or --max-repairs >= 1 in sortie review")
+        reviewer = agents.resolve_standalone_reviewer(
+            args.reviewer, executable_review=executable_review,
+            family_override=families.get("reviewer"), which=which,
+        )
+        return None, reviewer, False
+    if args.builder is not None:
+        builder = agents.resolve_builder(
+            args.builder, network=bool(args.builder_network),
+            family_override=families.get("builder"), which=which,
+        )
+        reviewer, same_family = agents.resolve_reviewer(
+            args.reviewer, builder, executable_review=executable_review,
+            allow_same_family=bool(args.allow_same_family),
+            family_override=families.get("reviewer"), which=which,
+        )
+        return builder, reviewer, same_family
+    if "builder" in families:
+        raise Refused("--family builder=FAMILY requires an explicit --builder")
+    if args.reviewer is not None:
+        reviewer = agents.resolve_standalone_reviewer(
+            args.reviewer, executable_review=executable_review,
+            family_override=families.get("reviewer"), which=which,
+        )
+        builder, same_family = agents.resolve_auto_builder(
+            exclude_family=reviewer.family, network=bool(args.builder_network),
+            allow_same_family=bool(args.allow_same_family), which=which,
+        )
+        return builder, reviewer, same_family
+    builder, _ = agents.resolve_auto_builder(
+        exclude_family=None, network=bool(args.builder_network),
+        allow_same_family=True, which=which,
+    )
+    reviewer, same_family = agents.resolve_reviewer(
+        None, builder, executable_review=executable_review,
+        allow_same_family=bool(args.allow_same_family),
+        family_override=None, which=which,
+    )
+    return builder, reviewer, same_family
+
+
 def _cmd_run(
     args: argparse.Namespace, *, which: Callable[[str], str | None] = shutil.which,
     runner=None, git_ops=None, admission=None, sandbox_check=None, compat_runner=None,
 ) -> int:
-    max_repairs = (0 if args.review_existing is not None else 2) if args.max_repairs is None else args.max_repairs
+    is_review_cmd = args.command == "review"
+    if is_review_cmd:
+        if getattr(args, "fix", False) and args.max_repairs == 0:
+            raise Refused("--fix cannot be combined with --max-repairs 0")
+        max_repairs = (2 if getattr(args, "fix", False) else 0) if args.max_repairs is None else args.max_repairs
+    else:
+        max_repairs = (0 if args.review_existing is not None else 2) if args.max_repairs is None else args.max_repairs
     if max_repairs < 0 or max_repairs > 10:
         raise Refused("--max-repairs must be between 0 and 10")
     review_when = getattr(args, "review_when", "always")
@@ -203,16 +203,23 @@ def _cmd_run(
     pass_env = seat_env.validate_pass_env(getattr(args, "pass_env", ()))
     executable_review = not args.reviewer_reads
 
-    builder = agents.resolve_builder(
-        args.builder, network=bool(args.builder_network),
-        family_override=families.get("builder"), which=which,
-    )
-    reviewer, same_family = agents.resolve_reviewer(
-        args.reviewer, builder, executable_review=executable_review,
-        allow_same_family=bool(args.allow_same_family),
-        family_override=families.get("reviewer"), which=which,
-    )
-    seat_env.validate_pass_env_against_seats(pass_env, (builder, reviewer))
+    if is_review_cmd:
+        builder, reviewer, same_family = _resolve_seats_for_review(
+            args, max_repairs=max_repairs, executable_review=executable_review,
+            families=families, which=which,
+        )
+    else:
+        builder = agents.resolve_builder(
+            args.builder, network=bool(args.builder_network),
+            family_override=families.get("builder"), which=which,
+        )
+        reviewer, same_family = agents.resolve_reviewer(
+            args.reviewer, builder, executable_review=executable_review,
+            allow_same_family=bool(args.allow_same_family),
+            family_override=families.get("reviewer"), which=which,
+        )
+    active_seats = (builder, reviewer) if builder is not None else (reviewer,)
+    seat_env.validate_pass_env_against_seats(pass_env, active_seats)
     is_dry = bool(args.dry_run)
     requested_ls = getattr(args, "local_sockets", None)
     probe_all = bool(getattr(args, "probe_sandbox", False)) and not is_dry
@@ -262,9 +269,10 @@ def _cmd_run(
                 scope=loaded_scope, is_dry=is_dry, duration_seconds=duration_s, compat_runner=compat_runner,
             )
     if preloaded_scope_error is None and (preloaded_compat_preflight is None or preloaded_compat_preflight.ok):
-        for idx, seat in enumerate((builder, reviewer)):
+        seat_slots = [("builder", builder), ("reviewer", reviewer)] if builder is not None else [("reviewer", reviewer)]
+        for role_name, seat in seat_slots:
             want_probe_flag = bool(getattr(args, "probe_sandbox", False))
-            skip_rev_probe = idx == 1 and review_when == "never" and not want_probe_flag
+            skip_rev_probe = role_name == "reviewer" and review_when == "never" and not want_probe_flag
             want_codex_proxy = _needs_live_proxy_probe(seat, requested_ls)
             live_flag = False if skip_rev_probe else (probe_all or (not is_dry and want_codex_proxy))
             if callable(sandbox_check):
@@ -281,7 +289,7 @@ def _cmd_run(
                     seat, requested=requested_ls, runner=runner,
                     live_probe=live_flag, cwd=args.repo, pass_env=pass_env,
                 )
-            if idx == 0:
+            if role_name == "builder":
                 builder = seat
             else:
                 reviewer = seat
@@ -295,14 +303,16 @@ def _cmd_run(
         review_when=review_when, review_min_lines=review_min_lines,
         review_min_bytes=review_min_bytes, review_max_skip_files=review_max_skip_files,
     )
+    is_verbose = bool(getattr(args, "verbose", False))
+    eff_admission = admission if admission is not None else LocalAdmission(verbose=(is_dry or is_verbose))
     report = loop.run_loop(
-        config, runner=runner, git_ops=git_ops, admission=admission,
+        config, runner=runner, git_ops=git_ops, admission=eff_admission,
         preloaded_scope_error=preloaded_scope_error,
         compat_runner=compat_runner, preloaded_compat_preflight=preloaded_compat_preflight,
     )
     if config.dry_run:
         return 0
-    sys.stdout.write(loop.render_report_md(report))
+    sys.stdout.write(loop.render_report_md(report) if is_verbose else terminal.render_terminal_summary(report))
     nc, disc = int(report.get("accepted_not_checked") or 0), int(report.get("accepted_disclosed") or 0)
     if report.get("accepted") and (nc or disc):
         print(
@@ -349,7 +359,7 @@ def main(
             )
         if args.command == "report":
             return _cmd_report(args.run_dir)
-        if args.command == "run":
+        if args.command in ("run", "review"):
             return _cmd_run(
                 args, which=which, runner=runner, git_ops=git_ops,
                 admission=admission, sandbox_check=sandbox_check, compat_runner=compat_runner,

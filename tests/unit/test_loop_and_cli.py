@@ -1,15 +1,17 @@
 """Pure unit tests for loop.py and cli.py (zero subprocesses, zero git, zero sleeps)."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
-from sortie_kit import cli, loop, mask, review
-from sortie_kit.models import REVIEW_SCHEMA, ExecResult, LocalAdmission, RunConfig, Seat
+from sortie_kit import agents, cli, loop, mask, review
+from sortie_kit.models import REVIEW_SCHEMA, ExecResult, LocalAdmission, Refused, RunConfig, Seat
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRATCH = ROOT / ".scratch" / "unit-loop"
@@ -1157,8 +1159,8 @@ class LoopAndCliTests(unittest.TestCase):
                 "kinds": {"total": 84108, "thinking": 8113, "output": 14933, "cache_read": 538068, "input": 69175},
             },
         })
+        self.assertIn("- Elapsed: 12s (builder=5.0s, review=7.0s)\n", full_md)
         self.assertIn(
-            "- Elapsed: 12s (builder=5.0s, review=7.0s)\n"
             "- Tokens stated by builder CLI: input=449,945 cached_input=406,144 output=2,890 reasoning=61 (1 of 1 CLI runs)\n"
             "- Tokens stated by reviewer CLI: input=69,175 cache_read=538,068 output=14,933 thinking=8,113 total=84,108 (1 of 1 CLI runs)\n",
             full_md,
@@ -3570,3 +3572,293 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertEqual(g_def_out.restore_calls, [(C1, "main")])
         self.assertTrue(rep_def_out["preserved_initial_commit"])
         self.assertEqual(rep_def_out["final_commit"], C1)
+
+    def test_sortie_review_command_standalone_fix_and_single_cli_onboarding(self) -> None:
+        only_claude = lambda name: "/usr/bin/claude" if name == "claude" else None
+        claude_and_agy = lambda name: f"/usr/bin/{name}" if name in ("claude", "agy") else None
+        claude_and_codex = lambda name: f"/usr/bin/{name}" if name in ("claude", "codex") else None
+
+        # 1. RunConfig.__post_init__ enforces builder=None strictly for supplied review-only runs.
+        rev_seat = agents.resolve_standalone_reviewer(None, which=only_claude)
+        self.assertEqual(rev_seat.agent, "claude")
+        with self.assertRaises(Refused):
+            RunConfig(repo=self.repo, direction_path=self.direction, builder=None, reviewer=rev_seat, max_repairs=0)
+        with self.assertRaises(Refused):
+            RunConfig(
+                repo=self.repo, direction_path=self.direction, builder=None, reviewer=rev_seat,
+                review_existing_base="HEAD~1", max_repairs=1,
+            )
+        ok_cfg = RunConfig(
+            repo=self.repo, direction_path=self.direction, builder=None, reviewer=rev_seat,
+            review_existing_base="HEAD~1", max_repairs=0,
+        )
+        self.assertIsNone(ok_cfg.builder)
+
+        # 2. Single-CLI `sortie review --brief ...` works without --builder or --allow-same-family,
+        #    validates --pass-env against reviewer, writes builder=None, and renders via `sortie report`.
+        g_rev = FakeGitOps([C1, C1, C1], branch="main", resolved_refs={"HEAD~1": BASE})
+        r_rev = FakeRunner([
+            ExecResult(0, False, 1.0, _claude_stdout(_review_payload(C1, "nonce000", verdict="ACCEPT")), b""),
+        ])
+        out_rev = self.root / "out-review-only"
+        admit_buf = io.StringIO()
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch("sortie_kit.loop.secrets.token_hex", return_value="nonce000"), \
+             redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            rc = cli.main(
+                ["review", str(self.repo), "--brief", str(self.direction), "--out", str(out_rev)],
+                which=only_claude, runner=r_rev, git_ops=g_rev,
+                admission=LocalAdmission(stream=admit_buf), sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc, 0)
+        rep = json.loads((out_rev / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(rep["accepted"])
+        self.assertIsNone(rep["builder"])
+        self.assertEqual(rep["reviewer"]["provider"], "claude")
+        self.assertEqual(rep["initial_commit_source"], "supplied")
+        self.assertIn("builder:   none (review-only", admit_buf.getvalue())
+        self.assertIn("Builder: none (review-only; commit author unknown, same-family check not applicable)", (out_rev / "report.md").read_text(encoding="utf-8"))
+        rep_out = io.StringIO()
+        with redirect_stdout(rep_out):
+            self.assertEqual(cli.main(["report", str(out_rev)]), 0)
+        self.assertIn("Builder: none (review-only", rep_out.getvalue())
+
+        # --pass-env validation still covers reviewer seat when builder is None (reserved & unknown collision refused).
+        with redirect_stderr(io.StringIO()):
+            rc_bad_env = cli.main(
+                ["review", str(self.repo), "--brief", str(self.direction), "--pass-env", "PATH", "--dry-run"],
+                which=only_claude, sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc_bad_env, 2)
+
+        # 3. Single-CLI `sortie review --fix` refuses without --allow-same-family with actionable hint,
+        #    and succeeds when --allow-same-family is passed.
+        err_fix = io.StringIO()
+        with redirect_stderr(err_fix):
+            rc_fix_ref = cli.main(
+                ["review", str(self.repo), "--brief", str(self.direction), "--fix", "--dry-run"],
+                which=only_claude, git_ops=FakeGitOps([C1], resolved_refs={"HEAD~1": BASE}),
+                sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc_fix_ref, 2)
+        self.assertIn("--allow-same-family", err_fix.getvalue())
+
+        admit_sf = io.StringIO()
+        rc_fix_sf = cli.main(
+            ["review", str(self.repo), "--brief", str(self.direction), "--fix", "--allow-same-family", "--dry-run"],
+            which=only_claude, git_ops=FakeGitOps([C1], resolved_refs={"HEAD~1": BASE}),
+            admission=LocalAdmission(stream=admit_sf), sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc_fix_sf, 0)
+        self.assertIn("builder:   claude:", admit_sf.getvalue())
+        self.assertIn("max_repairs=2", admit_sf.getvalue())
+
+        # 4. Two-CLI `sortie review --fix` auto-picks cross-family builder + reviewer cleanly.
+        admit_2 = io.StringIO()
+        rc_2 = cli.main(
+            ["review", str(self.repo), "--brief", str(self.direction), "--fix", "--dry-run"],
+            which=claude_and_agy, git_ops=FakeGitOps([C1], resolved_refs={"HEAD~1": BASE}),
+            admission=LocalAdmission(stream=admit_2), sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc_2, 0)
+        self.assertIn("builder:   claude:", admit_2.getvalue())
+        self.assertIn("provider=agy", admit_2.getvalue())
+
+        admit_exp_rev = io.StringIO()
+        rc_exp_rev = cli.main(
+            ["review", str(self.repo), "--brief", str(self.direction), "--fix", "--reviewer", "claude:opus", "--dry-run"],
+            which=claude_and_codex, git_ops=FakeGitOps([C1], resolved_refs={"HEAD~1": BASE}),
+            admission=LocalAdmission(stream=admit_exp_rev), sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc_exp_rev, 0)
+        self.assertIn("builder:   codex:", admit_exp_rev.getvalue())
+        self.assertIn("provider=claude", admit_exp_rev.getvalue())
+
+        # 5. Contradictory flags on `sortie review` are refused cleanly.
+        for bad_args in (
+            ["review", str(self.repo), "--brief", str(self.direction), "--fix", "--max-repairs", "0"],
+            ["review", str(self.repo), "--brief", str(self.direction), "--builder", "codex"],
+            ["review", str(self.repo), "--brief", str(self.direction), "--builder-network"],
+            ["review", str(self.repo), "--brief", str(self.direction), "--family", "builder=gpt"],
+        ):
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    cli.main(bad_args, which=claude_and_codex, sandbox_check=lambda seat, **_kw: seat),
+                    2, bad_args,
+                )
+
+        # 6. `sortie doctor --no-probe` prints single-CLI onboarding hint when 1 CLI is installed.
+        doc_buf = io.StringIO()
+        rc_doc = cli._cmd_doctor(probe=False, which=only_claude, stream=doc_buf)
+        self.assertEqual(rc_doc, 0)
+        self.assertIn("sortie review --brief task.md", doc_buf.getvalue())
+
+    def test_terminal_summary_compact_admission_and_findings_first_report(self) -> None:
+        from sortie_kit import report as report_mod, terminal
+
+        # 1. Compact vs verbose LocalAdmission: compact hides raw argv & v2 label, preserves security lines and masking.
+        fake_tok_a = "sk-" + "projA1b2C3d4E5f6G7h8"
+        fake_tok_b = "sk-" + "projZ9y8X7w6V5u4T3s2"
+        cfg_sec = self._config(
+            setup_cmd="export API_KEY=" + fake_tok_a + " && true",
+            test_cmd="pytest --token " + fake_tok_b,
+            verify_repair_cmd="pytest -q",
+        )
+        compact_buf = io.StringIO()
+        verbose_buf = io.StringIO()
+        rec_c = LocalAdmission(stream=compact_buf, verbose=False).authorize(cfg_sec)
+        rec_v = LocalAdmission(stream=verbose_buf, verbose=True).authorize(cfg_sec)
+        self.assertEqual(rec_c, rec_v)
+        c_txt, v_txt = compact_buf.getvalue(), verbose_buf.getvalue()
+        self.assertTrue(c_txt.startswith("sortie-kit\n"))
+        self.assertNotIn("sortie-kit v2", c_txt)
+        self.assertNotIn("sortie-kit v2", v_txt)
+        self.assertIn("local unsigned admission", v_txt)
+        self.assertNotIn("local unsigned admission", c_txt)
+        self.assertNotIn("codex exec", c_txt)
+        self.assertIn("codex exec", v_txt)
+        self.assertIn("setup_cmd:", c_txt)
+        self.assertIn("test_cmd:", c_txt)
+        self.assertIn("verify_cmd:", c_txt)
+        self.assertNotIn(fake_tok_a, c_txt)
+        self.assertNotIn(fake_tok_b, c_txt)
+
+        # Compact admission still discloses local_sockets=on/off even when local_sockets_note is None.
+        from dataclasses import replace
+        b_on = replace(cfg_sec.builder, local_sockets_enabled=True, local_sockets_note=None)
+        r_off = replace(cfg_sec.reviewer, local_sockets_enabled=False, local_sockets_note=None)
+        ls_buf = io.StringIO()
+        LocalAdmission(stream=ls_buf, verbose=False).authorize(replace(cfg_sec, builder=b_on, reviewer=r_off))
+        ls_lines = {ln.strip().split(":", 1)[0]: ln for ln in ls_buf.getvalue().splitlines() if ":" in ln}
+        self.assertIn("local_sockets=on", ls_lines["builder"])
+        self.assertIn("local_sockets=off", ls_lines["reviewer"])
+        ls_rev_only = io.StringIO()
+        LocalAdmission(stream=ls_rev_only, verbose=False).authorize(
+            replace(
+                cfg_sec,
+                builder=None,
+                review_existing_base=BASE,
+                max_repairs=0,
+                reviewer=replace(cfg_sec.reviewer, local_sockets_enabled=True, local_sockets_note=None),
+            )
+        )
+        self.assertIn("local_sockets=on", ls_rev_only.getvalue())
+
+        # 2. Findings-first report.md places ## Findings before ## Run Details and ## Round 0.
+        sample_rep = {
+            "run_id": "r-ux", "repo": "/repo", "out_dir": "/var/runs/run-ux",
+            "stop_reason": "max_repairs_exhausted", "rounds_completed": 1, "repair_rounds": 0,
+            "accepted": False, "base_head": BASE, "final_commit": C1,
+            "preserved_initial_commit": True, "unaccepted_commit": C2,
+            "total_elapsed_seconds": 95.0, "total_builder_seconds": 20.0, "total_review_seconds": 75.0,
+            "builder": None,
+            "reviewer": {"agent": "agy", "provider": "agy", "model": "gemini-4-neon-medium", "family": "gemini", "mode": "review-run"},
+            "rounds": [{
+                "round": 0, "commit": C1, "supplied": True,
+                "review": {
+                    "valid": True, "verdict": "CHANGES", "elapsed_seconds": 75.0,
+                    "runs": [{"command": "pytest", "ran": True, "exit_code": 0, "summary": "28 passed", "why": ""}],
+                    "findings": [{
+                        "id": "F1", "severity": "major", "location": "load_book.py:189",
+                        "claim": "\x1b[31msurname field missing\x1b[0m token=" + fake_tok_a + "\r\nnext",
+                        "evidence": "e", "recommendation": "r", "requirement": 1,
+                    }],
+                    "requirements": [{"asked": "match surname", "status": "not_met", "where": "load_book.py:189"}],
+                    "prior": [],
+                },
+            }],
+        }
+        md = report_mod.render_report_md(sample_rep)
+        self.assertLess(md.index("## Findings"), md.index("## Run Details"))
+        self.assertLess(md.index("## Run Details"), md.index("## Round 0"))
+        findings_sec = md[md.index("## Findings") : md.index("## Run Details")]
+        self.assertNotIn("\x1b", findings_sec)
+        self.assertNotIn("\r", findings_sec)
+        self.assertNotIn(fake_tok_a, findings_sec)
+
+        # 3. Terminal summary strips ANSI/control chars, masks secrets, and shows preserved commit + findings.
+        term = terminal.render_terminal_summary(sample_rep)
+        self.assertIn("Not accepted (max_repairs_exhausted, 1m 35s)", term)
+        self.assertIn("Blocking issues (1):", term)
+        self.assertIn("[major] F1 (load_book.py:189):", term)
+        self.assertIn("surname field missing", term)
+        self.assertNotIn("\x1b", term)
+        self.assertNotIn("\r", term)
+        self.assertNotIn(fake_tok_a, term)
+        self.assertIn(f"Commit:   {C1[:12]} (preserved; unaccepted repair {C2[:12]} discarded)", term)
+        self.assertIn("Report:   /var/runs/run-ux/report.md", term)
+
+        # Prior-round blocking findings include round label when a later round stops without a valid review.
+        prior_rep = {
+            **sample_rep,
+            "stop_reason": "review_timeout",
+            "rounds_completed": 2,
+            "rounds": [
+                sample_rep["rounds"][0],
+                {"round": 1, "commit": C2, "review": {"valid": False, "timed_out": True}},
+            ],
+        }
+        self.assertIn("Blocking issues (1, Round 0):", terminal.render_terminal_summary(prior_rep))
+
+        # 4. CLI default prints concise terminal summary; --verbose prints full Markdown report.
+        only_claude = lambda name: "/usr/bin/claude" if name == "claude" else None
+        for is_v in (False, True):
+            g_v = FakeGitOps([C1, C1, C1], branch="main", resolved_refs={"HEAD~1": BASE})
+            r_v = FakeRunner([ExecResult(0, False, 1.0, _claude_stdout(_review_payload(C1, "nonce000", verdict="ACCEPT")), b"")])
+            out_v = self.root / f"out-v-{int(is_v)}"
+            s_out, s_err = io.StringIO(), io.StringIO()
+            argv_v = ["review", str(self.repo), "--brief", str(self.direction), "--out", str(out_v)] + (["--verbose"] if is_v else [])
+            with mock.patch("sortie_kit.loop.secrets.token_hex", return_value="nonce000"), \
+                 redirect_stdout(s_out), redirect_stderr(s_err):
+                rc_v = cli.main(argv_v, which=only_claude, runner=r_v, git_ops=g_v, sandbox_check=lambda seat, **_kw: seat)
+            self.assertEqual(rc_v, 0)
+            if is_v:
+                self.assertIn("# sortie-kit Report: ACCEPTED", s_out.getvalue())
+                self.assertIn("local unsigned admission", s_err.getvalue())
+            else:
+                self.assertIn("Accepted (", s_out.getvalue())
+                self.assertNotIn("# sortie-kit Report:", s_out.getvalue())
+                self.assertNotIn("local unsigned admission", s_err.getvalue())
+
+        # 5. Review-only (builder=None) handles CHANGES and BLOCKED stops cleanly across report.json, report.md, and terminal summary.
+        f_blk = {
+            "id": "F1", "severity": "major", "location": "app.py:4",
+            "claim": "missing guard", "evidence": "probe failed", "recommendation": "add guard", "requirement": 1,
+        }
+        for label_nr, rev_payload, exp_stop, exp_term in (
+            (
+                "changes",
+                _review_payload(C1, "nonce000", verdict="CHANGES", findings=[f_blk], req_status="not_met"),
+                "max_repairs_exhausted",
+                "Blocking issues (1):",
+            ),
+            (
+                "blocked",
+                "===BEGIN-SORTIE-REVIEW-nonce000===\n" + json.dumps({
+                    "schema": REVIEW_SCHEMA, "target": {"kind": "commit", "commit": C1},
+                    "verdict": "BLOCKED",
+                    "requirements": [{"asked": "tests pass", "status": "not_checked", "where": ""}],
+                    "runs": [{"command": "pytest", "ran": False, "exit_code": None, "summary": "", "why": "sandbox denied"}],
+                    "findings": [], "prior": [], "examined": ["app.py"], "not_examined": ["tests"],
+                }) + "\n===END-SORTIE-REVIEW-nonce000===\n",
+                "review_blocked",
+                "Not accepted: blocked",
+            ),
+        ):
+            g_nr = FakeGitOps([C1, C1, C1], branch="main", resolved_refs={"HEAD~1": BASE})
+            r_nr = FakeRunner([ExecResult(0, False, 1.0, _claude_stdout(rev_payload), b"")])
+            out_nr = self.root / f"out-nr-{label_nr}"
+            s_out_nr, s_err_nr = io.StringIO(), io.StringIO()
+            with mock.patch("sortie_kit.loop.secrets.token_hex", return_value="nonce000"), \
+                 redirect_stdout(s_out_nr), redirect_stderr(s_err_nr):
+                rc_nr = cli.main(
+                    ["review", str(self.repo), "--brief", str(self.direction), "--out", str(out_nr)],
+                    which=only_claude, runner=r_nr, git_ops=g_nr, sandbox_check=lambda seat, **_kw: seat,
+                )
+            self.assertEqual(rc_nr, 1, label_nr)
+            rep_nr = json.loads((out_nr / "report.json").read_text(encoding="utf-8"))
+            self.assertIsNone(rep_nr["builder"], label_nr)
+            self.assertEqual(rep_nr["stop_reason"], exp_stop, label_nr)
+            self.assertIn("Builder: none (review-only", (out_nr / "report.md").read_text(encoding="utf-8"), label_nr)
+            self.assertIn(exp_term, s_out_nr.getvalue(), label_nr)

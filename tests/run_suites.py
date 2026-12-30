@@ -1,4 +1,4 @@
-"""Two-tier test runner for sortie-kit v2.
+"""Two-tier test runner for sortie-kit.
 
     python3 tests/run_suites.py                  fast pure unit tests (tests/unit/)
     python3 tests/run_suites.py --integration    real git & process-group smoke tests (tests/integration/)

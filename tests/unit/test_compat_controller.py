@@ -400,9 +400,12 @@ class CompatControllerTests(unittest.TestCase):
         self.assertEqual(rep2["final_commit"], C1)
         self.assertEqual(git_mx2.restore_calls, [(C1, "main", C2)])
         self.assertEqual(rep2["compatibility_preflight"]["run_id"], rep2["run_id"])
-        self.assertIn("ACCEPT (controller refused)", md_stdout)
-        self.assertIn("Compatibility check: `mismatch`", md_stdout)
-        self.assertNotIn("compat-probe-ok", md_stdout)
+        rep2_md = (out_mx2 / "report.md").read_text(encoding="utf-8")
+        self.assertIn("ACCEPT (controller refused)", rep2_md)
+        self.assertIn("Compatibility check: `mismatch`", rep2_md)
+        self.assertNotIn("compat-probe-ok", rep2_md)
+        self.assertIn("Not accepted: repair_compatibility_mismatch", md_stdout)
+        self.assertIn("preserved", md_stdout)
 
         # 3. M.B approved policy, Suffix clean preservation, and Clamping valid mean-only fix all ACCEPT when compat passes;
         #    Suffix strip regression and Clamping regression refuse with repair_compatibility_mismatch.
@@ -470,7 +473,9 @@ class CompatControllerTests(unittest.TestCase):
         rep3 = json.loads((out_pf / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(rep3["stop_reason"], "repair_compatibility_unverified")
         self.assertEqual(rep3["compatibility_preflight"]["run_id"], rep3["run_id"])
-        self.assertIn("Compatibility preflight: `unverified` (`cgroup_unavailable`)", md3)
+        rep3_md = (out_pf / "report.md").read_text(encoding="utf-8")
+        self.assertIn("Compatibility preflight: `unverified` (`cgroup_unavailable`)", rep3_md)
+        self.assertIn("Not accepted: repair_compatibility_unverified", md3)
 
         # 4. Live preflight interrupt (interrupted=True receipt with unconfirmed cleanup) warns on stderr and raises KeyboardInterrupt with 0 probes/0 calls.
         probe_calls2 = []
@@ -708,7 +713,9 @@ class CompatControllerTests(unittest.TestCase):
             self.assertIsNone(rep["host_error"], label)
             self.assertEqual(rep["rounds"][1]["accept_refused_reason"], "repair_compatibility_unverified", label)
             self.assertFalse(rep["preserved_initial_commit"], label)
-            self.assertIn("ACCEPT (controller refused)", md_out)
+            rep_md = (od / "report.md").read_text(encoding="utf-8")
+            self.assertIn("ACCEPT (controller refused)", rep_md)
+            self.assertIn("Not accepted: repair_compatibility_unverified", md_out)
 
         # Minor 6 (A2): preflight interrupt with cleanup_confirmed=True emits NO unconfirmed-cleanup warning;
         # cleanup_confirmed=False emits unconfirmed warning; direct KeyboardInterrupt emits unknown-state warning!

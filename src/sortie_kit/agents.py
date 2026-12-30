@@ -20,6 +20,7 @@ FAMILY_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 
 PLACEHOLDERS = ("{prompt}", "{model}", "{cwd}")
 REVIEW_ORDER = ("claude", "agy", "codex")
+BUILDER_ORDER = ("claude", "codex", "agy")
 PROFILE_LIMIT = 64 * 1024
 
 ALLOWED_FIELDS = {
@@ -355,6 +356,70 @@ def resolve_reviewer(
         f"no installed cross-family reviewer available for {mode_label}; "
         "install another CLI, specify --reviewer, or pass --allow-same-family"
     )
+
+
+def resolve_standalone_reviewer(
+    spec: str | None,
+    *,
+    executable_review: bool = True,
+    family_override: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    user_dir: Path | None = None,
+) -> Seat:
+    """Resolve an explicit or auto-picked reviewer seat when no builder runs (review-only mode)."""
+    if spec is not None:
+        agent, explicit_model = parse_seat_spec(spec)
+        profile = load_profile(agent, user_dir=user_dir)
+        return _seat_for_reviewer_profile(profile, explicit_model, executable_review, family_override, which)
+    if family_override is not None:
+        raise Refused("--family reviewer=FAMILY requires an explicit --reviewer")
+    for name in REVIEW_ORDER:
+        profile = load_profile(name, user_dir=user_dir)
+        if executable_review and profile["review_run_argv"] is None:
+            continue
+        if not executable_review and profile["review_argv"] is None:
+            continue
+        if not which(profile["executable"]):
+            continue
+        return _seat_for_reviewer_profile(profile, None, executable_review, None, which)
+    mode_label = "executable review (review_run_argv)" if executable_review else "read-only review"
+    raise Refused(f"no installed reviewer CLI available for {mode_label}; install claude, agy, or codex, or specify --reviewer")
+
+
+def resolve_auto_builder(
+    *,
+    exclude_family: str | None = None,
+    network: bool = False,
+    allow_same_family: bool = False,
+    which: Callable[[str], str | None] = shutil.which,
+    user_dir: Path | None = None,
+) -> tuple[Seat, bool]:
+    """Auto-pick an installed builder CLI (preferring a different family than exclude_family)."""
+    same_candidate: Seat | None = None
+    last_err: Refused | None = None
+    for name in BUILDER_ORDER:
+        profile = load_profile(name, user_dir=user_dir)
+        if not which(profile["executable"]):
+            continue
+        try:
+            seat = resolve_builder(name, network=network, which=which, user_dir=user_dir)
+        except Refused as exc:
+            last_err = exc
+            continue
+        if exclude_family is None or seat.family != exclude_family:
+            return seat, False
+        if same_candidate is None:
+            same_candidate = seat
+    if same_candidate is not None:
+        if allow_same_family:
+            return same_candidate, True
+        raise Refused(
+            f"only {same_candidate.agent} ({same_candidate.family}) is installed for both review and repair; "
+            f"re-run with --allow-same-family to repair with {same_candidate.agent}, or install another CLI"
+        )
+    if last_err is not None:
+        raise last_err
+    raise Refused("no installed builder CLI available for --fix; install claude, codex, or agy, or pass --builder")
 
 
 def _seat_for_reviewer_profile(

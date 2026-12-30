@@ -1,14 +1,16 @@
 # Security Policy
 
-## Scope and Trust Model (v2 Alpha)
+## Scope and Trust Model
 
-`sortie-kit` v2 runs local coding agent CLIs (`claude`, `codex`, `agy`) under the
+`sortie-kit` runs local coding agent CLIs (`claude`, `codex`, `agy`) under the
 developer's own OS account in a local Git repository:
 
-- **Local unsigned admission:** `sortie run` prints the exact masked command
-  templates (including any `--setup-cmd`, `--test-cmd`, or `--verify-repair-cmd`)
-  before execution and
-  does not require cryptographic grant signing. Note that `--test-cmd` is
+- **Local unsigned admission:** `sortie review` and `sortie run` print a
+  pre-run summary covering seats, sandbox/network/local-socket settings,
+  dropped environment variables, and masked host commands (`--setup-cmd`,
+  `--test-cmd`, `--verify-repair-cmd`); `--dry-run` and `--verbose` also print
+  the full masked CLI command templates, and `report.json` always records them.
+  Sortie does not require cryptographic grant signing. Note that `--test-cmd` is
   written verbatim and unmasked into `REVIEW.md` and sent to the reviewer model
   (it is masked only in the admission summary and `report.json`), so it must
   not contain secrets. The `Admission` interface is isolated so signing can be
@@ -20,8 +22,8 @@ developer's own OS account in a local Git repository:
   `evidence/HOST.md` if they could not be created) and relies on each reviewer
   CLI's own sandbox (`claude --settings sandbox`, `codex --sandbox
   workspace-write`, `agy --sandbox --settings`). Because `agy` defines
-  `review_run_argv` and auto-pick order is `claude`, `agy`, `codex`, `sortie run`
-  auto-selects `agy` for executable review without `--reviewer` whenever `claude`
+  `review_run_argv` and auto-pick order is `claude`, `agy`, `codex`, `sortie review`
+  and `sortie run` auto-select `agy` for executable review without `--reviewer` whenever `claude`
   is unavailable or shares the builder's model family (for example, any Claude
   builder when `agy` is installed); pass `--reviewer codex` to avoid `agy`'s
   built-in web search. For `claude`, web tools are explicitly denied

@@ -2,5 +2,6 @@ include MANIFEST.in pyproject.toml README.md AGENTS.md SECURITY.md LICENSE
 graft src
 graft tests
 graft docs
+graft examples
 prune src/sortie_kit.egg-info
 global-exclude __pycache__/* *.py[cod] .DS_Store

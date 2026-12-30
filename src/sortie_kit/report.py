@@ -170,52 +170,6 @@ def render_report_md(report: dict[str, Any]) -> str:
             if summary["unmet_requirements"]:
                 rem.append(f"{len(summary['unmet_requirements'])} not_met")
         outcome = f"NOT ACCEPTED ({', '.join(rem)})" if rem else "NOT ACCEPTED"
-    lines = [
-        f"# sortie-kit Report: {outcome}", "",
-        f"- Run ID: `{report['run_id']}`",
-        f"- Repo: `{report['repo']}`",
-    ]
-    if report.get("out_dir"):
-        lines.append(f"- Output: `{report['out_dir']}`")
-    provider = rev_info.get("provider") or rev_info["agent"]
-    effort = rev_info.get("effort") or "not set"
-    res_how = rev_info.get("model_resolution") or "not recorded"
-    obs_model = rev_info.get("observed_model")
-    id_status = rev_info.get("model_id_status")
-    if obs_model and id_status == obs_model:
-        model_disp = f"`{rev_info['model']}` (observed=`{obs_model}`)" if obs_model != rev_info["model"] else f"`{rev_info['model']}` (observed)"
-    elif id_status:
-        model_disp = f"`{rev_info['model']}` ({id_status})"
-    else:
-        model_disp = f"`{rev_info['model']}`"
-    b_info = report["builder"]
-    b_effort = b_info.get("effort")
-    b_eff_part = f", effort=`{b_effort}`" if b_effort else ""
-    b_ls = f", local_sockets={'on' if b_info['local_sockets_enabled'] else 'off'}" if "local_sockets_enabled" in b_info else ""
-    r_ls = f", local_sockets={'on' if rev_info['local_sockets_enabled'] else 'off'}" if "local_sockets_enabled" in rev_info else ""
-    lines.extend([
-        f"- Stop reason: `{report['stop_reason']}` (rounds={report['rounds_completed']}, repairs={report['repair_rounds']})",
-        *([f"- Review gate: skipped ({mask_line(str(report.get('review_skip_reason') or ''), max_len=240)})"] if report.get("review_skipped") is True else []),
-        *(
-            [
-                f"- Review gate: {mask_line(str(report['review_gate'].get('decision') or 'review'), max_len=40)} "
-                f"({', '.join(mask_line(str(r), max_len=80) for r in (report['review_gate'].get('reasons') or [])[:8])})"
-            ]
-            if isinstance(report.get("review_gate"), dict) and report.get("review_skipped") is not True else []
-        ),
-        f"- Builder: `{b_info['agent']}:{b_info['model']}`{b_eff_part}{b_ls} ({b_info['family']})",
-        f"- Reviewer: provider=`{provider}`, model={model_disp}, effort=`{effort}`, resolution=`{res_how}`{r_ls} "
-        f"({rev_info['family']}, {rev_info['mode']})",
-    ])
-    for role_label, info in (("builder", b_info), ("reviewer", rev_info)):
-        if info.get("local_sockets_note"):
-            lines.append(f"- Sandbox note ({role_label}): {info['local_sockets_note']}")
-    if rev_info.get("override_hint"):
-        hint_line = f"- Reviewer override: {rev_info['override_hint']}"
-        hint_logs = [p for p in (rev_info.get("override_hint_logs") or []) if isinstance(p, str) and p]
-        if hint_logs:
-            hint_line += " (logs: " + ", ".join(_md_code(p) for p in hint_logs) + ")"
-        lines.append(hint_line)
     preserve_note = ""
     if report.get("preserved_initial_commit"):
         label = "original commit preserved" if report.get("initial_commit_source") == "supplied" else "round 0 commit preserved"
@@ -227,8 +181,117 @@ def render_report_md(report: dict[str, Any]) -> str:
                 preserve_note = f" ({label}; unaccepted repair `{unacc[:12]}` not kept on HEAD)"
         else:
             preserve_note = f" ({label})"
-    lines.extend([
+
+    lines = [
+        f"# sortie-kit Report: {outcome}", "",
         f"- Commits: base=`{report['base_head'][:12]}` final=`{report['final_commit'][:12]}`{preserve_note}",
+        f"- Stop reason: `{report['stop_reason']}` (rounds={report['rounds_completed']}, repairs={report['repair_rounds']})",
+        f"- Elapsed: {format_duration(report['total_elapsed_seconds'])} (builder={format_duration(report['total_builder_seconds'])}, review={format_duration(report['total_review_seconds'])})",
+    ]
+    if report.get("out_dir"):
+        lines.append(f"- Output: `{report['out_dir']}`")
+    lines.append("")
+
+    if report["accepted"] and caveats:
+        lines.append(f"> WARNING: Accepted with unchecked or disclosed requirements ({', '.join(caveats)}):")
+        for req in caveat_items:
+            lines.append(f"> - [{req['status']}] {req['asked']} ({req.get('where') or 'no location'})")
+        lines.append("")
+    if report.get("repair_scope_error"):
+        lines.extend([f"> Repair scope error: `{report['repair_scope_error']}`", ""])
+    if report.get("host_error"):
+        lines.extend([f"> Host error: `{report['host_error']}`", ""])
+    if report.get("same_family_review"):
+        lines.extend(["> Note: same-family review (builder and reviewer share a model family).", ""])
+
+    latest_findings: list[dict[str, Any]] = []
+    latest_round_num: int | None = None
+    for rnd in reversed(report.get("rounds") or []):
+        rev = rnd.get("review") if isinstance(rnd, dict) else None
+        if isinstance(rev, dict) and rev.get("valid"):
+            latest_round_num = rnd.get("round")
+            latest_findings = [f for f in (rev.get("findings") or []) if isinstance(f, dict)]
+            break
+    if latest_findings:
+        r_tag = f" (Round {latest_round_num})" if latest_round_num is not None else ""
+        lines.append(f"## Findings{r_tag}")
+        for f in latest_findings:
+            sev = mask_line(str(f.get("severity") or ""), max_len=30)
+            fid = mask_line(str(f.get("id") or ""), max_len=60)
+            loc = mask_line(str(f.get("location") or ""), max_len=200)
+            claim = mask_line(str(f.get("claim") or ""), max_len=500)
+            lines.append(f"- [{sev}] {_md_code(fid)} ({loc}): {claim}")
+        lines.append("")
+
+    if not report["accepted"] and summary and (
+        summary["unresolved_prior"] or summary["unmet_requirements"]
+        or summary["resolved_prior"] or summary.get("unrun_reasons")
+    ):
+        lines.append(f"## Final Review Summary (Round {summary['round']}: {summary['verdict']})")
+        if summary.get("unrun_reasons"):
+            lines.append("- Attempted runs that could not execute:")
+            for why in summary["unrun_reasons"]:
+                lines.append(f"  - {why}")
+        if summary["unresolved_prior"]:
+            lines.append("- Unresolved prior findings:")
+            for item in summary["unresolved_prior"]:
+                lines.append(f"  - `{item['id']}`: {item['reason']}")
+        if summary["unmet_requirements"]:
+            lines.append("- Unmet requirements:")
+            for req in summary["unmet_requirements"]:
+                host_note = " (marked met by the reviewer; a blocking finding names it)" if req.get("status_by_host") else ""
+                lines.append(f"  - #{req['index']} {req['asked']} ({req['where'] or 'no location'}){host_note}")
+        if summary["resolved_prior"]:
+            resolved_ids = ", ".join(f"`{fid}`" for fid in summary["resolved_prior"])
+            lines.append(f"- Resolved prior findings in final round: {resolved_ids}")
+        lines.append("")
+
+    provider = rev_info.get("provider") or rev_info["agent"]
+    effort = rev_info.get("effort") or "not set"
+    res_how = rev_info.get("model_resolution") or "not recorded"
+    obs_model = rev_info.get("observed_model")
+    id_status = rev_info.get("model_id_status")
+    if obs_model and id_status == obs_model:
+        model_disp = f"`{rev_info['model']}` (observed=`{obs_model}`)" if obs_model != rev_info["model"] else f"`{rev_info['model']}` (observed)"
+    elif id_status:
+        model_disp = f"`{rev_info['model']}` ({id_status})"
+    else:
+        model_disp = f"`{rev_info['model']}`"
+    b_info = report.get("builder")
+    r_ls = f", local_sockets={'on' if rev_info['local_sockets_enabled'] else 'off'}" if "local_sockets_enabled" in rev_info else ""
+    if isinstance(b_info, dict):
+        b_effort = b_info.get("effort")
+        b_eff_part = f", effort=`{b_effort}`" if b_effort else ""
+        b_ls = f", local_sockets={'on' if b_info['local_sockets_enabled'] else 'off'}" if "local_sockets_enabled" in b_info else ""
+        builder_line = f"- Builder: `{b_info['agent']}:{b_info['model']}`{b_eff_part}{b_ls} ({b_info['family']})"
+    else:
+        builder_line = "- Builder: none (review-only; commit author unknown, same-family check not applicable)"
+    lines.extend([
+        "## Run Details",
+        f"- Run ID: `{report['run_id']}`",
+        f"- Repo: `{report['repo']}`",
+        *([f"- Review gate: skipped ({mask_line(str(report.get('review_skip_reason') or ''), max_len=240)})"] if report.get("review_skipped") is True else []),
+        *(
+            [
+                f"- Review gate: {mask_line(str(report['review_gate'].get('decision') or 'review'), max_len=40)} "
+                f"({', '.join(mask_line(str(r), max_len=80) for r in (report['review_gate'].get('reasons') or [])[:8])})"
+            ]
+            if isinstance(report.get("review_gate"), dict) and report.get("review_skipped") is not True else []
+        ),
+        builder_line,
+        f"- Reviewer: provider=`{provider}`, model={model_disp}, effort=`{effort}`, resolution=`{res_how}`{r_ls} "
+        f"({rev_info['family']}, {rev_info['mode']})",
+    ])
+    for role_label, info in (("builder", b_info), ("reviewer", rev_info)):
+        if isinstance(info, dict) and info.get("local_sockets_note"):
+            lines.append(f"- Sandbox note ({role_label}): {info['local_sockets_note']}")
+    if rev_info.get("override_hint"):
+        hint_line = f"- Reviewer override: {rev_info['override_hint']}"
+        hint_logs = [p for p in (rev_info.get("override_hint_logs") or []) if isinstance(p, str) and p]
+        if hint_logs:
+            hint_line += " (logs: " + ", ".join(_md_code(p) for p in hint_logs) + ")"
+        lines.append(hint_line)
+    lines.extend([
         *([f"- Observed final HEAD: `{str(report['observed_final_head'])[:12]}` (moved after review)"] if report.get("observed_final_head") else []),
         *(["- Initial commit: supplied (round 0 not built by sortie-kit; author unknown to the kit)"] if report.get("initial_commit_source") == "supplied" else []),
         *([f"- Preserve warning: `{report['preserve_error']}`"] if report.get("preserve_error") else []),
@@ -256,46 +319,12 @@ def render_report_md(report: dict[str, Any]) -> str:
             ]
             if isinstance(report.get("compatibility_preflight"), dict) else []
         ),
-        f"- Elapsed: {format_duration(report['total_elapsed_seconds'])} (builder={format_duration(report['total_builder_seconds'])}, review={format_duration(report['total_review_seconds'])})",
     ])
     for role, key in (("builder", "builder_usage_summary"), ("reviewer", "reviewer_usage_summary")):
         usage_line = _format_usage_line(role, report.get(key))
         if usage_line:
             lines.append(usage_line)
     lines.append("")
-    if report["accepted"] and caveats:
-        lines.append(f"> WARNING: Accepted with unchecked or disclosed requirements ({', '.join(caveats)}):")
-        for req in caveat_items:
-            lines.append(f"> - [{req['status']}] {req['asked']} ({req.get('where') or 'no location'})")
-        lines.append("")
-    if not report["accepted"] and summary and (
-        summary["unresolved_prior"] or summary["unmet_requirements"]
-        or summary["resolved_prior"] or summary.get("unrun_reasons")
-    ):
-        lines.append(f"## Final Review Summary (Round {summary['round']}: {summary['verdict']})")
-        if summary.get("unrun_reasons"):
-            lines.append("- Attempted runs that could not execute:")
-            for why in summary["unrun_reasons"]:
-                lines.append(f"  - {why}")
-        if summary["unresolved_prior"]:
-            lines.append("- Unresolved prior findings:")
-            for item in summary["unresolved_prior"]:
-                lines.append(f"  - `{item['id']}`: {item['reason']}")
-        if summary["unmet_requirements"]:
-            lines.append("- Unmet requirements:")
-            for req in summary["unmet_requirements"]:
-                host_note = " (marked met by the reviewer; a blocking finding names it)" if req.get("status_by_host") else ""
-                lines.append(f"  - #{req['index']} {req['asked']} ({req['where'] or 'no location'}){host_note}")
-        if summary["resolved_prior"]:
-            resolved_ids = ", ".join(f"`{fid}`" for fid in summary["resolved_prior"])
-            lines.append(f"- Resolved prior findings in final round: {resolved_ids}")
-        lines.append("")
-    if report.get("repair_scope_error"):
-        lines.extend([f"> Repair scope error: `{report['repair_scope_error']}`", ""])
-    if report.get("host_error"):
-        lines.extend([f"> Host error: `{report['host_error']}`", ""])
-    if report.get("same_family_review"):
-        lines.extend(["> Note: same-family review (builder and reviewer share a model family).", ""])
     for rnd in report.get("rounds") or []:
         rnum = rnd["round"]
         commit = (rnd.get("commit") or "")[:12]
@@ -396,7 +425,7 @@ def render_report_md(report: dict[str, Any]) -> str:
 def build_dry_run_report(
     *, schema: str, run_id: str, repo: Path, direction_path: Path, base_head: str,
     candidate_head: str, extra_fields: dict[str, Any], pass_env: tuple[str, ...],
-    admit_record: dict[str, Any], builder_dict: dict[str, Any], reviewer_dict: dict[str, Any],
+    admit_record: dict[str, Any], builder_dict: dict[str, Any] | None, reviewer_dict: dict[str, Any],
     same_family_review: bool,
 ) -> dict[str, Any]:
     return {
