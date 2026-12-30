@@ -21,6 +21,8 @@ REPAIR_AUTH_STOP_REASONS: tuple[str, ...] = (
     "repair_protected_path_unverified",
     "repair_compatibility_mismatch",
     "repair_compatibility_unverified",
+    "repair_gate_regressed",
+    "repair_gate_unverified",
 )
 
 MAX_DURATION_SECONDS = 24 * 3600
@@ -78,17 +80,21 @@ def parse_duration(value: str | int) -> int:
     return seconds
 
 
-def validate_test_cmd(value: str | None) -> str | None:
+def validate_test_cmd(value: str | None, *, flag: str = "--test-cmd", allow_blank: bool = True) -> str | None:
     if value is None:
         return None
     if len(value) > MAX_TEST_CMD_LEN:
-        raise Refused(f"--test-cmd must be at most {MAX_TEST_CMD_LEN} characters")
+        raise Refused(f"{flag} must be at most {MAX_TEST_CMD_LEN} characters")
     if "`" in value:
-        raise Refused("--test-cmd must not contain backticks")
+        raise Refused(f"{flag} must not contain backticks")
     from .mask import NO_TEXT, UNSEEN
     if not value.isprintable() or NO_TEXT in value or UNSEEN.search(value):
-        raise Refused("--test-cmd must contain only printable characters and plain spaces")
-    return value if value.strip() else None
+        raise Refused(f"{flag} must contain only printable characters and plain spaces")
+    if not value.strip():
+        if allow_blank:
+            return None
+        raise Refused(f"{flag} cannot be empty or whitespace")
+    return value
 
 
 def format_duration(seconds: float) -> str:
@@ -254,6 +260,12 @@ class RunConfig:
     pass_env: tuple[str, ...] = ()
     repair_scope_path: Path | None = None
     repair_scope: Any = None
+    verify_repair_cmd: str | None = None
+    verify_timeout_seconds: int | None = None
+    review_when: str = "always"
+    review_min_lines: int | None = None
+    review_min_bytes: int | None = None
+    review_max_skip_files: int | None = None
 
 
 class Admission(Protocol):
@@ -296,6 +308,14 @@ class LocalAdmission:
             raw_b = config.review_existing_base
             base_disp = raw_b[:12] if (len(raw_b) == 40 and all(c in "0123456789abcdef" for c in raw_b)) else mask_line(raw_b, max_len=120)
             lines.append(f"  mode:      review-existing (base={base_disp}, candidate=HEAD; round 0 supplied, builder runs only on repair)")
+        if config.review_when != "always":
+            from . import review_gate as review_gate_mod
+            rw_mode, rw_lines, rw_bytes, rw_files = review_gate_mod.validate_review_policy(config)
+            if rw_mode == "auto":
+                v_req = "; skip requires verify_repair_cmd pass on C0" if config.verify_repair_cmd else ""
+                lines.append(f"  review_when: auto (min_lines={rw_lines}, min_bytes={rw_bytes}, max_skip_files={rw_files}{v_req})")
+            else:
+                lines.append("  review_when: never (review and repair skipped after round 0 build)")
         scope_obj = config.repair_scope
         scope_masked = mask_line(str(config.repair_scope_path), max_len=240) if config.repair_scope_path is not None else None
         if scope_obj is not None:
@@ -335,7 +355,8 @@ class LocalAdmission:
             (config.builder, config.reviewer), pass_env=clean_pass,
         )
         if drop_passable:
-            lines.append(f"  env_drop:  {', '.join(drop_passable)} (not passed to seats/setup_cmd)")
+            drop_targets = "seats/setup_cmd/verify_repair_cmd" if config.verify_repair_cmd else "seats/setup_cmd"
+            lines.append(f"  env_drop:  {', '.join(drop_passable)} (not passed to {drop_targets})")
             lines.append("             pass explicit names with --pass-env NAME")
         if drop_reserved:
             lines.append(f"  env_drop:  {', '.join(drop_reserved)} (reserved or credential-bearing proxy; cannot be passed via --pass-env)")
@@ -348,13 +369,35 @@ class LocalAdmission:
         if config.reviewer.agent == "agy":
             lines.append("  note:      agy built-in web search runs outside the sandbox; reviewed text can leave the machine in a query")
         setup_masked = mask_line(config.setup_cmd) if config.setup_cmd else None
+        verify_masked = mask_line(config.verify_repair_cmd) if config.verify_repair_cmd else None
+        review_active = config.review_when != "never"
         if setup_masked:
-            setup_note = ("would run on host in candidate/" if config.dry_run else "runs on host in candidate/") if is_exec else "ignored in read-only review"
+            if not review_active:
+                setup_note = "ignored (--review-when never)"
+            elif is_exec:
+                setup_note = "would run on host in candidate/" if config.dry_run else "runs on host in candidate/"
+            elif verify_masked:
+                setup_note = (
+                    "would run on host in candidate/ for --verify-repair-cmd only; ignored in read-only review"
+                    if config.dry_run
+                    else "runs on host in candidate/ for --verify-repair-cmd only; ignored in read-only review"
+                )
+            else:
+                setup_note = "ignored in read-only review"
             lines.append(f"  setup_cmd: /bin/sh -c {shlex.quote(setup_masked)} ({setup_note})")
         test_masked = mask_line(config.test_cmd) if config.test_cmd and config.test_cmd.strip() else None
         if test_masked:
-            test_note = ("would be stated in REVIEW.md; not run by host" if config.dry_run else "stated in REVIEW.md; not run by host") if is_exec else "ignored in read-only review"
+            if not review_active:
+                test_note = "ignored (--review-when never)"
+            elif is_exec:
+                test_note = "would be stated in REVIEW.md; not run by host" if config.dry_run else "stated in REVIEW.md; not run by host"
+            else:
+                test_note = "ignored in read-only review"
             lines.append(f"  test_cmd:  {test_masked} ({test_note})")
+        if verify_masked:
+            v_timeout = 300 if config.verify_timeout_seconds is None else int(config.verify_timeout_seconds)
+            v_verb = "would run" if config.dry_run else "runs"
+            lines.append(f"  verify_cmd: /bin/sh -c {shlex.quote(verify_masked)} ({v_verb} on host in disposable candidate/, timeout={format_duration(v_timeout)})")
         self.stream.write("\n".join(lines) + "\n")
         self.stream.flush()
         out: dict[str, Any] = {
@@ -368,10 +411,13 @@ class LocalAdmission:
         if config.review_existing_base is not None:
             raw_b = config.review_existing_base
             out["review_existing_base"] = raw_b if (len(raw_b) == 40 and all(c in "0123456789abcdef" for c in raw_b)) else mask_line(raw_b, max_len=120)
-        if setup_masked and is_exec:
+        if setup_masked and review_active and (is_exec or verify_masked):
             out["setup_cmd"] = setup_masked
-        if test_masked and is_exec:
+        if test_masked and is_exec and review_active:
             out["test_cmd"] = test_masked
+        if verify_masked:
+            out["verify_repair_cmd"] = verify_masked
+            out["verify_timeout_seconds"] = 300 if config.verify_timeout_seconds is None else int(config.verify_timeout_seconds)
         if config.builder.env:
             out["builder_env_keys"] = [k for k, _ in config.builder.env]
         if config.reviewer.env:
@@ -382,4 +428,12 @@ class LocalAdmission:
             out["repair_scope"] = scope_obj.to_report_dict()
         elif scope_masked:
             out["repair_scope_path"] = scope_masked
+        if config.review_when != "always":
+            from . import review_gate as review_gate_mod
+            rw_mode, rw_lines, rw_bytes, rw_files = review_gate_mod.validate_review_policy(config)
+            out["review_when"] = rw_mode
+            if rw_mode == "auto":
+                out["review_min_lines"] = rw_lines
+                out["review_min_bytes"] = rw_bytes
+                out["review_max_skip_files"] = rw_files
         return out

@@ -1051,3 +1051,39 @@ class CompatControllerTests(unittest.TestCase):
         rc_m2c, _, _ = self._run_cli(["--review-existing", BASE, "--repair-scope", str(scope_p), "--out", str(od_m2c)], git=g_m2c, seat_runner=sr_m2c, compat_runner=cr_m2c)
         self.assertEqual(rc_m2c, 1)
         self.assertEqual(json.loads((od_m2c / "report.json").read_text(encoding="utf-8"))["stop_reason"], "repair_compatibility_unverified")
+
+    def test_ordinary_run_compat_mismatch_restores_round0_and_unverified_vetoes(self) -> None:
+        scope_p = self._write_scope()
+        for label, status, reason, rv, exp_stop, exp_preserved in (
+            ("mismatch", "mismatch", "digest_mismatch", False, "repair_compatibility_mismatch", True),
+            ("unverified-veto", "unverified", "cleanup_unconfirmed", True, "repair_compatibility_unverified", False),
+        ):
+            g = _FakeGit(head=BASE)
+            sr = _ScriptedSeatRunner(
+                git=g,
+                reviews=[
+                    _review_payload("CHANGES", findings=[{"id": "F1", "severity": "major", "location": "a.py:1", "claim": "c", "evidence": "e", "recommendation": "r", "requirement": 1}]),
+                    _review_payload("ACCEPT", prior=[{"id": "F1", "resolved": True, "reason": "fixed"}]),
+                ],
+                builder_commits=[C1, C2],
+            )
+            cr = _ScriptedCompatRunner(
+                check_fn=lambda sp, _st=status, _rs=reason, _rv=rv, **kw: _compat_result(
+                    spec=sp, run_id=kw["run_id"], round_num=kw["round_num"], commit=kw["commit"],
+                    inert_control=False, status=_st, reason=_rs,
+                    cleanup_confirmed=(not _rv), restore_vetoed=_rv,
+                )
+            )
+            od = self.root / f"out_ord_compat_{label}"
+            rc, _, _ = self._run_cli(
+                ["--max-repairs", "1", "--repair-scope", str(scope_p), "--out", str(od)],
+                git=g, seat_runner=sr, compat_runner=cr,
+            )
+            self.assertEqual(rc, 1, label)
+            rep = json.loads((od / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["stop_reason"], exp_stop, label)
+            self.assertEqual(rep["preserved_initial_commit"], exp_preserved, label)
+            self.assertEqual(rep["initial_commit"], C1, label)
+            self.assertEqual(rep["unaccepted_commit"], C2, label)
+            self.assertEqual(rep["final_commit"], C1 if exp_preserved else C2, label)
+            self.assertEqual(g.restore_calls, [(C1, "main", C2)] if exp_preserved else [], label)

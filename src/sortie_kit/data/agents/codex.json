@@ -59,14 +59,14 @@
     "read-only",
     "--skip-git-repo-check",
     "-c",
-    "model_reasoning_effort=xhigh",
+    "model_reasoning_effort=medium",
     "--model",
     "{model}",
     "--cd",
     "{cwd}",
     "{prompt}"
   ],
-  "review_model": "gpt-6.1-sol",
+  "review_model": "gpt-6.3-astra",
   "review_model_resolution": {
     "method": "pin"
   },
@@ -79,7 +79,7 @@
     "workspace-write",
     "--skip-git-repo-check",
     "-c",
-    "model_reasoning_effort=xhigh",
+    "model_reasoning_effort=medium",
     "--model",
     "{model}",
     "--cd",

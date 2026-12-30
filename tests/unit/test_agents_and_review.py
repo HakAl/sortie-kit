@@ -24,7 +24,7 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(same)
         self.assertEqual(
             (reviewer.agent, reviewer.model, reviewer.family, reviewer.mode, reviewer.model_resolution, reviewer.effort),
-            ("claude", "opus", "claude", "review-run", "alias", "xhigh"),
+            ("claude", "opus", "claude", "review-run", "alias", "high"),
         )
         self.assertTrue(reviewer.model_is_alias)
         self.assertEqual(reviewer.known_aliases, ("opus", "sonnet", "haiku", "opusplan"))
@@ -59,15 +59,17 @@ class AgentTests(unittest.TestCase):
         cl_builder = agents.resolve_builder("claude", which=which)
         codex_rev, same = agents.resolve_reviewer(None, cl_builder, executable_review=True, which=which)
         self.assertFalse(same)
-        self.assertEqual((codex_rev.agent, codex_rev.model, codex_rev.model_resolution, codex_rev.effort), ("codex", "gpt-6.1-sol", "pin", "xhigh"))
+        self.assertEqual((codex_rev.agent, codex_rev.model, codex_rev.model_resolution, codex_rev.effort), ("codex", "gpt-6.3-astra", "pin", "medium"))
+        codex_exp, _ = agents.resolve_reviewer("codex:gpt-6.1-sol", cl_builder, executable_review=True, which=which)
+        self.assertEqual((codex_exp.agent, codex_exp.model, codex_exp.model_resolution, codex_exp.effort), ("codex", "gpt-6.1-sol", "explicit", "medium"))
         try:
             agy_rev, same_agy = agents.resolve_reviewer("agy", cl_builder, executable_review=True, which=which)
         except Refused as exc:
             self.fail(f"agy executable reviewer must resolve cleanly: {exc}")
         self.assertFalse(same_agy)
-        self.assertEqual((agy_rev.agent, agy_rev.model, agy_rev.model_resolution, agy_rev.effort, agy_rev.mode), ("agy", "gemini-4-neon-high", "pin", "high", "review-run"))
+        self.assertEqual((agy_rev.agent, agy_rev.model, agy_rev.model_resolution, agy_rev.effort, agy_rev.mode), ("agy", "gemini-4-neon-medium", "pin", "medium", "review-run"))
         agy_ro, _ = agents.resolve_reviewer("agy", cl_builder, executable_review=False, which=which)
-        self.assertEqual((agy_ro.agent, agy_ro.model, agy_ro.effort, agy_ro.mode), ("agy", "gemini-4-neon-high", "high", "review-read"))
+        self.assertEqual((agy_ro.agent, agy_ro.model, agy_ro.effort, agy_ro.mode), ("agy", "gemini-4-neon-medium", "medium", "review-read"))
 
         # extract_effort handles --effort, Codex -c/--config model_reasoning_effort, trimming, quotes, last-wins, and -- termination.
         from sortie_kit.models import extract_effort
@@ -165,20 +167,20 @@ class AgentTests(unittest.TestCase):
     def test_executable_reviewer_supports_agy_and_fails_closed_without_review_run_argv(self) -> None:
         which = _fake_which({"codex", "agy"})
         builder = agents.resolve_builder("codex:gpt-6.1-sol", which=which)
-        # Packaged agy supports sandboxed executable and read-only review with gemini-4-neon-high (effort=high).
+        # Packaged agy supports sandboxed executable and read-only review with gemini-4-neon-medium (effort=medium).
         try:
             reviewer, same = agents.resolve_reviewer("agy", builder, executable_review=True, which=which)
             ro_agy, ro_same = agents.resolve_reviewer("agy", builder, executable_review=False, which=which)
-            med_agy, med_same = agents.resolve_reviewer("agy:gemini-4-neon-medium", builder, executable_review=True, which=which)
+            hi_agy, hi_same = agents.resolve_reviewer("agy:gemini-4-neon-high", builder, executable_review=True, which=which)
             xh_agy, _ = agents.resolve_reviewer("agy:gemini-4-neon-xhigh", builder, executable_review=True, which=which)
         except Refused as exc:
             self.fail(f"packaged agy profile must resolve cleanly: {exc}")
         self.assertFalse(same)
         self.assertFalse(ro_same)
-        self.assertFalse(med_same)
-        self.assertEqual((reviewer.mode, reviewer.model, reviewer.effort, reviewer.output_form), ("review-run", "gemini-4-neon-high", "high", "agy-json"))
-        self.assertEqual((ro_agy.mode, ro_agy.model, ro_agy.effort, ro_agy.output_form), ("review-read", "gemini-4-neon-high", "high", "agy-json"))
-        self.assertEqual((med_agy.mode, med_agy.model, med_agy.effort, med_agy.output_form), ("review-run", "gemini-4-neon-medium", "medium", "agy-json"))
+        self.assertFalse(hi_same)
+        self.assertEqual((reviewer.mode, reviewer.model, reviewer.effort, reviewer.output_form), ("review-run", "gemini-4-neon-medium", "medium", "agy-json"))
+        self.assertEqual((ro_agy.mode, ro_agy.model, ro_agy.effort, ro_agy.output_form), ("review-read", "gemini-4-neon-medium", "medium", "agy-json"))
+        self.assertEqual((hi_agy.mode, hi_agy.model, hi_agy.effort, hi_agy.output_form), ("review-run", "gemini-4-neon-high", "high", "agy-json"))
         self.assertEqual((xh_agy.model, xh_agy.effort), ("gemini-4-neon-xhigh", "xhigh"))
         # effort_in_model_name is opt-in per profile (builder + reviewer), and LocalAdmission prints
         # the agy web-search note for both review-run and review-read agy profiles, never for an agy builder.
@@ -316,13 +318,13 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(args[args.index("--effort") + 1], "high")
             elif key == "review_argv":
                 self.assertIs(settings["useAutoModeDuringPlan"], False)
-                self.assertEqual(args[args.index("--effort") + 1], "xhigh")
+                self.assertEqual(args[args.index("--effort") + 1], "high")
                 for ro_forbidden in ("Bash", "Edit", "Write"):
                     self.assertIn(ro_forbidden, disallowed, ro_forbidden)
                     self.assertNotIn(ro_forbidden, allowed, ro_forbidden)
             elif key == "review_run_argv":
                 self.assertEqual(settings["sandbox"], expected_sandbox)
-                self.assertEqual(args[args.index("--effort") + 1], "xhigh")
+                self.assertEqual(args[args.index("--effort") + 1], "high")
                 for rr_forbidden in ("Edit", "Write"):
                     self.assertIn(rr_forbidden, disallowed, rr_forbidden)
                     self.assertNotIn(rr_forbidden, allowed, rr_forbidden)
@@ -342,7 +344,7 @@ class AgentTests(unittest.TestCase):
                     self.assertNotEqual(extract_effort(prof["headless_argv"], model_id), "not set", model_id)
             for rform in ("review_argv", "review_run_argv"):
                 self.assertIsNotNone(prof.get(rform), (pname, rform))
-                exp_eff = "high" if pname == "agy" else "xhigh"
+                exp_eff = "high" if pname == "claude" else "medium"
                 self.assertEqual(extract_effort(prof[rform], prof["review_model"]), exp_eff, (pname, rform))
         # Model-suffix effort fallback: used only when no CLI flag is set; plain names stay 'not set'.
         self.assertEqual(extract_effort(("--model", "{model}"), "gemini-4-neon-xhigh"), "xhigh")
@@ -437,15 +439,42 @@ class ReviewContractTests(unittest.TestCase):
         self.assertIn(rule_f, no_repo_prompt)
         self.assertIn(rule_f, ro_prompt)
         # Pin exact sequential step order 1..6 in How to Review (Rule F = 3, verify = 4, then 5, 6).
+        import re
+        step5 = (
+            "5. For each proposed mandatory edit, identify the relevant requirement or established regression contract, "
+            "the source of the expectation and the exact file and line. Put the input, expected and observed results "
+            "and a short, self-contained way to repeat the check in `evidence`. Show why the proposed change would fix "
+            "the failure while preserving the nearby case. Fit the complete check in the 2,000-character evidence "
+            "field, including how to invoke it without your scratch files. For a build break, missing deliverable or "
+            "lost test coverage, show the exact command or before-and-after evidence that establishes the loss. Retain "
+            "other material observations as advice. Never promote an unresolved interpretation to a mandatory edit. "
+            "When no defect is demonstrated, apply the verdict rules below. For each independent defect, give one "
+            "complete, single-line check in the finding. Include its working directory, setup, input and assertion. It "
+            "must fail for the reported reason on this version and exit zero when that behavior is corrected. For "
+            "expected exceptions, call the function inside the assertion. Report observed output separately. Avoid "
+            "scratch dependencies, heredocs, newlines, tabs and repeated spaces. Reuse the setup for nearby controls "
+            "when possible. Once you have established the defect and its boundary, stop expanding the sweep unless a "
+            "material question remains."
+        )
         for p_text, verify_prefix in (
             (prompt, "4. Run the project's test suite"),
+            (no_repo_prompt, "4. Run the project's test suite"),
             (ro_prompt, "4. Inspect the patch, source, and tests carefully"),
         ):
             how = p_text.split("## How to Review\n", 1)[1].split("\n## ", 1)[0].splitlines()
             self.assertEqual([line.split(" ", 1)[0] for line in how], ["1.", "2.", "3.", "4.", "5.", "6."])
+            self.assertEqual(how[4], step5)
             self.assertTrue(how[2].startswith(rule_f), how[2])
             self.assertIn("requirement conflict", how[2])
             self.assertTrue(how[3].startswith(verify_prefix), how[3])
+            self.assertIsNone(re.search(r"\$\{?[A-Z_]+", p_text))
+        prot_prompt = review.render_review_prompt(
+            commit=COMMIT, nonce="deadbeef", executable=True, review_limit_seconds=600,
+            throwaway_repos=True, protected_behaviors=("keep legacy format",),
+        )
+        self.assertIn("keep legacy format", prot_prompt)
+        self.assertIn(step5, prot_prompt)
+        self.assertIsNone(re.search(r"\$\{?[A-Z_]+", prot_prompt))
         # throwaway_repos is required (keyword-only, no default).
         with self.assertRaises(TypeError):
             review.render_review_prompt(commit=COMMIT, nonce="deadbeef", executable=True)  # type: ignore[call-arg]

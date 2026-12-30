@@ -6,7 +6,8 @@
 developer's own OS account in a local Git repository:
 
 - **Local unsigned admission:** `sortie run` prints the exact masked command
-  templates (including any `--setup-cmd` or `--test-cmd`) before execution and
+  templates (including any `--setup-cmd`, `--test-cmd`, or `--verify-repair-cmd`)
+  before execution and
   does not require cryptographic grant signing. Note that `--test-cmd` is
   written verbatim and unmasked into `REVIEW.md` and sent to the reviewer model
   (it is masked only in the admission summary and `report.json`), so it must

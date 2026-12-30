@@ -26,8 +26,12 @@ def _host_md(
         *([f"- Prior reviewed commit: `{prior_commit}` (incremental diff in `evidence/repair.patch`)"] if prior_commit else []),
         f"- Live branch: {branch_val}",
         f"- Review mode: `{mode}`", f"- {wt_label}: {wt}",
-        f"- Diff summary: +{diff_stats.get('lines_added', 0)}/-{diff_stats.get('lines_deleted', 0)} "
-        f"lines across {diff_stats.get('files_touched', 0)} file(s)",
+        (
+            "- Diff summary: unavailable (git diff --numstat failed)"
+            if diff_stats.get("unavailable")
+            else f"- Diff summary: +{diff_stats.get('lines_added', 0)}/-{diff_stats.get('lines_deleted', 0)} "
+            f"lines across {diff_stats.get('files_touched', 0)} file(s)"
+        ),
         *(["- Throwaway Git repositories: unavailable"] if throwaway_repos is False else []), "",
         f"## Commits from base to candidate (oldest first; {subj_note})",
     ]
@@ -189,6 +193,8 @@ def run_review_phase(
         }
         if prior_commit is not None:
             stage_kwargs["prior_commit"] = prior_commit
+        if diff_stats.get("unavailable"):
+            stage_kwargs["precomputed_diff_stats"] = diff_stats
         staged = git.stage_review(scratch, **stage_kwargs)
         if executable_review and config.setup_cmd:
             setup_budget = min(300.0, _remaining())

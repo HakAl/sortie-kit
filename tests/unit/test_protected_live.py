@@ -468,7 +468,7 @@ class ProtectedLiveTests(unittest.TestCase):
         self.assertFalse(pfields["preserved_initial_commit"])
         self.assertEqual(final_c, C2)
 
-        # 5. Skip reset entirely when already cleanly at supplied commit C1!
+        # 5. Skip reset entirely when already cleanly at supplied commit C1, but check status for tracked dirt!
         g_same = FakeGitOps([C1], branch="main")
         final_s, pfields_s = repair_auth.restore_initial_commit_if_safe(
             repo=self.repo, git=g_same, candidate_head=C1, final_commit=C1, initial_branch="main",
@@ -482,6 +482,68 @@ class ProtectedLiveTests(unittest.TestCase):
         self.assertEqual(g_same.restore_calls, [])  # Skipped reset!
         self.assertTrue(pfields_s["preserved_initial_commit"])
         self.assertEqual(final_s, C1)
+
+        # 5b. HEAD == C1 with uncommitted tracked edit -> preserved_initial_commit=False (never claim clean preserve!).
+        g_dirty_same = FakeGitOps([C1], branch="main", statuses=[[" M app.py"]])
+        final_ds, pf_ds = repair_auth.restore_initial_commit_if_safe(
+            repo=self.repo, git=g_dirty_same, candidate_head=C1, final_commit=C1, initial_branch="main",
+            rounds=[
+                {"round": 0, "supplied": True, "review": {"cleanup_confirmed": True, "mutated_live_repo": False, "launched": True, "mutation_checked": True, "scratch_removed": True}},
+                {"round": 1, "builder_cleanup_confirmed": True},
+            ],
+            interrupted=False, host_error=None, stop_reason="no_new_commit",
+            run_deadline=100.0, clock=lambda: 0.0,
+        )
+        self.assertEqual(g_dirty_same.restore_calls, [])
+        self.assertFalse(pf_ds["preserved_initial_commit"])
+        self.assertIn("tracked or staged edits", pf_ds.get("preserve_skipped_reason") or "")
+        self.assertEqual(final_ds, C1)
+
+        # 5c. HEAD == C1 with untracked-only file -> preserved_initial_commit=True and records leftover_untracked_paths.
+        g_untr_same = FakeGitOps([C1], branch="main", statuses=[["?? note.txt"]])
+        _, pf_us = repair_auth.restore_initial_commit_if_safe(
+            repo=self.repo, git=g_untr_same, candidate_head=C1, final_commit=C1, initial_branch="main",
+            rounds=[
+                {"round": 0, "supplied": True, "review": {"cleanup_confirmed": True, "mutated_live_repo": False, "launched": True, "mutation_checked": True, "scratch_removed": True}},
+                {"round": 1, "builder_cleanup_confirmed": True},
+            ],
+            interrupted=False, host_error=None, stop_reason="no_new_commit",
+            run_deadline=100.0, clock=lambda: 0.0,
+        )
+        self.assertEqual(g_untr_same.restore_calls, [])
+        self.assertTrue(pf_us["preserved_initial_commit"])
+        self.assertEqual(pf_us.get("leftover_untracked_paths"), ["?? note.txt"])
+
+        # 5d. HEAD == C1 with status error -> preserved_initial_commit=False + preserve_error.
+        from sortie_kit.models import Refused
+        g_err_same = FakeGitOps([C1], branch="main")
+        with mock.patch.object(g_err_same, "status", side_effect=Refused("status failed")):
+            _, pf_es = repair_auth.restore_initial_commit_if_safe(
+                repo=self.repo, git=g_err_same, candidate_head=C1, final_commit=C1, initial_branch="main",
+                rounds=[
+                    {"round": 0, "supplied": True, "review": {"cleanup_confirmed": True, "mutated_live_repo": False, "launched": True, "mutation_checked": True, "scratch_removed": True}},
+                    {"round": 1, "builder_cleanup_confirmed": True},
+                ],
+                interrupted=False, host_error=None, stop_reason="no_new_commit",
+                run_deadline=100.0, clock=lambda: 0.0,
+            )
+        self.assertFalse(pf_es["preserved_initial_commit"])
+        self.assertIn("status failed", pf_es.get("preserve_error") or "")
+
+        # 5e. HEAD == C1 with deadline exhausted -> preserved_initial_commit=False + deadline skipped reason.
+        g_dl_same = FakeGitOps([C1], branch="main")
+        ticks = iter([0.0, 0.0, 0.0, 200.0])
+        _, pf_dl = repair_auth.restore_initial_commit_if_safe(
+            repo=self.repo, git=g_dl_same, candidate_head=C1, final_commit=C1, initial_branch="main",
+            rounds=[
+                {"round": 0, "supplied": True, "review": {"cleanup_confirmed": True, "mutated_live_repo": False, "launched": True, "mutation_checked": True, "scratch_removed": True}},
+                {"round": 1, "builder_cleanup_confirmed": True},
+            ],
+            interrupted=False, host_error=None, stop_reason="no_new_commit",
+            run_deadline=100.0, clock=lambda: next(ticks),
+        )
+        self.assertFalse(pf_dl["preserved_initial_commit"])
+        self.assertIn("deadline exhausted", pf_dl.get("preserve_skipped_reason") or "")
 
     def test_checkpoint_pin_drift_out_overlap_interrupt_and_masked_display(self) -> None:
         from test_loop_and_cli import FakeGitOps

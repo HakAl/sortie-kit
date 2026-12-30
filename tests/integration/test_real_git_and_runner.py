@@ -1911,3 +1911,611 @@ class RealOsIntegrationTests(unittest.TestCase):
             self.assertEqual(rep_def["compatibility_preflight"]["reason"], "unsupported_platform")
         else:
             self.assertIn(rep_def["compatibility_preflight"]["reason"], ("sandbox_unavailable", "cgroup_unavailable", "runtime_missing"))
+
+    def test_ordinary_run_real_git_round0_restore_and_dirty_abort_refusals(self) -> None:
+        import io
+        from sortie_kit import cli, review
+
+        which = lambda exe: "/usr/bin/fake" if exe in ("codex", "claude") else None
+
+        def _rev_changes(commit_sha: str, nonce: str, *, prior: list[dict] | None = None) -> bytes:
+            b_m, e_m = review.make_markers(nonce)
+            payload = {
+                "schema": REVIEW_SCHEMA, "verdict": "CHANGES", "target": {"kind": "commit", "commit": commit_sha},
+                "requirements": [{"asked": "fix add", "status": "not_met", "where": "app.py:1"}],
+                "findings": [] if prior else [{"id": "F1", "severity": "major", "location": "app.py:1", "claim": "still wrong", "evidence": "test failed", "recommendation": "fix", "requirement": 1}],
+                "prior": prior or [], "runs": [{"command": "python3 -m unittest", "ran": True, "exit_code": 1, "summary": "1 fail", "why": ""}],
+                "examined": ["change.patch"], "not_examined": [],
+            }
+            return json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": f"{b_m}\n{json.dumps(payload)}\n{e_m}"}).encode()
+
+        def _make_runner(repo_path: Path, mode: str):
+            class _RealOrdRunner:
+                def __init__(self) -> None:
+                    self.n = 0
+
+                def run(self, argv, *, cwd, timeout_seconds, env=None):
+                    self.n += 1
+                    cwd_p = Path(cwd)
+                    if self.n == 1:
+                        (repo_path / "app.py").write_text("VAL = 'round0'\n", encoding="utf-8")
+                        _git(repo_path, "add", "app.py")
+                        _git(repo_path, "commit", "-qm", "round 0 commit")
+                        return runner.ExecResult(0, False, 0.2, json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "r0"}}).encode(), b"")
+                    if self.n == 2:
+                        rmd = (cwd_p / "REVIEW.md").read_text(encoding="utf-8")
+                        nonce = rmd.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                        return runner.ExecResult(0, False, 0.2, _rev_changes(export.git_head(repo_path), nonce), b"")
+                    if self.n == 3:
+                        if mode == "clean_restore":
+                            (repo_path / "app.py").write_text("VAL = 'bad-repair'\n", encoding="utf-8")
+                            (repo_path / "untracked_note.txt").write_text("keep-untracked\n", encoding="utf-8")
+                            _git(repo_path, "add", "app.py")
+                            _git(repo_path, "commit", "-qm", "bad repair commit")
+                            return runner.ExecResult(0, False, 0.2, json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "r1"}}).encode(), b"")
+                        if mode == "dirty_c0":
+                            (repo_path / "app.py").write_text("VAL = 'uncommitted-on-c0'\n", encoding="utf-8")
+                            return runner.ExecResult(1, False, 0.2, b"", b"aborted")
+                        if mode == "sweep_all":
+                            (repo_path / "app.py").write_text("VAL = 'swept-repair'\n", encoding="utf-8")
+                            _git(repo_path, "add", "-A")
+                            _git(repo_path, "commit", "-qm", "repair with git add -A")
+                            return runner.ExecResult(0, False, 0.2, json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "r1"}}).encode(), b"")
+                        (repo_path / "app.py").write_text("VAL = 'repair-c1'\n", encoding="utf-8")
+                        _git(repo_path, "add", "app.py")
+                        _git(repo_path, "commit", "-qm", "repair commit c1")
+                        (repo_path / "app.py").write_text("VAL = 'uncommitted-on-c1'\n", encoding="utf-8")
+                        return runner.ExecResult(1, False, 0.2, b"", b"aborted after commit")
+                    rmd = (cwd_p / "REVIEW.md").read_text(encoding="utf-8")
+                    nonce = rmd.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    return runner.ExecResult(
+                        0, False, 0.2,
+                        _rev_changes(export.git_head(repo_path), nonce, prior=[{"id": "F1", "resolved": False, "reason": "still wrong"}]),
+                        b"",
+                    )
+            return _RealOrdRunner()
+
+        direction = self.root / "ord_restore_dir.md"
+        direction.write_text("Update app.py.\n", encoding="utf-8")
+
+        # 1. Ordinary multi-round unaccepted restores real git HEAD & tracked files to C0, keeping untracked & gitignored files.
+        repo1 = self.root / "ord_repo_clean"
+        _init_repo(repo1)
+        (repo1 / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+        _git(repo1, "add", ".gitignore")
+        _git(repo1, "commit", "-qm", "ignore venv")
+        (repo1 / ".venv").mkdir()
+        (repo1 / ".venv" / "keep.txt").write_text("venv-kept\n", encoding="utf-8")
+        out1 = self.root / "ord_out_clean"
+        rc1 = cli.main(
+            ["run", str(repo1), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--max-repairs", "1", "--out", str(out1)],
+            which=which, runner=_make_runner(repo1, "clean_restore"), admission=LocalAdmission(stream=io.StringIO()),
+            sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc1, 1)
+        rep1 = json.loads((out1 / "report.json").read_text(encoding="utf-8"))
+        c0_sha = rep1["rounds"][0]["commit"]
+        c1_sha = rep1["rounds"][1]["commit"]
+        self.assertEqual(rep1["stop_reason"], "max_repairs_exhausted")
+        self.assertTrue(rep1["preserved_initial_commit"])
+        self.assertEqual(rep1["final_commit"], c0_sha)
+        self.assertEqual(rep1["unaccepted_commit"], c1_sha)
+        self.assertEqual(export.git_head(repo1), c0_sha)
+        self.assertEqual((repo1 / "app.py").read_text(encoding="utf-8"), "VAL = 'round0'\n")
+        self.assertEqual((repo1 / "untracked_note.txt").read_text(encoding="utf-8"), "keep-untracked\n")
+        self.assertEqual((repo1 / ".venv" / "keep.txt").read_text(encoding="utf-8"), "venv-kept\n")
+        md1 = (out1 / "report.md").read_text(encoding="utf-8")
+        self.assertIn("round 0 commit preserved", md1)
+        self.assertIn("Leftover untracked paths", md1)
+
+        # 2. Aborted repair leaving HEAD at C0 with uncommitted tracked edits -> preserved_initial_commit=False, edits survive.
+        repo2 = self.root / "ord_repo_dirty_c0"
+        _init_repo(repo2)
+        out2 = self.root / "ord_out_dirty_c0"
+        rc2 = cli.main(
+            ["run", str(repo2), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--max-repairs", "1", "--out", str(out2)],
+            which=which, runner=_make_runner(repo2, "dirty_c0"), admission=LocalAdmission(stream=io.StringIO()),
+            sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc2, 1)
+        rep2 = json.loads((out2 / "report.json").read_text(encoding="utf-8"))
+        self.assertFalse(rep2["preserved_initial_commit"])
+        self.assertIn("tracked or staged edits", rep2.get("preserve_skipped_reason") or "")
+        self.assertEqual(export.git_head(repo2), rep2["rounds"][0]["commit"])
+        self.assertEqual((repo2 / "app.py").read_text(encoding="utf-8"), "VAL = 'uncommitted-on-c0'\n")
+
+        # 3. Aborted repair leaving HEAD at C1 with uncommitted tracked edits -> git_restore_commit refuses, edits survive.
+        repo3 = self.root / "ord_repo_dirty_c1"
+        _init_repo(repo3)
+        out3 = self.root / "ord_out_dirty_c1"
+        rc3 = cli.main(
+            ["run", str(repo3), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--max-repairs", "1", "--out", str(out3)],
+            which=which, runner=_make_runner(repo3, "dirty_c1"), admission=LocalAdmission(stream=io.StringIO()),
+            sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc3, 1)
+        rep3 = json.loads((out3 / "report.json").read_text(encoding="utf-8"))
+        self.assertFalse(rep3["preserved_initial_commit"])
+        self.assertIn("uncommitted tracked or staged changes", rep3.get("preserve_error") or "")
+        self.assertEqual(rep3["final_commit"], rep3["rounds"][1]["commit"])
+        self.assertEqual(export.git_head(repo3), rep3["rounds"][1]["commit"])
+        self.assertEqual((repo3 / "app.py").read_text(encoding="utf-8"), "VAL = 'uncommitted-on-c1'\n")
+
+        # 4. M1 regression: pre-existing untracked operator file swept into repair commit via git add -A MUST NOT be deleted.
+        repo4 = self.root / "ord_repo_pre_untracked"
+        _init_repo(repo4)
+        (repo4 / "operator_notes.txt").write_text("precious-operator-notes\n", encoding="utf-8")
+        out4 = self.root / "ord_out_pre_untracked"
+        rc4 = cli.main(
+            ["run", str(repo4), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--max-repairs", "1", "--out", str(out4)],
+            which=which, runner=_make_runner(repo4, "sweep_all"), admission=LocalAdmission(stream=io.StringIO()),
+            sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc4, 1)
+        rep4 = json.loads((out4 / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep4["stop_reason"], "max_repairs_exhausted")
+        self.assertFalse(rep4["preserved_initial_commit"])
+        self.assertIn("uncommitted or untracked changes before run started", rep4.get("preserve_skipped_reason") or "")
+        self.assertEqual(rep4["final_commit"], rep4["rounds"][1]["commit"])
+        self.assertEqual(export.git_head(repo4), rep4["rounds"][1]["commit"])
+        self.assertEqual((repo4 / "operator_notes.txt").read_text(encoding="utf-8"), "precious-operator-notes\n")
+
+        # 5. M1 regression: pre-existing uncommitted tracked edit swept into repair commit via git add -A MUST NOT be reverted.
+        repo5 = self.root / "ord_repo_pre_tracked"
+        _init_repo(repo5)
+        (repo5 / "test_app.py").write_text("# pre-existing operator edit\n", encoding="utf-8")
+        out5 = self.root / "ord_out_pre_tracked"
+        rc5 = cli.main(
+            ["run", str(repo5), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--max-repairs", "1", "--out", str(out5)],
+            which=which, runner=_make_runner(repo5, "sweep_all"), admission=LocalAdmission(stream=io.StringIO()),
+            sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc5, 1)
+        rep5 = json.loads((out5 / "report.json").read_text(encoding="utf-8"))
+        self.assertFalse(rep5["preserved_initial_commit"])
+        self.assertIn("uncommitted or untracked changes before run started", rep5.get("preserve_skipped_reason") or "")
+        self.assertEqual((repo5 / "test_app.py").read_text(encoding="utf-8"), "# pre-existing operator edit\n")
+
+        # 6. M1 regression: clean repo with --out inside working tree swept via git add -A MUST NOT be deleted on restore.
+        repo6 = self.root / "ord_repo_in_out"
+        _init_repo(repo6)
+        out6 = repo6 / "sortie-out"
+        rc6 = cli.main(
+            ["run", str(repo6), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--max-repairs", "1", "--out", str(out6)],
+            which=which, runner=_make_runner(repo6, "sweep_all"), admission=LocalAdmission(stream=io.StringIO()),
+            sandbox_check=lambda seat, **_kw: seat,
+        )
+        self.assertEqual(rc6, 1)
+        rep6 = json.loads((out6 / "report.json").read_text(encoding="utf-8"))
+        self.assertFalse(rep6["preserved_initial_commit"])
+        self.assertIn("output directory is inside the repository working tree", rep6.get("preserve_skipped_reason") or "")
+        self.assertTrue((out6 / "round-0-builder.stdout.log").is_file())
+        self.assertTrue((out6 / "report.md").is_file())
+
+    def test_real_git_verify_repair_cmd_end_to_end(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        from sortie_kit import cli
+        from sortie_kit.models import ExecResult, LocalAdmission
+        from sortie_kit.runner import SubprocessRunner
+
+        real_runner = SubprocessRunner()
+        which = lambda name: f"/usr/bin/{name}" if name in ("codex", "claude") else None
+
+        def _make_hybrid_runner(repo: Path, *, repair_breaks: bool):
+            class _HybridRunner:
+                def __init__(self) -> None:
+                    self.b_turn = 0
+                    self.r_turn = 0
+
+                def run(self, argv, *, cwd, timeout_seconds, env=None) -> ExecResult:
+                    if argv[0].endswith("codex"):
+                        if self.b_turn == 0:
+                            # C0: passes app check (returns a + b).
+                            (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+                            _git(repo, "add", "app.py")
+                            _git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "c0 good")
+                        else:
+                            # C1: either breaks add() or keeps it passing.
+                            body = "def add(a, b):\n    return a - b\n" if repair_breaks else "def add(a, b):\n    return int(a) + int(b)\n"
+                            (repo / "app.py").write_text(body, encoding="utf-8")
+                            _git(repo, "add", "app.py")
+                            _git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "c1 repair")
+                        self.b_turn += 1
+                        return ExecResult(0, False, 0.1, b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n', b"")
+                    if argv[0].endswith("claude"):
+                        verdict = "CHANGES" if self.r_turn == 0 else "ACCEPT"
+                        prior = [] if self.r_turn == 0 else [{"id": "F1", "resolved": True, "reason": "done"}]
+                        findings = [{"id": "F1", "severity": "major", "location": "app.py:1", "claim": "tweak", "evidence": "e", "recommendation": "r", "requirement": 1}] if verdict == "CHANGES" else []
+                        reqs = [{"asked": "add", "status": "not_met" if verdict == "CHANGES" else "met", "where": "app.py:1"}]
+                        self.r_turn += 1
+                        review_md = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                        nonce = review_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                        payload = {
+                            "schema": "sortie.review.v1", "target": {"kind": "commit", "commit": export.git_head(repo)},
+                            "verdict": verdict, "requirements": reqs,
+                            "runs": [{"command": "ok", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                            "findings": findings, "prior": prior, "examined": ["app.py"], "not_examined": [],
+                        }
+                        out_txt = f"===BEGIN-SORTIE-REVIEW-{nonce}===\n{json.dumps(payload)}\n===END-SORTIE-REVIEW-{nonce}===\n"
+                        return ExecResult(0, False, 0.1, (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": out_txt}) + "\n").encode("utf-8"), b"")
+                    # Real host execution of --verify-repair-cmd inside RealGitOps.export_candidate!
+                    return real_runner.run(argv, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
+            return _HybridRunner()
+
+        verify_cmd = (
+            "python3 -c 'import os, app; "
+            "assert os.environ.get(\"OPENAI_API_KEY\") is None; "
+            "assert os.environ.get(\"SORTIE_VERIFY_PASS_TEST\") == \"yes\"; "
+            "assert app.add(2, 3) == 5'"
+        )
+        direction = self.root / "vg_dir.md"
+        direction.write_text("Implement add(a, b).\n", encoding="utf-8")
+
+        old_env = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "SORTIE_VERIFY_PASS_TEST")}
+        os.environ["OPENAI_API_KEY"] = "canary-openai-value-1234567890"
+        os.environ["SORTIE_VERIFY_PASS_TEST"] = "yes"
+        try:
+            # 1. Regression on C1: real export_candidate + real subprocess vetoes ACCEPT and restores C0!
+            repo_reg = self.root / "vg_repo_reg"
+            _init_repo(repo_reg)
+            out_reg = self.root / "vg_out_reg"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_reg = cli.main(
+                    [
+                        "run", str(repo_reg), str(direction),
+                        "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                        "--max-repairs", "1", "--pass-env", "SORTIE_VERIFY_PASS_TEST",
+                        "--verify-repair-cmd", verify_cmd, "--out", str(out_reg),
+                    ],
+                    which=which, runner=_make_hybrid_runner(repo_reg, repair_breaks=True),
+                    admission=LocalAdmission(stream=io.StringIO()), sandbox_check=lambda seat, **_kw: seat,
+                )
+            self.assertEqual(rc_reg, 1)
+            rep_reg = json.loads((out_reg / "report.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep_reg["accepted"])
+            self.assertEqual(rep_reg["stop_reason"], "repair_gate_regressed")
+            self.assertTrue(rep_reg["preserved_initial_commit"])
+            c0_sha = rep_reg["rounds"][0]["commit"]
+            self.assertEqual(rep_reg["final_commit"], c0_sha)
+            self.assertEqual(export.git_head(repo_reg), c0_sha)
+            self.assertIn("return a + b", (repo_reg / "app.py").read_text(encoding="utf-8"))
+
+            # 2. Clean passing repair on C1 with --out INSIDE repo: after-check runs before logs -> ACCEPT!
+            repo_ok = self.root / "vg_repo_ok"
+            _init_repo(repo_ok)
+            out_ok = repo_ok / "in_repo_out"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_ok = cli.main(
+                    [
+                        "run", str(repo_ok), str(direction),
+                        "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5",
+                        "--max-repairs", "1", "--pass-env", "SORTIE_VERIFY_PASS_TEST",
+                        "--verify-repair-cmd", verify_cmd, "--out", str(out_ok),
+                    ],
+                    which=which, runner=_make_hybrid_runner(repo_ok, repair_breaks=False),
+                    admission=LocalAdmission(stream=io.StringIO()), sandbox_check=lambda seat, **_kw: seat,
+                )
+            self.assertEqual(rc_ok, 0)
+            rep_ok = json.loads((out_ok / "report.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep_ok["accepted"])
+            self.assertEqual(rep_ok["rounds"][1]["verify_gate"]["outcome"], "passed")
+            self.assertFalse(rep_ok["rounds"][1]["verify_gate"]["mutated_live_repo"])
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_real_git_review_when_hardening_and_end_to_end(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        from sortie_kit import cli, git_ops, review_gate
+        from sortie_kit.models import ExecResult, LocalAdmission
+
+        repo = self.root / "rw_repo"
+        _init_repo(repo)
+        base = export.git_head(repo)
+
+        # Adversarial repo-local diff settings must be neutralized by git_diff_gate_raw.
+        _git(repo, "config", "diff.context", "0")
+        _git(repo, "config", "color.diff", "always")
+        _git(repo, "config", "diff.ignoreSubmodules", "all")
+
+        # 1. Tiny clean edit passes hardened raw inspection cleanly.
+        (repo / "app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "tiny")
+        c_tiny = export.git_head(repo)
+        raw_tiny = git_ops.git_diff_gate_raw(repo, base, c_tiny, max_patch_bytes=3072)
+        self.assertEqual(review_gate.parse_numstat_z(raw_tiny["numstat_raw"]), [(1, 1, "app.py")])
+        self.assertEqual(review_gate.parse_raw_z(raw_tiny["raw_meta"])[0][4], "M")
+        self.assertFalse(raw_tiny["patch_truncated"])
+        self.assertFalse(raw_tiny["patch_has_nul"])
+
+        # 2. Binary file forced to text via .git/info/attributes is still detected via patch_has_nul.
+        info_attrs = repo / ".git" / "info" / "attributes"
+        info_attrs.write_text("*.dat diff\n", encoding="utf-8")
+        (repo / "blob.dat").write_bytes(b"hdr\x00payload\n")
+        _git(repo, "add", "blob.dat")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "bin-attr")
+        c_bin = export.git_head(repo)
+        raw_bin = git_ops.git_diff_gate_raw(repo, c_tiny, c_bin, max_patch_bytes=3072)
+        self.assertTrue(raw_bin["patch_has_nul"])
+
+        # 3. Symlink mode 120000 is surfaced by --raw -z --no-abbrev.
+        os.symlink("app.py", repo / "alias.py")
+        _git(repo, "add", "alias.py")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "symlink")
+        c_sym = export.git_head(repo)
+        raw_sym = git_ops.git_diff_gate_raw(repo, c_bin, c_sym, max_patch_bytes=3072)
+        sym_meta = review_gate.parse_raw_z(raw_sym["raw_meta"])
+        self.assertEqual(sym_meta[0][1], "120000")
+
+        # 4. End-to-end CLI with --review-when auto skips tiny clean commit (exit 0, 0 reviewer calls).
+        repo2 = self.root / "rw_cli_repo"
+        _init_repo(repo2)
+        direction = self.root / "rw_dir.md"
+        direction.write_text("Add a small comment to app.py.\n", encoding="utf-8")
+        which = lambda name: f"/usr/bin/{name}" if name in ("codex", "claude") else None
+
+        class _SmallBuilderRunner:
+            def __init__(self, target: Path, *, mode: str) -> None:
+                self.target = target
+                self.mode = mode
+                self.reviewer_calls = 0
+
+            def run(self, argv, *, cwd, timeout_seconds, env=None) -> ExecResult:
+                if argv[0].endswith("codex"):
+                    if self.mode == "tiny":
+                        (self.target / "app.py").write_text("def add(a, b):\n    # tiny\n    return a + b\n", encoding="utf-8")
+                        _git(self.target, "add", "app.py")
+                        _git(self.target, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "tiny")
+                    elif self.mode == "empty":
+                        _git(self.target, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "empty")
+                    return ExecResult(exit_code=0, timed_out=False, elapsed_seconds=0.2, stdout=b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n', stderr=b"")
+                self.reviewer_calls += 1
+                review_md = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                nonce = review_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                payload = {
+                    "schema": "sortie.review.v1", "target": {"kind": "commit", "commit": export.git_head(self.target)}, "verdict": "ACCEPT",
+                    "requirements": [{"asked": "x", "status": "met", "where": "app.py:1"}],
+                    "runs": [{"command": "ok", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                    "findings": [], "prior": [], "examined": ["app.py"], "not_examined": [],
+                }
+                body = f"===BEGIN-SORTIE-REVIEW-{nonce}===\n{json.dumps(payload)}\n===END-SORTIE-REVIEW-{nonce}===\n"
+                return ExecResult(exit_code=0, timed_out=False, elapsed_seconds=0.2, stdout=(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": body}) + "\n").encode("utf-8"), stderr=b"")
+
+        out_skip = self.root / "rw_out_skip"
+        run_skip = _SmallBuilderRunner(repo2, mode="tiny")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc_skip = cli.main(
+                ["run", str(repo2), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--review-when", "auto", "--out", str(out_skip)],
+                which=which, runner=run_skip, admission=LocalAdmission(stream=io.StringIO()),
+                sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc_skip, 0)
+        self.assertEqual(run_skip.reviewer_calls, 0)
+        rep_skip = json.loads((out_skip / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(rep_skip["review_skipped"])
+        self.assertFalse(rep_skip["accepted"])
+
+        # 5. Empty commit triggers review under --review-when auto and stops (exit 1) under --review-when never.
+        repo3 = self.root / "rw_empty_repo"
+        _init_repo(repo3)
+        out_empty = self.root / "rw_out_empty"
+        run_empty = _SmallBuilderRunner(repo3, mode="empty")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc_empty = cli.main(
+                ["run", str(repo3), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--review-when", "never", "--out", str(out_empty)],
+                which=which, runner=run_empty, admission=LocalAdmission(stream=io.StringIO()),
+                sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc_empty, 1)
+        self.assertEqual(run_empty.reviewer_calls, 0)
+        rep_empty = json.loads((out_empty / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep_empty["stop_reason"], "empty_commit")
+
+        # 6. M1 regression: modified binary with NUL on line 1, 12 intervening lines, only last line changed.
+        # Under forced-text .git/info/attributes (*.dat diff), patch has NO NUL and numstat shows 1/1,
+        # yet committed blob scan MUST still detect the binary and route --review-when auto to review!
+        for attr_mode in ("default_attrs", "forced_text_attr"):
+            repo_m1 = self.root / f"rw_m1_{attr_mode}"
+            _init_repo(repo_m1)
+            body_lines = [b"hdr\x00line0\n"] + [f"line{i}\n".encode("ascii") for i in range(1, 13)] + [b"tail-old\n"]
+            (repo_m1 / "data.dat").write_bytes(b"".join(body_lines))
+            _git(repo_m1, "add", "data.dat")
+            _git(repo_m1, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "base bin")
+            if attr_mode == "forced_text_attr":
+                (repo_m1 / ".git" / "info" / "attributes").write_text("*.dat diff\n", encoding="utf-8")
+
+            class _TailEditRunner:
+                def __init__(self, target: Path) -> None:
+                    self.target = target
+                    self.reviewer_calls = 0
+
+                def run(self, argv, *, cwd, timeout_seconds, env=None) -> ExecResult:
+                    if argv[0].endswith("codex"):
+                        new_lines = [b"hdr\x00line0\n"] + [f"line{i}\n".encode("ascii") for i in range(1, 13)] + [b"tail-new\n"]
+                        (self.target / "data.dat").write_bytes(b"".join(new_lines))
+                        _git(self.target, "add", "data.dat")
+                        _git(self.target, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "edit tail")
+                        return ExecResult(0, False, 0.1, b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n', b"")
+                    self.reviewer_calls += 1
+                    review_md = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                    nonce = review_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    payload = {
+                        "schema": "sortie.review.v1", "target": {"kind": "commit", "commit": export.git_head(self.target)}, "verdict": "ACCEPT",
+                        "requirements": [{"asked": "x", "status": "met", "where": "data.dat:1"}],
+                        "runs": [{"command": "ok", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                        "findings": [], "prior": [], "examined": ["data.dat"], "not_examined": [],
+                    }
+                    body = f"===BEGIN-SORTIE-REVIEW-{nonce}===\n{json.dumps(payload)}\n===END-SORTIE-REVIEW-{nonce}===\n"
+                    return ExecResult(0, False, 0.1, (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": body}) + "\n").encode("utf-8"), b"")
+
+            out_m1 = self.root / f"rw_m1_out_{attr_mode}"
+            r_m1 = _TailEditRunner(repo_m1)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_m1 = cli.main(
+                    ["run", str(repo_m1), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--review-when", "auto", "--out", str(out_m1)],
+                    which=which, runner=r_m1, admission=LocalAdmission(stream=io.StringIO()),
+                    sandbox_check=lambda seat, **_kw: seat,
+                )
+            self.assertEqual(rc_m1, 0, attr_mode)
+            self.assertEqual(r_m1.reviewer_calls, 1, attr_mode)
+            rep_m1 = json.loads((out_m1 / "report.json").read_text(encoding="utf-8"))
+            self.assertNotIn("review_skipped", rep_m1, attr_mode)
+            self.assertIn("binary_files_changed", rep_m1["review_gate"]["reasons"], attr_mode)
+            if attr_mode == "forced_text_attr":
+                self.assertEqual(rep_m1["review_gate"]["observed"]["binary_files"], 0)
+                self.assertFalse(rep_m1["review_gate"]["observed"].get("patch_has_nul", False))
+                self.assertTrue(rep_m1["review_gate"]["observed"]["blob_has_nul"])
+
+        # 7. R2-M1 & R1-m1 real-staging regression: persistent git_diff_numstat failure with RealGitOps.
+        # Default (omitted policy) and explicit always stop at host_error with 0 reviews;
+        # auto carries the unavailable summary through real stage_review_copy, renders HOST.md unavailable, and reviews once.
+        from unittest import mock
+        for label, extra_cli, expect_accept in (
+            ("omitted", [], False),
+            ("explicit_always", ["--review-when", "always"], False),
+            ("auto", ["--review-when", "auto"], True),
+        ):
+            repo_ns = self.root / f"rw_ns_{label}"
+            _init_repo(repo_ns)
+            out_ns = self.root / f"rw_ns_out_{label}"
+            seen_host_md: list[str] = []
+
+            class _NumstatProbeRunner:
+                def __init__(self, target: Path) -> None:
+                    self.target = target
+                    self.reviewer_calls = 0
+
+                def run(self, argv, *, cwd, timeout_seconds, env=None) -> ExecResult:
+                    if argv[0].endswith("codex"):
+                        (self.target / "app.py").write_text("def add(a, b):\n    # one line\n    return a + b\n", encoding="utf-8")
+                        _git(self.target, "add", "app.py")
+                        _git(self.target, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "tiny")
+                        return ExecResult(0, False, 0.1, b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n', b"")
+                    self.reviewer_calls += 1
+                    seen_host_md.append((Path(cwd) / "evidence" / "HOST.md").read_text(encoding="utf-8"))
+                    review_md = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                    nonce = review_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    payload = {
+                        "schema": "sortie.review.v1", "target": {"kind": "commit", "commit": export.git_head(self.target)}, "verdict": "ACCEPT",
+                        "requirements": [{"asked": "x", "status": "met", "where": "app.py:1"}],
+                        "runs": [{"command": "ok", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                        "findings": [], "prior": [], "examined": ["app.py"], "not_examined": [],
+                    }
+                    body = f"===BEGIN-SORTIE-REVIEW-{nonce}===\n{json.dumps(payload)}\n===END-SORTIE-REVIEW-{nonce}===\n"
+                    return ExecResult(0, False, 0.1, (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": body}) + "\n").encode("utf-8"), b"")
+
+            r_ns = _NumstatProbeRunner(repo_ns)
+            with (
+                mock.patch.object(export, "git_diff_numstat", side_effect=Refused("persistent numstat failure")),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_ns = cli.main(
+                    ["run", str(repo_ns), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", *extra_cli, "--out", str(out_ns)],
+                    which=which, runner=r_ns, admission=LocalAdmission(stream=io.StringIO()),
+                    sandbox_check=lambda seat, **_kw: seat,
+                )
+            rep_ns = json.loads((out_ns / "report.json").read_text(encoding="utf-8"))
+            if expect_accept:
+                self.assertEqual(rc_ns, 0, label)
+                self.assertEqual(r_ns.reviewer_calls, 1, label)
+                self.assertTrue(rep_ns["accepted"], label)
+                self.assertIn("diff_summary_unavailable", rep_ns["review_gate"]["reasons"], label)
+                self.assertIn("- Diff summary: unavailable (git diff --numstat failed)", seen_host_md[0], label)
+            else:
+                self.assertEqual(rc_ns, 1, label)
+                self.assertEqual(r_ns.reviewer_calls, 0, label)
+                self.assertFalse(rep_ns["accepted"], label)
+                self.assertEqual(rep_ns["stop_reason"], "host_error", label)
+
+    def test_real_git_auto_with_verify_repair_cmd_interaction(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        from sortie_kit import cli
+        from sortie_kit.models import ExecResult, LocalAdmission
+        from sortie_kit.runner import SubprocessRunner
+
+        real_runner = SubprocessRunner()
+        which = lambda name: f"/usr/bin/{name}" if name in ("codex", "claude") else None
+        direction = self.root / "s56_dir.md"
+        direction.write_text("Fix add(a, b) in app.py.\n", encoding="utf-8")
+        verify_cmd = "python3 -c 'import app; assert app.add(2, 3) == 5'"
+
+        def _make_runner(repo: Path, *, c0_passes: bool):
+            class _S56Runner:
+                def __init__(self) -> None:
+                    self.b_calls = 0
+                    self.r_calls = 0
+                    self.v_calls = 0
+
+                def run(self, argv, *, cwd, timeout_seconds, env=None) -> ExecResult:
+                    if argv[0].endswith("codex"):
+                        if self.b_calls == 0:
+                            body = "def add(a, b):\n    # good c0\n    return a + b\n" if c0_passes else "def add(a, b):\n    # buggy c0\n    return a - b\n"
+                        else:
+                            body = "def add(a, b):\n    # fixed c1\n    return a + b\n"
+                        (repo / "app.py").write_text(body, encoding="utf-8")
+                        _git(repo, "add", "app.py")
+                        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", f"c{self.b_calls}")
+                        self.b_calls += 1
+                        return ExecResult(0, False, 0.1, b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n', b"")
+                    if argv[0].endswith("claude"):
+                        verdict = "CHANGES" if self.r_calls == 0 else "ACCEPT"
+                        prior = [] if self.r_calls == 0 else [{"id": "F1", "resolved": True, "reason": "fixed"}]
+                        findings = [{"id": "F1", "severity": "major", "location": "app.py:2", "claim": "subtracts", "evidence": "e", "recommendation": "add", "requirement": 1}] if verdict == "CHANGES" else []
+                        reqs = [{"asked": "add", "status": "not_met" if verdict == "CHANGES" else "met", "where": "app.py:2"}]
+                        self.r_calls += 1
+                        review_md = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                        nonce = review_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                        payload = {
+                            "schema": "sortie.review.v1", "target": {"kind": "commit", "commit": export.git_head(repo)},
+                            "verdict": verdict, "requirements": reqs,
+                            "runs": [{"command": "ok", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                            "findings": findings, "prior": prior, "examined": ["app.py"], "not_examined": [],
+                        }
+                        out_txt = f"===BEGIN-SORTIE-REVIEW-{nonce}===\n{json.dumps(payload)}\n===END-SORTIE-REVIEW-{nonce}===\n"
+                        return ExecResult(0, False, 0.1, (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": out_txt}) + "\n").encode("utf-8"), b"")
+                    self.v_calls += 1
+                    return real_runner.run(argv, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
+            return _S56Runner()
+
+        # 1. Tiny C0 passes real verify_repair_cmd -> clean policy skip (exit 0, 1 verify call, 0 reviews).
+        repo1 = self.root / "s56_skip"
+        _init_repo(repo1)
+        out1 = self.root / "s56_out_skip"
+        runner_skip = _make_runner(repo1, c0_passes=True)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc1 = cli.main(
+                ["run", str(repo1), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--review-when", "auto", "--verify-repair-cmd", verify_cmd, "--out", str(out1)],
+                which=which, runner=runner_skip, admission=LocalAdmission(stream=io.StringIO()), sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(runner_skip.v_calls, 1)
+        self.assertEqual(runner_skip.r_calls, 0)
+        rep1 = json.loads((out1 / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(rep1["review_skipped"])
+        self.assertFalse(rep1["accepted"])
+
+        # 2. Tiny C0 fails real verify_repair_cmd -> triggers review -> repair C1 fixes it -> ACCEPT (C0 baseline reused: 2 verify calls total!).
+        repo2 = self.root / "s56_repair"
+        _init_repo(repo2)
+        out2 = self.root / "s56_out_repair"
+        runner_rep = _make_runner(repo2, c0_passes=False)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc2 = cli.main(
+                ["run", str(repo2), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--review-when", "auto", "--verify-repair-cmd", verify_cmd, "--out", str(out2)],
+                which=which, runner=runner_rep, admission=LocalAdmission(stream=io.StringIO()), sandbox_check=lambda seat, **_kw: seat,
+            )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(runner_rep.v_calls, 2)
+        self.assertEqual(runner_rep.r_calls, 2)
+        rep2 = json.loads((out2 / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(rep2["accepted"])
+        self.assertEqual(rep2["rounds"][0]["verify_gate"]["outcome"], "baseline_failed")
+        self.assertEqual(rep2["rounds"][1]["verify_gate"]["outcome"], "passed")

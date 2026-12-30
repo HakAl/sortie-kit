@@ -19,15 +19,17 @@ class GitOps(Protocol):
     def read_blob(self, repo: Path, oid: str, *, timeout: float = 15.0, max_bytes: int = 8 * 1024 * 1024) -> bytes: ...
     def common_dir(self, repo: Path) -> Path: ...
     def toplevel(self, repo: Path, *, timeout: float = 10.0) -> Path: ...
-    def status(self, repo: Path) -> list[str]: ...
+    def status(self, repo: Path, *, timeout: float = 30.0) -> list[str]: ...
     def diff_numstat(self, repo: Path, base: str, candidate: str) -> dict[str, int]: ...
     def diff_name_status(self, repo: Path, base: str, candidate: str, *, timeout: float = 30.0) -> list[tuple[str, str]]: ...
+    def diff_gate_raw(self, repo: Path, base: str, candidate: str, *, max_patch_bytes: int, include_patch: bool = True, timeout: float = 30.0) -> dict[str, Any]: ...
     def branch_and_commits(self, repo: Path, base: str, candidate: str, *, timeout: float = 5.0) -> tuple[str | None, list[tuple[str, str]] | None]: ...
     def branch_name(self, repo: Path, *, timeout: float = 10.0) -> str: ...
     def restore_commit(self, repo: Path, commit: str, *, expected_branch: str, expected_head: str | None = None, timeout: float = 30.0) -> str: ...
     def init_throwaway_repos(self, handle: Any, *, timeout: float = 5.0) -> bool: ...
     def make_temp(self, repo: Path) -> Any: ...
     def stage_review(self, handle: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def export_candidate(self, handle: Any, *, repo: Path, commit: str, seconds: float = 60.0) -> dict[str, Any]: ...
 
 
 class RealGitOps:
@@ -40,15 +42,26 @@ class RealGitOps:
     def read_blob(self, repo: Path, oid: str, *, timeout: float = 15.0, max_bytes: int = 8 * 1024 * 1024) -> bytes: return git_ops.git_read_blob(repo, oid, timeout=timeout, max_bytes=max_bytes)
     def common_dir(self, repo: Path) -> Path: return export.git_common_dir(repo)
     def toplevel(self, repo: Path, *, timeout: float = 10.0) -> Path: return git_ops.git_toplevel(repo, timeout=timeout)
-    def status(self, repo: Path) -> list[str]: return export.git_status_porcelain(repo)
+    def status(self, repo: Path, *, timeout: float = 30.0) -> list[str]: return export.git_status_porcelain(repo, timeout=timeout)
     def diff_numstat(self, repo: Path, base: str, candidate: str) -> dict[str, int]: return export.git_diff_numstat(repo, base, candidate)
     def diff_name_status(self, repo: Path, base: str, candidate: str, *, timeout: float = 30.0) -> list[tuple[str, str]]: return git_ops.git_diff_name_status(repo, base, candidate, timeout=timeout)
+    def diff_gate_raw(self, repo: Path, base: str, candidate: str, *, max_patch_bytes: int, include_patch: bool = True, timeout: float = 30.0) -> dict[str, Any]: return git_ops.git_diff_gate_raw(repo, base, candidate, max_patch_bytes=max_patch_bytes, include_patch=include_patch, timeout=timeout)
     def branch_and_commits(self, repo: Path, base: str, candidate: str, *, timeout: float = 5.0) -> tuple[str | None, list[tuple[str, str]] | None]: return git_ops.git_branch_and_commits(repo, base, candidate, timeout=timeout)
     def branch_name(self, repo: Path, *, timeout: float = 10.0) -> str: return git_ops.git_branch_name(repo, timeout=timeout)
     def restore_commit(self, repo: Path, commit: str, *, expected_branch: str, expected_head: str | None = None, timeout: float = 30.0) -> str: return git_ops.git_restore_commit(repo, commit, expected_branch=expected_branch, expected_head=expected_head, timeout=timeout)
     def init_throwaway_repos(self, handle: Any, *, timeout: float = 5.0) -> bool: return git_ops.init_throwaway_repos(Path(handle.path), timeout=timeout)
     def make_temp(self, repo: Path) -> temp_dir.TempDir: return temp_dir.make_temp_dir(repo)
     def stage_review(self, handle: Any, **kwargs: Any) -> dict[str, Any]: return export.stage_review_copy(handle, **kwargs)
+    def export_candidate(self, handle: Any, *, repo: Path, commit: str, seconds: float = 60.0) -> dict[str, Any]:
+        handle.unreplaced()
+        assert handle.fd is not None
+        cand_path = os.path.join(handle.path, "candidate")
+        skipped = export.export_commit(repo, commit, "candidate", into_fd=handle.fd, dest_path=cand_path, seconds=seconds)
+        if skipped > 0:
+            raise Refused(f"refusing incomplete export for repair verification ({skipped} path(s) skipped)")
+        os.close(export.mkdir_fd(handle.fd, "tmp", 0o700))
+        handle.unreplaced()
+        return {"path": handle.path, "candidate_path": cand_path, "tmp_path": os.path.join(handle.path, "tmp"), "skipped": 0}
 
 
 def readable_builder_tail(output_form: str | None, b_res: Any, b_unwrapped: usage.Unwrapped) -> list[str]:
@@ -74,12 +87,17 @@ def readable_builder_tail(output_form: str | None, b_res: Any, b_unwrapped: usag
     return [mask.LEFT_OUT] if (out_lines or err_lines) else []
 
 
-def builder_stop_reason(rnd: int, b_res: Any, head_cur: str, base_head: str, prior_commit: str) -> str | None:
+def builder_stop_reason(
+    rnd: int, b_res: Any, head_cur: str, base_head: str, prior_commit: str,
+    *, allow_committed_timeout: bool = False,
+) -> str | None:
     if not b_res.cleanup_confirmed:
         return "builder_cleanup_failed"
     if b_res.error:
         return "builder_failed"
     if b_res.timed_out:
+        if allow_committed_timeout and rnd == 0 and head_cur != base_head:
+            return None
         return "builder_timeout"
     if head_cur == base_head:
         return "builder_failed" if b_res.exit_code != 0 else "no_commit"
@@ -103,3 +121,49 @@ def require_repo_root(git: Any, repo: Path, *, timeout: float = 10.0) -> tuple[P
     if hasattr(git, "common_dir"):
         roots.append(Path(git.common_dir(repo)))
     return tuple(roots)
+
+
+def out_dir_in_working_tree(out_path: Path, repo: Path, git_common: Path | None) -> bool:
+    """Return True if out_path resolves inside repo's working tree (excluding git_common)."""
+    try:
+        out_real = Path(os.path.realpath(out_path))
+        repo_real = Path(os.path.realpath(repo))
+    except OSError:
+        return True
+    if not out_real.is_relative_to(repo_real):
+        return False
+    if git_common is not None:
+        try:
+            if out_real.is_relative_to(Path(os.path.realpath(git_common))):
+                return False
+        except OSError:
+            return True
+    return True
+
+
+def open_run_out_dir(
+    out_dir: Path | None, *, repo: Path, git: Any, run_id: str, forbidden_roots: tuple[Path, ...],
+) -> tuple[Any, Path, bool]:
+    """Open the run OutDir and report (out, out_path, out_in_working_tree)."""
+    from .out_dir import OutDir
+    if out_dir is not None:
+        out = OutDir(out_dir)
+        out_path = out_dir if out_dir.is_absolute() else (Path.cwd() / out_dir)
+        git_common = forbidden_roots[-1] if hasattr(git, "common_dir") and forbidden_roots else None
+        return out, out_path, out_dir_in_working_tree(out_path, repo, git_common)
+    common = git.common_dir(repo)
+    out_path = common / "sortie" / "runs" / run_id
+    return OutDir(out_path, anchor=common), out_path, False
+
+
+def resolve_round0_commit(
+    git: Any, repo: Path, *, head_cur: str, initial_branch: str, timeout: float,
+) -> str | None:
+    """Return head_cur if round 0 remained on initial_branch (or branch_name is unavailable), else None."""
+    if not hasattr(git, "branch_name"):
+        return head_cur
+    try:
+        r0_branch = git.branch_name(repo, timeout=timeout)
+    except (Refused, OSError):
+        return None
+    return head_cur if r0_branch == initial_branch else None

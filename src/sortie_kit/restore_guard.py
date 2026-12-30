@@ -97,6 +97,20 @@ def _compat_record_allows_restore(rec: Any) -> bool:
     return True
 
 
+def _verify_record_allows_restore(rec: Any) -> bool:
+    if rec is None:
+        return True
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("completed") is not True or rec.get("interrupted") is True or rec.get("mutated_live_repo") is True:
+        return False
+    if rec.get("launched") is True and (rec.get("cleanup_confirmed") is not True or rec.get("mutation_checked") is not True):
+        return False
+    if rec.get("scratch_created") is True and rec.get("scratch_removed") is not True:
+        return False
+    return True
+
+
 def restore_initial_commit_if_safe(
     *,
     repo: Path, git: Any, candidate_head: str, final_commit: str, initial_branch: str,
@@ -104,8 +118,9 @@ def restore_initial_commit_if_safe(
     run_deadline: float, clock: Any, scope: RepairScope | None = None,
     had_protected_dirt: bool = False, had_identity_drift: bool = False,
     compat_preflight: dict[str, Any] | None = None,
+    started_dirty: bool = False, out_in_working_tree: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Independently decide whether restoring candidate_head on an unaccepted --review-existing run is safe."""
+    """Independently decide whether restoring candidate_head after unaccepted repair rounds is safe."""
     preserve_fields: dict[str, Any] = {"initial_commit": candidate_head}
     if not any(not r.get("supplied") for r in rounds):
         return final_commit, preserve_fields
@@ -128,9 +143,10 @@ def restore_initial_commit_if_safe(
     compat_clean = _compat_record_allows_restore(compat_preflight) and all(
         _compat_record_allows_restore(r.get("compatibility_check")) for r in rounds
     )
+    verify_clean = all(_verify_record_allows_restore(r.get("verify_gate")) for r in rounds)
     all_clean = (
         not interrupted and host_error is None and not had_protected_dirt and not had_identity_drift
-        and checks_clean and reviews_clean and compat_clean
+        and checks_clean and reviews_clean and compat_clean and verify_clean
         and stop_reason not in ("repo_mutated", "repair_auth_stale", "repair_protected_path_dirty", "repair_protected_path_unverified")
         and all(r.get("builder_cleanup_confirmed") is True for r in rounds if not r.get("supplied"))
     )
@@ -144,6 +160,15 @@ def restore_initial_commit_if_safe(
                 pass
             except KeyboardInterrupt:
                 preserve_fields["restore_interrupted"] = True
+        return final_commit, preserve_fields
+
+    if started_dirty:
+        preserve_fields["preserved_initial_commit"] = False
+        preserve_fields["preserve_skipped_reason"] = "repository had uncommitted or untracked changes before run started"
+        return final_commit, preserve_fields
+    if out_in_working_tree:
+        preserve_fields["preserved_initial_commit"] = False
+        preserve_fields["preserve_skipped_reason"] = "output directory is inside the repository working tree; skipping commit restoration"
         return final_commit, preserve_fields
 
     reset_started = False
@@ -195,6 +220,22 @@ def restore_initial_commit_if_safe(
                 return live_head, preserve_fields
 
         if final_commit == candidate_head and live_head == candidate_head:
+            if run_deadline - clock() <= 0:
+                preserve_fields["preserved_initial_commit"] = False
+                preserve_fields["preserve_skipped_reason"] = "deadline exhausted before restoration"
+                return candidate_head, preserve_fields
+            try:
+                st_lines = git.status(repo)
+            except (Refused, OSError) as exc:
+                preserve_fields["preserved_initial_commit"] = False
+                preserve_fields["preserve_error"] = mask_line(str(exc), max_len=300)
+                return candidate_head, preserve_fields
+            if any(not line.startswith("?? ") for line in st_lines):
+                preserve_fields["preserved_initial_commit"] = False
+                preserve_fields["preserve_skipped_reason"] = "tracked or staged edits left in working tree; commit not preserved cleanly"
+                return candidate_head, preserve_fields
+            if st_lines:
+                preserve_fields["leftover_untracked_paths"] = [mask_line(p, max_len=200) for p in st_lines[:32]]
             preserve_fields["preserved_initial_commit"] = True
             return candidate_head, preserve_fields
 

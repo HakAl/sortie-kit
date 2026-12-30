@@ -9,7 +9,7 @@ import sys
 import time
 from typing import Any, Callable, TextIO
 
-from . import agents, compat_phase, loop_git, mask, protected_paths, repair_auth, report as report_mod, restore_guard, review, review_phase, seat_env, usage
+from . import agents, compat_phase, loop_git, mask, protected_paths, repair_auth, report as report_mod, restore_guard, review, review_gate, review_phase, seat_env, usage, verify_gate
 from .loop_git import GitOps, RealGitOps
 from .models import REPORT_SCHEMA, Admission, LocalAdmission, Refused, RunConfig, format_duration, validate_test_cmd
 from .runner import Runner, SubprocessRunner
@@ -45,6 +45,8 @@ def run_loop(
     git = git_ops or RealGitOps()
     admit = admission or LocalAdmission()
     validate_test_cmd(config.test_cmd)
+    review_gate.validate_review_policy(config)
+    verify_gate.validate_verify_config(config)
     pass_env = seat_env.validate_pass_env(config.pass_env)
     seat_env.validate_seat_env(config.builder)
     seat_env.validate_seat_env(config.reviewer)
@@ -93,6 +95,8 @@ def run_loop(
         and preloaded_compat_preflight is not None
         and not preloaded_compat_preflight.ok
     )
+    started_dirty = False
+    initial_untracked: frozenset[str] | None = None
     if scope_error is None and not compat_pf_failed:
         if supplied_mode:
             if candidate_head == base_head:
@@ -107,6 +111,8 @@ def run_loop(
             _preflight_rem()
         else:
             git.check_export_bounds(repo, base_head, timeout=min(15.0, _preflight_rem()))
+            if not config.dry_run or config.review_when == "never":
+                started_dirty, initial_untracked = review_gate.check_preflight_status(git, repo, review_when=config.review_when)
 
     started_at = utc_now()
     run_id = (
@@ -141,29 +147,17 @@ def run_loop(
             )
             protected_paths.check_out_dir_overlap(config.out_dir, repo, raw_decl, refuse_any_in_repo=raw_unparseable)
     if config.dry_run:
-        return {
-            "schema": REPORT_SCHEMA, "run_id": run_id, "dry_run": True,
-            "repo": str(repo), "direction": str(direction_path),
-            "base_head": base_head, "final_commit": candidate_head,
-            **supplied_fields, **scope_fields, **compat_fields,
-            **({"pass_env": list(pass_env)} if pass_env else {}),
-            "accepted": False, "accepted_not_checked": 0, "accepted_disclosed": 0,
-            "stop_reason": "dry_run", "admission": admit_record,
-            "builder": config.builder.to_dict(),
-            "reviewer": _reviewer_report_dict(config, []),
-            "same_family_review": config.same_family_review,
-            "rounds_completed": 0, "repair_rounds": 0,
-            "total_elapsed_seconds": 0.0, "total_builder_seconds": 0.0, "total_review_seconds": 0.0,
-            "rounds": [],
-        }
+        return report_mod.build_dry_run_report(
+            schema=REPORT_SCHEMA, run_id=run_id, repo=repo, direction_path=direction_path,
+            base_head=base_head, candidate_head=candidate_head,
+            extra_fields={**supplied_fields, **scope_fields, **compat_fields},
+            pass_env=pass_env, admit_record=admit_record, builder_dict=config.builder.to_dict(),
+            reviewer_dict=_reviewer_report_dict(config, []), same_family_review=config.same_family_review,
+        )
 
-    if config.out_dir is not None:
-        out = report_mod.OutDir(config.out_dir)
-        out_path = config.out_dir if config.out_dir.is_absolute() else (Path.cwd() / config.out_dir)
-    else:
-        common = git.common_dir(repo)
-        out_path = common / "sortie" / "runs" / run_id
-        out = report_mod.OutDir(out_path, anchor=common)
+    out, out_path, out_in_working_tree = loop_git.open_run_out_dir(
+        config.out_dir, repo=repo, git=git, run_id=run_id, forbidden_roots=forbidden_roots,
+    )
     _emit(progress, f"[sortie] output: {out_path}")
 
     rounds: list[dict[str, Any]] = []
@@ -175,7 +169,10 @@ def run_loop(
     stop_reason = ""
     host_error: str | None = None
     unexpected_exc: BaseException | None = None
+    gate_fields: dict[str, Any] = {}
     final_commit = prior_commit = candidate_head
+    round0_commit: str | None = candidate_head if supplied_mode else None
+    verify_baseline_ok: bool | None = None
     prior_findings: list[dict[str, Any]] = []
     builder_prompt = review.render_builder_prompt(direction_text)
     executable_review = config.reviewer.mode == "review-run"
@@ -186,6 +183,34 @@ def run_loop(
     def _add_review_seconds(seconds: float) -> None:
         nonlocal total_review_s
         total_review_s += seconds
+
+    def _live_check(checkpoint: str, *, commit: str, rnd_rec: dict[str, Any], on_accept: bool = False) -> str | None:
+        nonlocal had_identity_drift, had_protected_dirt
+        try:
+            lstop = restore_guard.run_live_checkpoint(
+                repo=repo, commit=commit, scope=scope, git=git, checkpoint=checkpoint,
+                rnd_record=rnd_rec, deadline=min(run_deadline, clock() + 15.0),
+                clock=clock, expected_branch=initial_branch,
+            )
+        except KeyboardInterrupt:
+            if on_accept:
+                rnd_rec["accept_refused_reason"] = "interrupted"
+            raise
+        if lstop is not None:
+            if on_accept:
+                rnd_rec["accept_refused_reason"] = lstop
+            if lstop == "repair_auth_stale":
+                had_identity_drift = True
+            else:
+                had_protected_dirt = True
+        return lstop
+
+    def _run_c0_verify(commit: str, rnd_rec: dict[str, Any]) -> tuple[bool, str | None]:
+        return verify_gate.run_baseline_gate(
+            config=config, repo=repo, commit=commit, rnd_record=rnd_rec, out=out, git=git,
+            run_exec=run_exec, clock=clock, run_deadline=run_deadline, initial_branch=initial_branch,
+            min_phase_budget=MIN_PHASE_BUDGET_SECONDS, progress=progress,
+        )
 
     try:
         try:
@@ -237,9 +262,12 @@ def run_loop(
                     if head_cur != base_head or rnd > 0:
                         final_commit = head_cur
                     dirty_paths = git.status(repo)
-                    diff_stats = git.diff_numstat(repo, base_head, head_cur) if head_cur != base_head else {
-                        "files_touched": 0, "lines_added": 0, "lines_deleted": 0,
-                    }
+                    if head_cur == base_head:
+                        diff_stats = {"files_touched": 0, "lines_added": 0, "lines_deleted": 0}
+                    elif rnd == 0 and config.review_when != "always":
+                        diff_stats = review_gate.safe_diff_numstat(git, repo, base_head, head_cur)
+                    else:
+                        diff_stats = git.diff_numstat(repo, base_head, head_cur)
                     _emit(progress, f"[sortie] round {rnd}: builder done (exit={b_res.exit_code}, timed_out={b_res.timed_out}, {format_duration(b_res.elapsed_seconds)}, head={head_cur[:12]})")
 
                     rnd_record = {
@@ -255,7 +283,10 @@ def run_loop(
                         "diff_stats": diff_stats,
                     }
                     rounds.append(rnd_record)
-                    b_stop = _builder_stop_reason(rnd, b_res, head_cur, base_head, prior_commit)
+                    b_stop = _builder_stop_reason(
+                        rnd, b_res, head_cur, base_head, prior_commit,
+                        allow_committed_timeout=(config.review_when == "auto" and _remaining() >= MIN_PHASE_BUDGET_SECONDS),
+                    )
                     if b_stop is not None:
                         stop_reason = b_stop
                         break
@@ -268,19 +299,32 @@ def run_loop(
                     if pb_stop is not None:
                         stop_reason = pb_stop
                         break
+                    if rnd == 0 and not supplied_mode:
+                        round0_commit = loop_git.resolve_round0_commit(
+                            git, repo, head_cur=head_cur, initial_branch=initial_branch,
+                            timeout=min(10.0, max(1.0, _remaining())),
+                        )
 
-                live_stop = restore_guard.run_live_checkpoint(
-                    repo=repo, commit=head_cur, scope=scope, git=git, checkpoint="pre_review",
-                    rnd_record=rnd_record, deadline=min(run_deadline, clock() + 15.0),
-                    clock=clock, expected_branch=initial_branch,
-                )
+                live_stop = _live_check("pre_review", commit=head_cur, rnd_rec=rnd_record)
                 if live_stop is not None:
-                    if live_stop == "repair_auth_stale":
-                        had_identity_drift = True
-                    else:
-                        had_protected_dirt = True
                     stop_reason = live_stop
                     break
+
+                if rnd == 0 and not supplied_mode and config.review_when != "always":
+                    _pre_v = (lambda: _run_c0_verify(head_cur, rnd_record)) if (config.review_when == "auto" and config.verify_repair_cmd is not None) else None
+                    g_action, g_stop, g_fields, g_v_ok = review_gate.run_round0_gate(
+                        config=config, repo=repo, base_head=base_head, head_cur=head_cur, round0_commit=round0_commit,
+                        b_res=b_res, builder_why=b_unwrapped.why, diff_summary_unavailable=bool(diff_stats.get("unavailable")),
+                        dirty_paths=dirty_paths, initial_untracked=initial_untracked, out_path=out_path,
+                        out_in_working_tree=out_in_working_tree, scope=scope, git=git, run_deadline=run_deadline,
+                        cleanup_reserve=CLEANUP_RESERVE_SECONDS, clock=clock, pre_skip_verify_fn=_pre_v,
+                    )
+                    if g_v_ok is not None:
+                        verify_baseline_ok = g_v_ok
+                    gate_fields.update(g_fields)
+                    if g_action != "review" or config.review_when == "never":
+                        stop_reason = (g_stop or review_gate.STOP_REVIEW_SKIPPED) if g_action == "skip" else (g_stop or "builder_failed")
+                        break
 
                 prev_commit = None if rnd == 0 else prior_commit
                 phase_stop = review_phase.run_review_phase(
@@ -315,21 +359,8 @@ def run_loop(
                     break
                 if rev_entry["verdict"] == "ACCEPT":
                     if scope is not None:
-                        try:
-                            acc_stop = restore_guard.run_live_checkpoint(
-                                repo=repo, commit=head_cur, scope=scope, git=git, checkpoint="pre_accept",
-                                rnd_record=rnd_record, deadline=min(run_deadline, clock() + 15.0),
-                                clock=clock, expected_branch=initial_branch,
-                            )
-                        except KeyboardInterrupt:
-                            rnd_record["accept_refused_reason"] = "interrupted"
-                            raise
+                        acc_stop = _live_check("pre_accept", commit=head_cur, rnd_rec=rnd_record, on_accept=True)
                         if acc_stop is not None:
-                            rnd_record["accept_refused_reason"] = acc_stop
-                            if acc_stop == "repair_auth_stale":
-                                had_identity_drift = True
-                            else:
-                                had_protected_dirt = True
                             stop_reason = acc_stop
                             break
                         if scope.compatibility is not None:
@@ -344,6 +375,19 @@ def run_loop(
                                 had_identity_drift = had_identity_drift or c_drift
                                 stop_reason = c_stop
                                 break
+                    if rnd >= 1 and config.verify_repair_cmd is not None:
+                        v_stop, v_dirt, v_drift = verify_gate.run_accept_gate(
+                            config=config, repo=repo, commit=head_cur, rnd=rnd, rnd_record=rnd_record,
+                            baseline_ok=bool(verify_baseline_ok), scope=scope, out=out, git=git,
+                            run_exec=run_exec, clock=clock, run_deadline=run_deadline,
+                            initial_branch=initial_branch, min_phase_budget=MIN_PHASE_BUDGET_SECONDS,
+                            progress=progress,
+                        )
+                        if v_stop is not None:
+                            had_protected_dirt = had_protected_dirt or v_dirt
+                            had_identity_drift = had_identity_drift or v_drift
+                            stop_reason = v_stop
+                            break
                     accepted = True
                     accepted_not_checked = sum(1 for r in rev_entry["requirements"] if r.get("status") == "not_checked")
                     accepted_disclosed = sum(1 for r in rev_entry["requirements"] if r.get("status") == "disclosed")
@@ -361,17 +405,14 @@ def run_loop(
                 if not auth.authorized:
                     stop_reason = auth.stop_reason or "repair_scope_unresolvable"
                     break
+                if rnd == 0 and config.verify_repair_cmd is not None and verify_baseline_ok is None:
+                    verify_baseline_ok, v_stop = _run_c0_verify(head_cur, rnd_record)
+                    if v_stop is not None:
+                        stop_reason = v_stop
+                        break
                 if scope is not None:
-                    rep_live = restore_guard.run_live_checkpoint(
-                        repo=repo, commit=head_cur, scope=scope, git=git, checkpoint="pre_repair",
-                        rnd_record=rnd_record, deadline=min(run_deadline, clock() + 15.0),
-                        clock=clock, expected_branch=initial_branch,
-                    )
+                    rep_live = _live_check("pre_repair", commit=head_cur, rnd_rec=rnd_record)
                     if rep_live is not None:
-                        if rep_live == "repair_auth_stale":
-                            had_identity_drift = True
-                        else:
-                            had_protected_dirt = True
                         stop_reason = rep_live
                         break
 
@@ -393,14 +434,16 @@ def run_loop(
         finally:
             preserve_fields: dict[str, Any] = {}
             summary_commit = final_commit
-            if supplied_mode and not accepted:
+            restore_target = round0_commit if (round0_commit is not None and (supplied_mode or len(rounds) > 1)) else None
+            if restore_target is not None and not accepted:
                 final_commit, preserve_fields = repair_auth.restore_initial_commit_if_safe(
-                    repo=repo, git=git, candidate_head=candidate_head, final_commit=final_commit,
+                    repo=repo, git=git, candidate_head=restore_target, final_commit=final_commit,
                     initial_branch=initial_branch, rounds=rounds, interrupted=interrupted,
                     host_error=host_error, stop_reason=stop_reason, run_deadline=run_deadline,
                     clock=clock, scope=scope, had_protected_dirt=had_protected_dirt,
                     had_identity_drift=had_identity_drift,
                     compat_preflight=compat_fields.get("compatibility_preflight"),
+                    started_dirty=started_dirty, out_in_working_tree=out_in_working_tree,
                 )
                 if preserve_fields.get("restore_interrupted"):
                     interrupted = True
@@ -421,7 +464,7 @@ def run_loop(
                 "repo": str(repo), "direction": str(direction_path), "out_dir": str(out_path),
                 "started_at": started_at.isoformat(), "finished_at": finished_at.isoformat(),
                 "base_head": base_head, "final_commit": final_commit,
-                **observed_head_field, **supplied_fields, **preserve_fields, **scope_fields, **compat_fields,
+                **observed_head_field, **supplied_fields, **preserve_fields, **scope_fields, **compat_fields, **gate_fields,
                 **({"pass_env": list(pass_env)} if pass_env else {}),
                 "accepted": accepted, "accepted_not_checked": accepted_not_checked,
                 "accepted_disclosed": accepted_disclosed, "stop_reason": stop_reason or "unknown",

@@ -411,7 +411,7 @@ def stage_review_copy(
     temp_dir: TempDir, *, repo: Path, base_commit: str, candidate_commit: str,
     direction_text: str, review_md_text: str, host_md_text: str,
     builder_claim_text: str = "", allow_incomplete: bool = False, seconds: float = 60.0,
-    prior_commit: str | None = None,
+    prior_commit: str | None = None, precomputed_diff_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Populate a TempDir strictly through its dir_fd and verify identity before return."""
     temp_dir.unreplaced()
@@ -426,7 +426,11 @@ def stage_review_copy(
         return r
 
     patch = git_diff_patch(repo, base_commit, candidate_commit, timeout=min(60.0, _rem()))
-    diff_stats = git_diff_numstat(repo, base_commit, candidate_commit)
+    diff_stats = (
+        dict(precomputed_diff_stats)
+        if precomputed_diff_stats is not None
+        else git_diff_numstat(repo, base_commit, candidate_commit)
+    )
     skipped = export_commit(
         repo, candidate_commit, "candidate", into_fd=fd,
         dest_path=os.path.join(temp_dir.path, "candidate"), seconds=_rem(),

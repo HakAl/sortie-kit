@@ -155,6 +155,8 @@ def render_report_md(report: dict[str, Any]) -> str:
     rev_info = report["reviewer"]
     if report["accepted"]:
         outcome = f"ACCEPTED ({', '.join(caveats)})" if caveats else "ACCEPTED"
+    elif report.get("review_skipped") is True and report.get("stop_reason") == "review_skipped_by_policy":
+        outcome = "REVIEW SKIPPED BY POLICY"
     elif summary and summary.get("verdict") in ("BLOCKED", "UNVERIFIED") and report.get("stop_reason") in ("review_blocked", "review_unverified"):
         promo = "; promoted from CHANGES by host" if summary.get("blocked_by_host") else ""
         outcome = f"NOT ACCEPTED (blocked: verification environment could not execute{promo})"
@@ -193,6 +195,14 @@ def render_report_md(report: dict[str, Any]) -> str:
     r_ls = f", local_sockets={'on' if rev_info['local_sockets_enabled'] else 'off'}" if "local_sockets_enabled" in rev_info else ""
     lines.extend([
         f"- Stop reason: `{report['stop_reason']}` (rounds={report['rounds_completed']}, repairs={report['repair_rounds']})",
+        *([f"- Review gate: skipped ({mask_line(str(report.get('review_skip_reason') or ''), max_len=240)})"] if report.get("review_skipped") is True else []),
+        *(
+            [
+                f"- Review gate: {mask_line(str(report['review_gate'].get('decision') or 'review'), max_len=40)} "
+                f"({', '.join(mask_line(str(r), max_len=80) for r in (report['review_gate'].get('reasons') or [])[:8])})"
+            ]
+            if isinstance(report.get("review_gate"), dict) and report.get("review_skipped") is not True else []
+        ),
         f"- Builder: `{b_info['agent']}:{b_info['model']}`{b_eff_part}{b_ls} ({b_info['family']})",
         f"- Reviewer: provider=`{provider}`, model={model_disp}, effort=`{effort}`, resolution=`{res_how}`{r_ls} "
         f"({rev_info['family']}, {rev_info['mode']})",
@@ -208,8 +218,15 @@ def render_report_md(report: dict[str, Any]) -> str:
         lines.append(hint_line)
     preserve_note = ""
     if report.get("preserved_initial_commit"):
+        label = "original commit preserved" if report.get("initial_commit_source") == "supplied" else "round 0 commit preserved"
         unacc = report.get("unaccepted_commit")
-        preserve_note = f" (original commit preserved; unaccepted repair `{unacc[:12]}` not kept on HEAD)" if isinstance(unacc, str) and unacc else " (original commit preserved)"
+        if isinstance(unacc, str) and unacc:
+            if unacc == report.get("base_head"):
+                preserve_note = f" ({label}; HEAD had moved back to base `{unacc[:12]}`)"
+            else:
+                preserve_note = f" ({label}; unaccepted repair `{unacc[:12]}` not kept on HEAD)"
+        else:
+            preserve_note = f" ({label})"
     lines.extend([
         f"- Commits: base=`{report['base_head'][:12]}` final=`{report['final_commit'][:12]}`{preserve_note}",
         *([f"- Observed final HEAD: `{str(report['observed_final_head'])[:12]}` (moved after review)"] if report.get("observed_final_head") else []),
@@ -217,7 +234,7 @@ def render_report_md(report: dict[str, Any]) -> str:
         *([f"- Preserve warning: `{report['preserve_error']}`"] if report.get("preserve_error") else []),
         *([f"- Preserve note: {report['preserve_skipped_reason']}"] if report.get("preserve_skipped_reason") else []),
         *([f"- Restore protected check: refused (`{report['restore_protected_check'].get('stop_reason')}`)"] if isinstance(report.get("restore_protected_check"), dict) and not report["restore_protected_check"].get("ok") else []),
-        *([f"- Leftover untracked paths after restore ({len(report['leftover_untracked_paths'])}): {', '.join(_md_code(str(p)) for p in report['leftover_untracked_paths'][:8])}"] if report.get("leftover_untracked_paths") else []),
+        *([f"- Leftover untracked paths ({len(report['leftover_untracked_paths'])}): {', '.join(_md_code(str(p)) for p in report['leftover_untracked_paths'][:8])}"] if report.get("leftover_untracked_paths") else []),
         *(
             [f"- Repair scope: `{report['repair_scope'].get('path', '')}` (sha256=`{str(report['repair_scope'].get('scope_sha256') or '')[:12]}`, protected_behaviors={len(report['repair_scope'].get('protected_behaviors') or [])}, protected_paths={len(report['repair_scope'].get('protected_paths') or [])})"]
             + (["- Protected paths: " + ", ".join(f"{_md_code(mask_line(str(item.get('path') or ''), max_len=160))} ({mask_line(str(item.get('status') or ''), max_len=40)})" for item in (report["repair_scope"].get("protected_path_statuses") or []) if isinstance(item, dict))] if report["repair_scope"].get("protected_path_statuses") else [])
@@ -283,7 +300,10 @@ def render_report_md(report: dict[str, Any]) -> str:
         rnum = rnd["round"]
         commit = (rnd.get("commit") or "")[:12]
         rev = rnd.get("review") or {}
-        verdict = rev.get("verdict") or rev.get("error") or "no review"
+        if not rev and rnum == 0 and report.get("review_skipped") is True:
+            verdict = "review skipped by policy"
+        else:
+            verdict = rev.get("verdict") or rev.get("error") or "no review"
         failed_chks = [c for c in (rnd.get("protected_path_checks") or []) if isinstance(c, dict) and not c.get("ok")]
         acc_refused = rnd.get("accept_refused_reason")
         refused_tag = " (controller refused)" if (verdict == "ACCEPT" and (failed_chks or acc_refused)) else ""
@@ -322,6 +342,20 @@ def render_report_md(report: dict[str, Any]) -> str:
                 f"observed_stdout=`{obs_s}`, expected_stdout=`{exp_s}`, "
                 f"exit={cc.get('exit_code')}, elapsed={format_duration(float(cc.get('elapsed_seconds') or 0.0))})"
             )
+        vg = rnd.get("verify_gate")
+        if isinstance(vg, dict):
+            vg_logs = ", ".join(_md_code(str(vg[k])) for k in ("stdout_log", "stderr_log") if vg.get(k))
+            vg_log_part = f", logs={vg_logs}" if vg_logs else ""
+            lines.append(
+                f"- Verify gate ({mask_line(str(vg.get('phase') or ''), max_len=20)}): "
+                f"`{mask_line(str(vg.get('outcome') or ''), max_len=40)}` "
+                f"(exit={vg.get('exit_code')}, elapsed={format_duration(float(vg.get('elapsed_seconds') or 0.0))}, "
+                f"baseline_ok={vg.get('baseline_ok')}, repair_ok={vg.get('repair_ok')}{vg_log_part})"
+            )
+            if vg.get("error"):
+                lines.append(f"- Verify gate error: `{mask_line(str(vg['error']), max_len=240)}`")
+            elif vg.get("tail"):
+                lines.append(f"- Verify gate tail: `{mask_line(str(vg['tail'][-1]), max_len=200)}`")
         ra = rnd.get("repair_authorization")
         if isinstance(ra, dict) and not ra.get("authorized"):
             lines.append(f"- Repair authorization: stopped (`{ra.get('stop_reason')}`)")
@@ -357,6 +391,27 @@ def render_report_md(report: dict[str, Any]) -> str:
                 lines.append(f"  - [{f['severity']}] `{f['id']}` ({f['location']}): {f['claim']}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def build_dry_run_report(
+    *, schema: str, run_id: str, repo: Path, direction_path: Path, base_head: str,
+    candidate_head: str, extra_fields: dict[str, Any], pass_env: tuple[str, ...],
+    admit_record: dict[str, Any], builder_dict: dict[str, Any], reviewer_dict: dict[str, Any],
+    same_family_review: bool,
+) -> dict[str, Any]:
+    return {
+        "schema": schema, "run_id": run_id, "dry_run": True,
+        "repo": str(repo), "direction": str(direction_path),
+        "base_head": base_head, "final_commit": candidate_head,
+        **extra_fields, **({"pass_env": list(pass_env)} if pass_env else {}),
+        "accepted": False, "accepted_not_checked": 0, "accepted_disclosed": 0,
+        "stop_reason": "dry_run", "admission": admit_record,
+        "builder": builder_dict, "reviewer": reviewer_dict,
+        "same_family_review": same_family_review,
+        "rounds_completed": 0, "repair_rounds": 0,
+        "total_elapsed_seconds": 0.0, "total_builder_seconds": 0.0, "total_review_seconds": 0.0,
+        "rounds": [],
+    }
 
 
 def write_final_reports(out: OutDir, report: dict[str, Any]) -> None:

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import time
+from typing import Any
 
 from .models import Refused
 from .runner import run_command
@@ -351,6 +352,50 @@ def git_diff_name_status(repo: Path, base: str, candidate: str, *, timeout: floa
         (parts[i].decode("ascii", "replace"), parts[i + 1].decode("utf-8", "surrogateescape"))
         for i in range(0, len(parts), 2)
     ]
+
+
+def git_diff_gate_raw(
+    repo: Path,
+    base: str,
+    candidate: str,
+    *,
+    max_patch_bytes: int,
+    include_patch: bool = True,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Run hardened base..candidate diffs for review gating under one shared timeout."""
+    if not COMMIT_RE.fullmatch(base) or not COMMIT_RE.fullmatch(candidate):
+        raise Refused("review gate diff requires full 40-char commit SHAs")
+    if isinstance(max_patch_bytes, bool) or not isinstance(max_patch_bytes, int) or max_patch_bytes < 0 or max_patch_bytes > MAX_DIFF_BYTES:
+        raise Refused(f"invalid max_patch_bytes: {max_patch_bytes!r}")
+    deadline = time.monotonic() + float(timeout)
+    common = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none"]
+
+    def _rem() -> float:
+        r = deadline - time.monotonic()
+        if r <= 0:
+            raise Refused("review gate git inspection timed out")
+        return r
+
+    numstat_raw, _ = git_run(
+        repo, [*common, "--numstat", "-z", base, candidate],
+        timeout=_rem(), max_bytes=4 * 1024 * 1024, allow_truncated=False,
+    )
+    raw_meta, _ = git_run(
+        repo, [*common, "--raw", "-z", "--no-abbrev", base, candidate],
+        timeout=_rem(), max_bytes=4 * 1024 * 1024, allow_truncated=False,
+    )
+    out: dict[str, Any] = {"numstat_raw": numstat_raw, "raw_meta": raw_meta}
+    if include_patch:
+        patch_data, patch_trunc = git_run(
+            repo,
+            [*common, "--unified=3", "--inter-hunk-context=0", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--binary", base, candidate],
+            timeout=_rem(), max_bytes=max(1, max_patch_bytes), allow_truncated=True,
+        )
+        out["patch_bytes"] = len(patch_data)
+        out["patch_truncated"] = patch_trunc
+        out["patch_has_nul"] = b"\x00" in patch_data
+    return out
 
 
 def git_ls_files_index(

@@ -87,7 +87,7 @@
     "--model",
     "{model}",
     "--effort",
-    "xhigh",
+    "high",
     "{prompt}"
   ],
   "review_model": "opus",
@@ -136,7 +136,7 @@
     "--model",
     "{model}",
     "--effort",
-    "xhigh",
+    "high",
     "{prompt}"
   ],
   "review_run_output": "claude-stream"

@@ -8,7 +8,7 @@ import shutil
 import sys
 from typing import Callable
 
-from . import __version__, agents, compat_phase, loop, mask, protected_paths, repair_auth, sandbox_probe, seat_env
+from . import __version__, agents, compat_phase, loop, mask, protected_paths, repair_auth, review_gate, sandbox_probe, seat_env, verify_gate
 from .models import DEFAULT_REVIEW_LIMIT, Refused, RunConfig, parse_duration, validate_test_cmd
 
 
@@ -44,15 +44,21 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--reviewer-reads", action="store_true", help="Use read-only reviewer instead of sandboxed executable reviewer")
     run_p.add_argument("--allow-same-family", action="store_true", help="Allow reviewer from the same model family as builder")
     run_p.add_argument("--family", action="append", default=[], help="Model family override: builder=FAM or reviewer=FAM")
-    run_p.add_argument("--setup-cmd", default=None, help="Optional shell command to prepare candidate/ before executable review")
+    run_p.add_argument("--setup-cmd", default=None, help="Optional shell command to prepare candidate/ before executable review (and before --verify-repair-cmd when enabled)")
     run_p.add_argument("--test-cmd", default=None, help="Optional test command stated in executable REVIEW.md (not run by host)")
+    run_p.add_argument("--verify-repair-cmd", default=None, metavar="CMD", help="Optional host shell command run in disposable candidate/ on C0 and ACCEPTed repairs to veto regressions")
+    run_p.add_argument("--verify-timeout", default=None, metavar="DURATION", help=f"Per-command timeout for --verify-repair-cmd (default: {verify_gate.DEFAULT_VERIFY_TIMEOUT})")
     run_p.add_argument("--out", type=Path, default=None, help="Output directory for logs and reports")
     ls_grp = run_p.add_mutually_exclusive_group()
     ls_grp.add_argument("--local-sockets", dest="local_sockets", action="store_true", default=None, help="Allow local sockets in sandbox (claude default: on, codex default: off, agy: refused)")
     ls_grp.add_argument("--no-local-sockets", dest="local_sockets", action="store_false", help="Keep local sockets off in sandbox")
     run_p.add_argument("--probe-sandbox", action="store_true", help="Run live sandbox socket probe before starting")
-    run_p.add_argument("--pass-env", action="append", default=[], metavar="NAME", help="Pass an exact environment variable name to seats and setup_cmd (repeatable; no patterns or reserved names)")
+    run_p.add_argument("--pass-env", action="append", default=[], metavar="NAME", help="Pass an exact environment variable name to seats, setup_cmd, and verify_repair_cmd (repeatable; no patterns or reserved names)")
     run_p.add_argument("--review-existing", default=None, metavar="BASE", help="Review existing HEAD against BASE commit (skips round 0 build; defaults --max-repairs to 0 unless set explicitly)")
+    run_p.add_argument("--review-when", choices=review_gate.REVIEW_WHEN_CHOICES, default="always", help="When to run review after round 0 build: always (default), auto (skip tiny clean diffs), or never")
+    run_p.add_argument("--review-min-lines", type=int, default=None, metavar="N", help=f"With --review-when auto, minimum changed lines that trigger review (default: {review_gate.DEFAULT_REVIEW_MIN_LINES})")
+    run_p.add_argument("--review-min-bytes", type=int, default=None, metavar="N", help=f"With --review-when auto, minimum patch bytes that trigger review (default: {review_gate.DEFAULT_REVIEW_MIN_BYTES})")
+    run_p.add_argument("--review-max-skip-files", type=int, default=None, metavar="N", help=f"With --review-when auto, maximum touched files allowed to skip review (default: {review_gate.DEFAULT_REVIEW_MAX_SKIP_FILES})")
     run_p.add_argument("--repair-scope", type=Path, default=None, metavar="PATH", help="Optional trusted sortie.repair_scope.v1 JSON file outside the repo (binds protected behaviors and protected paths)")
     run_p.add_argument("--dry-run", action="store_true", help="Validate seats and print exact commands without running")
 
@@ -175,10 +181,25 @@ def _cmd_run(
     max_repairs = (0 if args.review_existing is not None else 2) if args.max_repairs is None else args.max_repairs
     if max_repairs < 0 or max_repairs > 10:
         raise Refused("--max-repairs must be between 0 and 10")
+    review_when = getattr(args, "review_when", "always")
+    review_min_lines = getattr(args, "review_min_lines", None)
+    review_min_bytes = getattr(args, "review_min_bytes", None)
+    review_max_skip_files = getattr(args, "review_max_skip_files", None)
+    review_gate.validate_review_policy_args(
+        review_when=review_when, min_lines=review_min_lines, min_bytes=review_min_bytes,
+        max_skip_files=review_max_skip_files, review_existing=args.review_existing,
+        has_repair_scope=(args.repair_scope is not None),
+        has_verify_cmd=(getattr(args, "verify_repair_cmd", None) is not None),
+    )
     families = _parse_family_overrides(args.family)
     duration_s = parse_duration(args.duration)
     review_limit_s = parse_duration(args.review_limit)
     test_cmd = validate_test_cmd(args.test_cmd)
+    verify_cmd, verify_timeout_s = verify_gate.validate_verify_args(
+        verify_repair_cmd=getattr(args, "verify_repair_cmd", None),
+        verify_timeout=getattr(args, "verify_timeout", None),
+        max_repairs=max_repairs,
+    )
     pass_env = seat_env.validate_pass_env(getattr(args, "pass_env", ()))
     executable_review = not args.reviewer_reads
 
@@ -242,12 +263,19 @@ def _cmd_run(
             )
     if preloaded_scope_error is None and (preloaded_compat_preflight is None or preloaded_compat_preflight.ok):
         for idx, seat in enumerate((builder, reviewer)):
+            want_probe_flag = bool(getattr(args, "probe_sandbox", False))
+            skip_rev_probe = idx == 1 and review_when == "never" and not want_probe_flag
             want_codex_proxy = _needs_live_proxy_probe(seat, requested_ls)
-            live_flag = probe_all or (not is_dry and want_codex_proxy)
+            live_flag = False if skip_rev_probe else (probe_all or (not is_dry and want_codex_proxy))
             if callable(sandbox_check):
                 seat = sandbox_check(seat, requested=requested_ls, live_probe=live_flag)
-            elif is_dry and want_codex_proxy:
-                seat = sandbox_probe.replace(seat, local_sockets_enabled=False, local_sockets_note="codex experimental network_proxy is probed at run start (closed sandbox shown in dry-run)")
+            elif (is_dry or skip_rev_probe) and want_codex_proxy:
+                note = (
+                    "review skipped (--review-when never); reviewer sandbox not probed"
+                    if skip_rev_probe
+                    else "codex experimental network_proxy is probed at run start (closed sandbox shown in dry-run)"
+                )
+                seat = sandbox_probe.replace(seat, local_sockets_enabled=False, local_sockets_note=note)
             else:
                 seat = sandbox_probe.prepare_seat_sandbox(
                     seat, requested=requested_ls, runner=runner,
@@ -263,6 +291,9 @@ def _cmd_run(
         max_repairs=max_repairs, setup_cmd=args.setup_cmd, test_cmd=test_cmd, out_dir=args.out,
         dry_run=is_dry, same_family_review=same_family, review_existing_base=args.review_existing,
         pass_env=pass_env, repair_scope_path=args.repair_scope, repair_scope=loaded_scope,
+        verify_repair_cmd=verify_cmd, verify_timeout_seconds=verify_timeout_s,
+        review_when=review_when, review_min_lines=review_min_lines,
+        review_min_bytes=review_min_bytes, review_max_skip_files=review_max_skip_files,
     )
     report = loop.run_loop(
         config, runner=runner, git_ops=git_ops, admission=admission,
@@ -278,7 +309,12 @@ def _cmd_run(
             f"sortie: warning: accepted with {nc} not_checked, {disc} disclosed requirement(s); review report before merging",
             file=sys.stderr,
         )
-    return 0 if report.get("accepted") else 1
+    skip_ok = (
+        report.get("review_skipped") is True
+        and report.get("stop_reason") == review_gate.STOP_REVIEW_SKIPPED
+        and not report.get("host_error")
+    )
+    return 0 if (report.get("accepted") is True or skip_ok) else 1
 
 
 def _needs_live_proxy_probe(seat, requested_ls: bool | None) -> bool:

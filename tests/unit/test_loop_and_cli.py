@@ -326,8 +326,8 @@ class LoopAndCliTests(unittest.TestCase):
     def test_live_repo_mutation_fails_closed_and_removes_scratch(self) -> None:
         clock = FakeClock()
         nonces = iter(["runid002", "nonce000"])
-        # status calls: after builder ([]), before review ([]), after review ([" M a.py"])
-        git = FakeGitOps([BASE, C1, C1, C1], statuses=[[], [], [" M a.py"]])
+        # status calls: preflight ([]), after builder ([]), before review ([]), after review ([" M a.py"])
+        git = FakeGitOps([BASE, C1, C1, C1], statuses=[[], [], [], [" M a.py"]])
         runner = FakeRunner([
             ExecResult(0, False, 10.0, _codex_stdout("built"), b""),
             ExecResult(0, False, 5.0, _claude_stdout(_review_payload(C1, "nonce000", verdict="ACCEPT")), b""),
@@ -877,7 +877,9 @@ class LoopAndCliTests(unittest.TestCase):
             progress=io.StringIO(),
         )
         self.assertEqual(rep_to["stop_reason"], "builder_timeout")
-        self.assertEqual(rep_to["final_commit"], C2)
+        self.assertEqual(rep_to["final_commit"], C1)
+        self.assertEqual(rep_to["unaccepted_commit"], C2)
+        self.assertTrue(rep_to["preserved_initial_commit"])
         self.assertIsNone(rep_to["final_review_summary"])
         disk_to = json.loads((out_to / "report.json").read_text(encoding="utf-8"))
         self.assertIsNone(disk_to["final_review_summary"])
@@ -1731,7 +1733,7 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertEqual(len(runner_ok.calls), 3)
         self.assertEqual(runner_ok.calls[1]["argv"], ["/bin/sh", "-c", "ln -s /prepared/.venv .venv"])
         self.assertIn("--effort", runner_ok.calls[2]["argv"])
-        self.assertEqual(runner_ok.calls[2]["argv"][runner_ok.calls[2]["argv"].index("--effort") + 1], "xhigh")
+        self.assertEqual(runner_ok.calls[2]["argv"][runner_ok.calls[2]["argv"].index("--effort") + 1], "high")
         # Both initial staged REVIEW.md and post-setup refreshed REVIEW.md carry the verbatim test-cmd line.
         self.assertIn(expected_line, git_ok.staged_calls[0]["review_md_text"])
         self.assertIsNotNone(runner_ok.refreshed_review_md)
@@ -1748,7 +1750,7 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn("(stated in REVIEW.md; not run by host)", test_lines_exec[0])
         self.assertNotIn("would be stated", test_lines_exec[0])
         self.assertNotIn("plainsecret99", admit_text)
-        self.assertIn("--effort xhigh", admit_text)
+        self.assertIn("--effort high", admit_text)
         rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(rep["admission"].get("setup_cmd"), "ln -s /prepared/.venv .venv")
         self.assertIn("test_cmd", rep["admission"])
@@ -1756,7 +1758,7 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn(mask.LEFT_OUT, rep["admission"]["test_cmd"])
         self.assertEqual(rep["reviewer"]["model"], "opus")
         self.assertEqual(rep["reviewer"]["model_resolution"], "alias")
-        self.assertEqual(rep["reviewer"]["effort"], "xhigh")
+        self.assertEqual(rep["reviewer"]["effort"], "high")
         self.assertNotIn("outcome", rep["reviewer"])
         self.assertNotIn("override_hint", rep["reviewer"])
         self.assertEqual(rep["reviewer"]["model_id_status"], "alias opus, id not observed")
@@ -1764,7 +1766,7 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn("--effort", rep["reviewer"]["argv_template"])
         self.assertEqual(
             rep["reviewer"]["argv_template"][rep["reviewer"]["argv_template"].index("--effort") + 1],
-            "xhigh",
+            "high",
         )
 
         # 3. Read-only mode: --setup-cmd and --test-cmd are ignored in admission/report and omitted from REVIEW.md.
@@ -1791,7 +1793,7 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn("(ignored in read-only review)", test_lines_ro[0])
         self.assertNotIn("stated in REVIEW.md", test_lines_ro[0])
         self.assertNotIn("would", test_lines_ro[0])
-        self.assertIn("--effort xhigh", admit_ro_text)
+        self.assertIn("--effort high", admit_ro_text)
         ro_seat = Seat("reviewer", "claude", "claude-sonnet-5-5", "claude", "review-read", "/usr/bin/claude", ("--effort", "xhigh", "{prompt}"), "claude-stream")
         admit_rec_ro = LocalAdmission(stream=io.StringIO()).authorize(
             self._config(reviewer=ro_seat, setup_cmd="ln -s /prepared/.venv .venv", test_cmd=".venv/bin/pytest -q")
@@ -1887,11 +1889,12 @@ class LoopAndCliTests(unittest.TestCase):
 
         # 1. Dry-run prints effective provider, model, effort, resolution with zero API calls.
         for label, extra_args, exp in (
-            ("alias", ["--builder", "codex:gpt-6.1-sol"], ("claude", "opus", "xhigh", "alias")),
-            ("pin-codex", ["--builder", "claude"], ("codex", "gpt-6.1-sol", "xhigh", "pin")),
-            ("pin-agy", ["--builder", "claude", "--reviewer", "agy"], ("agy", "gemini-4-neon-high", "high", "pin")),
-            ("pin-agy-ro", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], ("agy", "gemini-4-neon-high", "high", "pin")),
-            ("explicit", ["--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5"], ("claude", "claude-sonnet-5-5", "xhigh", "explicit")),
+            ("alias", ["--builder", "codex:gpt-6.1-sol"], ("claude", "opus", "high", "alias")),
+            ("pin-codex", ["--builder", "claude"], ("codex", "gpt-6.3-astra", "medium", "pin")),
+            ("pin-agy", ["--builder", "claude", "--reviewer", "agy"], ("agy", "gemini-4-neon-medium", "medium", "pin")),
+            ("pin-agy-ro", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], ("agy", "gemini-4-neon-medium", "medium", "pin")),
+            ("explicit", ["--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5"], ("claude", "claude-sonnet-5-5", "high", "explicit")),
+            ("explicit-codex", ["--builder", "claude", "--reviewer", "codex:gpt-6.1-sol"], ("codex", "gpt-6.1-sol", "medium", "explicit")),
         ):
             buf = io.StringIO()
             rc = cli.main(
@@ -1939,12 +1942,12 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertEqual(rep_obs["reviewer"].get("observed_model"), "claude-opus-5-5")
         self.assertEqual(rep_obs["reviewer"].get("observed_models"), ["claude-opus-5-5"])
         self.assertEqual(rep_obs["reviewer"].get("observed_models_by_round"), [{"round": 0, "models": ["claude-opus-5-5"]}])
-        self.assertEqual(rep_obs["reviewer"]["effort"], "xhigh")
+        self.assertEqual(rep_obs["reviewer"]["effort"], "high")
         self.assertEqual(rep_obs["reviewer"]["model_resolution"], "alias")
         self.assertNotIn("outcome", rep_obs["reviewer"])
         self.assertNotIn("override_hint", rep_obs["reviewer"])
         self.assertIn("observed=`claude-opus-5-5`", md_obs)
-        self.assertIn("effort=`xhigh`", md_obs)
+        self.assertIn("effort=`high`", md_obs)
         self.assertIn("resolution=`alias`", md_obs)
         self.assertNotIn("Reviewer outcome:", md_obs)
 
@@ -2163,7 +2166,7 @@ class LoopAndCliTests(unittest.TestCase):
 
         # 2. Failed agy/codex pins record fixed host error + override_hint + log paths.
         for label, extra_args, err_b in (
-            ("agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-neon-high' was not found\n"),
+            ("agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-neon-medium' was not found\n"),
             ("codex", ["--builder", "claude"], b"Error: model not found\n"),
         ):
             out_pin = self.root / f"out-pin-{label}"
@@ -2532,7 +2535,7 @@ class LoopAndCliTests(unittest.TestCase):
             md_rep = (out_p / "report.md").read_text(encoding="utf-8")
             self.assertTrue(rep["accepted"], name)
             self.assertEqual(rep["reviewer"]["mode"], "review-run", name)
-            exp_eff = "high" if name == "agy" else "xhigh"
+            exp_eff = "high" if name == "claude" else "medium"
             self.assertEqual(rep["reviewer"]["effort"], exp_eff, name)
             self.assertIn(f"effort=`{exp_eff}`", md_rep, name)
             staged = g_p.staged_calls[-1]
@@ -3246,3 +3249,311 @@ class LoopAndCliTests(unittest.TestCase):
         )
         self.assertEqual(rc_ord, 0)
         self.assertIn("max_repairs=2", admit_ord.getvalue())
+
+    def test_ordinary_run_guarded_round0_restore_and_vetoes(self) -> None:
+        from sortie_kit import repair_auth, report as report_mod
+        from sortie_kit.models import Refused
+
+        def _changes_payload(commit: str, *, prior: list[dict] | None = None, fid: str = "F1") -> dict:
+            return {
+                "schema": REVIEW_SCHEMA, "verdict": "CHANGES", "target": {"kind": "commit", "commit": commit},
+                "requirements": [{"asked": "fix bug", "status": "not_met", "where": "a.py:1"}],
+                "findings": [] if prior else [{"id": fid, "severity": "major", "location": "a.py:1", "claim": "still broken", "evidence": "pytest failed", "recommendation": "fix", "requirement": 1}],
+                "prior": prior or [], "runs": [{"command": "pytest", "ran": True, "exit_code": 1, "summary": "1 fail", "why": ""}],
+                "examined": ["change.patch"], "not_examined": [],
+            }
+
+        def _make_runner(git_obj: FakeGitOps, *, r0_cleanup: bool = True, r1_cleanup: bool = True, r1_elapsed: float = 2.0, r1_reviews: bool = True):
+            class _R:
+                def __init__(self) -> None:
+                    self.n = 0
+
+                def run(self, argv, *, cwd, timeout_seconds, env=None):
+                    self.n += 1
+                    if self.n == 1:
+                        return ExecResult(0, False, 2.0, _codex_stdout("built r0"), b"", cleanup_confirmed=r0_cleanup)
+                    if self.n == 2:
+                        md = git_obj.staged_calls[0]["review_md_text"]
+                        nonce = md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                        b_m, e_m = review.make_markers(nonce)
+                        return ExecResult(0, False, 2.0, _claude_stdout(f"{b_m}\n{json.dumps(_changes_payload(C1))}\n{e_m}"), b"")
+                    if self.n == 3:
+                        return ExecResult(0, False, r1_elapsed, _codex_stdout("repaired r1"), b"", cleanup_confirmed=r1_cleanup)
+                    if not r1_reviews:
+                        raise AssertionError("unexpected round 1 review call")
+                    md = git_obj.staged_calls[1]["review_md_text"]
+                    nonce = md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    b_m, e_m = review.make_markers(nonce)
+                    p = _changes_payload(C2, prior=[{"id": "F1", "resolved": False, "reason": "still broken"}])
+                    return ExecResult(0, False, 2.0, _claude_stdout(f"{b_m}\n{json.dumps(p)}\n{e_m}"), b"")
+            return _R()
+
+        # 1. Ordinary multi-round max_repairs_exhausted restores C1 and summarizes round 1 review of C2.
+        g1 = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], branch="feature/ord")
+        out1 = self.root / "out-ord-restore"
+        rep1 = loop.run_loop(
+            self._config(max_repairs=1, out_dir=out1),
+            runner=_make_runner(g1), git_ops=g1,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep1["stop_reason"], "max_repairs_exhausted")
+        self.assertEqual(g1.restore_calls, [(C1, "feature/ord")])
+        self.assertEqual(rep1["final_commit"], C1)
+        self.assertEqual(rep1["initial_commit"], C1)
+        self.assertEqual(rep1["unaccepted_commit"], C2)
+        self.assertTrue(rep1["preserved_initial_commit"])
+        self.assertNotIn("initial_commit_source", rep1)
+        self.assertEqual(rep1["final_review_summary"]["round"], 1)
+        md1 = (out1 / "report.md").read_text(encoding="utf-8")
+        self.assertIn(f"round 0 commit preserved; unaccepted repair `{C2[:12]}` not kept on HEAD", md1)
+
+        # 2. Ordinary round 1 resetting HEAD back to BASE restores C1 with base-specific wording.
+        g_base = FakeGitOps([BASE, C1, C1, C1, BASE, BASE], branch="main")
+        out_base = self.root / "out-ord-base"
+        rep_base = loop.run_loop(
+            self._config(max_repairs=1, out_dir=out_base),
+            runner=_make_runner(g_base, r1_reviews=False), git_ops=g_base,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep_base["stop_reason"], "no_commit")
+        self.assertEqual(g_base.restore_calls, [(C1, "main")])
+        self.assertEqual(rep_base["final_commit"], C1)
+        self.assertEqual(rep_base["unaccepted_commit"], BASE)
+        self.assertTrue(rep_base["preserved_initial_commit"])
+        md_base = (out_base / "report.md").read_text(encoding="utf-8")
+        self.assertIn(f"round 0 commit preserved; HEAD had moved back to base `{BASE[:12]}`", md_base)
+        self.assertNotIn("unaccepted repair", md_base)
+
+        # 3. Round-0 branch switch (scope=None) leaves round0_commit unset: no restore even if round 1 switches back.
+        g_sw = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], branch="main")
+        br_seq = iter(["main", "other-branch"])
+        g_sw.branch_name = lambda repo, *, timeout=10.0: next(br_seq, "main")  # type: ignore[method-assign]
+        rep_sw = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.root / "out-ord-r0-switch"),
+            runner=_make_runner(g_sw), git_ops=g_sw,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep_sw["stop_reason"], "max_repairs_exhausted")
+        self.assertEqual(g_sw.restore_calls, [])
+        self.assertEqual(rep_sw["final_commit"], C2)
+        self.assertNotIn("preserved_initial_commit", rep_sw)
+        self.assertNotIn("observed_final_head", rep_sw)
+
+        # 4. Round-0 branch_name Refused is caught (no host_error) and simply skips restoration.
+        g_br_err = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], branch="main")
+        br_calls = {"n": 0}
+        def _flaky_branch(repo, *, timeout=10.0):
+            br_calls["n"] += 1
+            if br_calls["n"] == 2:
+                raise Refused("branch query failed")
+            return "main"
+        g_br_err.branch_name = _flaky_branch  # type: ignore[method-assign]
+        rep_be = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.root / "out-ord-r0-brerr"),
+            runner=_make_runner(g_br_err), git_ops=g_br_err,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep_be["stop_reason"], "max_repairs_exhausted")
+        self.assertIsNone(rep_be["host_error"])
+        self.assertEqual(g_br_err.restore_calls, [])
+
+        # 5. Vetoes: round-1 builder_cleanup_confirmed=False, deadline exhausted, plus direct round-0 cleanup veto.
+        for label, r1c, dur_s, r1_el, exp_reason in (
+            ("r1-cleanup", False, 1800, 2.0, "process cleanup"),
+            ("deadline", True, 120, 120.0, "deadline exhausted"),
+        ):
+            clk = FakeClock()
+            gv = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], branch="main")
+            rv = _make_runner(gv, r1_cleanup=r1c, r1_elapsed=r1_el, r1_reviews=(dur_s > 120))
+            if dur_s == 120:
+                orig_run = rv.run
+                def _adv_run(argv, *, cwd, timeout_seconds, env=None, _o=orig_run, _c=clk):
+                    res = _o(argv, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
+                    _c.advance(res.elapsed_seconds)
+                    return res
+                rv.run = _adv_run  # type: ignore[method-assign]
+            rep_v = loop.run_loop(
+                self._config(max_repairs=1, duration_seconds=dur_s, out_dir=self.root / f"out-ord-veto-{label}"),
+                runner=rv, git_ops=gv, clock=clk,
+                admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+            )
+            self.assertEqual(gv.restore_calls, [], label)
+            self.assertFalse(rep_v["preserved_initial_commit"], label)
+            self.assertIn(exp_reason, rep_v.get("preserve_skipped_reason") or "", label)
+            self.assertEqual(rep_v["final_commit"], C2, label)
+        # Round-0 builder_cleanup_confirmed=False stops at round 0 (no restore); direct restore_guard call also vetoes.
+        g_r0v = FakeGitOps([C2], branch="main")
+        _, pf_r0v = repair_auth.restore_initial_commit_if_safe(
+            repo=self.repo, git=g_r0v, candidate_head=C1, final_commit=C2, initial_branch="main",
+            rounds=[
+                {"round": 0, "builder_cleanup_confirmed": False, "review": {"cleanup_confirmed": True, "mutated_live_repo": False, "launched": True, "mutation_checked": True, "scratch_removed": True}},
+                {"round": 1, "builder_cleanup_confirmed": True},
+            ],
+            interrupted=False, host_error=None, stop_reason="max_repairs_exhausted",
+            run_deadline=100.0, clock=lambda: 0.0,
+        )
+        self.assertEqual(g_r0v.restore_calls, [])
+        self.assertFalse(pf_r0v["preserved_initial_commit"])
+
+        # 6. Single-round ordinary non-accepted (max_repairs=0) does not restore or emit restore keys.
+        g0 = FakeGitOps([BASE, C1, C1, C1], branch="main")
+        rep0 = loop.run_loop(
+            self._config(max_repairs=0, out_dir=self.root / "out-ord-single"),
+            runner=_make_runner(g0), git_ops=g0,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep0["stop_reason"], "max_repairs_exhausted")
+        self.assertEqual(g0.restore_calls, [])
+        self.assertEqual(rep0["final_commit"], C1)
+        self.assertNotIn("preserved_initial_commit", rep0)
+        self.assertNotIn("initial_commit", rep0)
+
+        # 7. Ordinary review_timeout with cleanup_confirmed=False vetoes restore.
+        g_rt = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], branch="main")
+        r_rt_base = _make_runner(g_rt)
+        class _RtRunner:
+            def run(self, argv, *, cwd, timeout_seconds, env=None):
+                if r_rt_base.n == 3:
+                    return ExecResult(None, True, 10.0, b"", b"", cleanup_confirmed=False)
+                return r_rt_base.run(argv, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
+        rep_rt = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.root / "out-ord-rev-timeout"),
+            runner=_RtRunner(), git_ops=g_rt,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep_rt["stop_reason"], "review_timeout")
+        self.assertEqual(g_rt.restore_calls, [])
+        self.assertFalse(rep_rt["preserved_initial_commit"])
+        self.assertEqual(rep_rt["final_commit"], C2)
+
+        # 8. Ordinary HEAD == C1 with untracked-only file on no_new_commit -> preserved_initial_commit=True + leftover_untracked_paths.
+        g_untr = FakeGitOps([BASE, C1, C1, C1, C1, C1], statuses=[[], [], [], [], ["?? scratch_note.txt"], ["?? scratch_note.txt"]], branch="main")
+        rep_untr = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.root / "out-ord-untr"),
+            runner=_make_runner(g_untr, r1_reviews=False), git_ops=g_untr,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep_untr["stop_reason"], "no_new_commit")
+        self.assertEqual(g_untr.restore_calls, [])
+        self.assertTrue(rep_untr["preserved_initial_commit"])
+        self.assertEqual(rep_untr.get("leftover_untracked_paths"), ["?? scratch_note.txt"])
+
+        # 9. Ordinary repair_test_boundary_violation restores C1; pre_restore dirty protected path vetoes restore.
+        import hashlib
+        scope_f = self.root / "ord_scope.json"
+        (self.repo / "tests").mkdir(exist_ok=True)
+        prot_f = self.repo / "tests" / "prot.py"
+        prot_f.write_bytes(b"ok\n")
+        scope_f.write_text(json.dumps({
+            "schema": "sortie.repair_scope.v1",
+            "direction_sha256": hashlib.sha256(self.direction.read_bytes()).hexdigest(),
+            "base_commit": BASE,
+            "protected_paths": ["tests/prot.py"],
+            "protected_behaviors": [],
+        }), encoding="utf-8")
+        oid1 = "a" * 40
+        row_ok = ("100644", oid1, 3, ("tests", "prot.py"))
+
+        def _scope_runner(git_obj: FakeGitOps, *, dirty_prot_on_r1: bool = False):
+            class _SR:
+                def __init__(self) -> None:
+                    self.n = 0
+
+                def run(self, argv, *, cwd, timeout_seconds, env=None):
+                    self.n += 1
+                    if self.n == 1:
+                        git_obj.heads = [C1]
+                        return ExecResult(0, False, 2.0, _codex_stdout("r0"), b"")
+                    if self.n == 2:
+                        md = git_obj.staged_calls[0]["review_md_text"]
+                        nonce = md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                        b_m, e_m = review.make_markers(nonce)
+                        return ExecResult(0, False, 2.0, _claude_stdout(f"{b_m}\n{json.dumps(_changes_payload(C1))}\n{e_m}"), b"")
+                    git_obj.heads = [C2]
+                    if dirty_prot_on_r1:
+                        prot_f.write_bytes(b"uncommitted-prot-edit\n")
+                    return ExecResult(0, False, 2.0, _codex_stdout("r1"), b"")
+            return _SR()
+
+        g_bnd = FakeGitOps([BASE], branch="main")
+        g_bnd.trees_by_commit = {BASE: [row_ok], C1: [row_ok], C2: [row_ok]}
+        g_bnd.index_entries = [("H", "100644", oid1, 0, "tests/prot.py")]
+        g_bnd.blobs_by_oid = {oid1: b"ok\n"}
+        g_bnd.name_status_by_pair = {(C1, C2): [("M", "tests/prot.py")]}
+        rep_bnd = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.root / "out-ord-bnd", repair_scope_path=scope_f),
+            runner=_scope_runner(g_bnd), git_ops=g_bnd,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep_bnd["stop_reason"], "repair_test_boundary_violation")
+        self.assertEqual(g_bnd.restore_calls, [(C1, "main")])
+        self.assertTrue(rep_bnd["preserved_initial_commit"])
+        self.assertEqual(rep_bnd["final_commit"], C1)
+
+        g_pdir = FakeGitOps([BASE], branch="main")
+        g_pdir.trees_by_commit = {BASE: [row_ok], C1: [row_ok], C2: [row_ok]}
+        g_pdir.index_entries = [("H", "100644", oid1, 0, "tests/prot.py")]
+        g_pdir.blobs_by_oid = {oid1: b"ok\n"}
+        g_pdir.name_status_by_pair = {(C1, C2): [("M", "tests/prot.py")]}
+        rep_pdir = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.root / "out-ord-pdir", repair_scope_path=scope_f),
+            runner=_scope_runner(g_pdir, dirty_prot_on_r1=True), git_ops=g_pdir,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep_pdir["stop_reason"], "repair_test_boundary_violation")
+        self.assertEqual(g_pdir.restore_calls, [])
+        self.assertFalse(rep_pdir["preserved_initial_commit"])
+        self.assertIn("pre-restore protected path check failed", rep_pdir.get("preserve_skipped_reason") or "")
+        self.assertEqual(prot_f.read_bytes(), b"uncommitted-prot-edit\n")
+
+        # 10. M1: Ordinary run starting on dirty tree (or preflight status error) vetoes restore cleanly.
+        g_sd = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], statuses=[["?? operator_notes.txt"], []], branch="main")
+        rep_sd = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.root / "out-ord-started-dirty"),
+            runner=_make_runner(g_sd), git_ops=g_sd,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(rep_sd["stop_reason"], "max_repairs_exhausted")
+        self.assertEqual(g_sd.restore_calls, [])
+        self.assertFalse(rep_sd["preserved_initial_commit"])
+        self.assertIn("uncommitted or untracked changes before run started", rep_sd.get("preserve_skipped_reason") or "")
+        self.assertEqual(rep_sd["final_commit"], C2)
+
+        g_se = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], branch="main")
+        st_calls = {"n": 0}
+        def _flaky_status(repo_p):
+            st_calls["n"] += 1
+            if st_calls["n"] == 1:
+                raise Refused("preflight status failed")
+            return []
+        g_se.status = _flaky_status  # type: ignore[method-assign]
+        rep_se = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.root / "out-ord-status-err"),
+            runner=_make_runner(g_se), git_ops=g_se,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(g_se.restore_calls, [])
+        self.assertFalse(rep_se["preserved_initial_commit"])
+        self.assertIn("before run started", rep_se.get("preserve_skipped_reason") or "")
+
+        # 11. M1: --out inside repo working tree vetoes restore; default out_dir=None (<git-common-dir>/sortie/runs/...) still restores.
+        g_in = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], branch="main")
+        rep_in = loop.run_loop(
+            self._config(max_repairs=1, out_dir=self.repo / "in-repo-out"),
+            runner=_make_runner(g_in), git_ops=g_in,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(g_in.restore_calls, [])
+        self.assertFalse(rep_in["preserved_initial_commit"])
+        self.assertIn("output directory is inside the repository working tree", rep_in.get("preserve_skipped_reason") or "")
+        self.assertEqual(rep_in["final_commit"], C2)
+
+        g_def_out = FakeGitOps([BASE, C1, C1, C1, C2, C2, C2], branch="main")
+        rep_def_out = loop.run_loop(
+            self._config(max_repairs=1, out_dir=None),
+            runner=_make_runner(g_def_out), git_ops=g_def_out,
+            admission=LocalAdmission(stream=io.StringIO()), progress=io.StringIO(),
+        )
+        self.assertEqual(g_def_out.restore_calls, [(C1, "main")])
+        self.assertTrue(rep_def_out["preserved_initial_commit"])
+        self.assertEqual(rep_def_out["final_commit"], C1)
