@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import unittest
 
-from sortie_kit import cli, loop, review_gate
+from sortie_kit import cli, loop, review_gate, review_gate_diff
 from sortie_kit.models import (
     REPAIR_SCOPE_SCHEMA, REVIEW_SCHEMA, ExecResult, LocalAdmission, Refused, RunConfig, Seat,
 )
@@ -55,6 +55,7 @@ def _make_gate_raw(
     patch_bytes: int = 120,
     patch_truncated: bool = False,
     patch_has_nul: bool = False,
+    patch_data: bytes | None = None,
 ) -> dict[str, object]:
     """Build numstat_raw + raw_meta from [(add, del, old_m, new_m, status, path), ...]."""
     num_parts: list[bytes] = []
@@ -64,13 +65,30 @@ def _make_gate_raw(
         d_s = "-" if dele is None else str(dele)
         num_parts.append(f"{a_s}\t{d_s}\t{path}".encode("utf-8") + b"\x00")
         meta_parts.append(f":{old_m} {new_m} {OID_A} {OID_B} {st}".encode("ascii") + b"\x00" + path.encode("utf-8") + b"\x00")
-    return {
+    out: dict[str, object] = {
         "numstat_raw": b"".join(num_parts),
         "raw_meta": b"".join(meta_parts),
         "patch_bytes": patch_bytes,
         "patch_truncated": patch_truncated,
         "patch_has_nul": patch_has_nul,
     }
+    if patch_data is not None:
+        out["patch_data"] = patch_data
+    return out
+
+
+def _make_additive_patch(path: str, added_lines: list[str], *, old_oid: str = OID_A, new_oid: str = OID_B, mode: str = "100644") -> bytes:
+    body = "".join(f"+{line}\n" for line in added_lines)
+    return (
+        f"diff --git a/{path} b/{path}\n"
+        f"index {old_oid[:7]}..{new_oid[:7]} {mode}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        f"@@ -1,2 +1,{2 + len(added_lines)} @@\n"
+        " def test_existing():\n"
+        "     assert True\n"
+        f"{body}"
+    ).encode("utf-8")
 
 
 class _FakeTemp:
@@ -858,6 +876,481 @@ class ReviewGateTests(unittest.TestCase):
         self.assertTrue(rep_big["accepted"])
         self.assertEqual(r_big.r_calls, 1)
         self.assertEqual(r_big.v_calls, 0)
+
+    def test_additive_test_source_edits_and_fail_closed_guards(self) -> None:
+        # 1. Path classification separates configs, fixtures/snapshots, helpers/setup/uncovered langs, and covered test source.
+        for src_p in (
+            "tests/test_app.py", "openlibrary/tests/core/test_valkey_cache.py",
+            "pkg/foo_test.go", "src/FooTest.java", "src/app.spec.ts", "tests/tests.rs",
+        ):
+            self.assertTrue(review_gate_diff.is_test_source_path(src_p), src_p)
+        for non_src in (
+            "tests/conftest.py", "pytest.ini", "tests/fixtures/data.py", "tests/fixtures.py",
+            "src/__tests__/__fixtures__/data.js", "testdata/sample.go", "__snapshots__/a.snap",
+            "foo.snap.json", "tests/expected.json", "tests/golden.txt", "tests/helpers.py",
+            "tests/__init__.py", "tests/setup.ts", "src/setupTests.js", "spec/spec_helper.rb",
+            "tests/test_app.rb", "tests/test_app.php", "tests/run.sh", "test.sh",
+        ):
+            self.assertFalse(review_gate_diff.is_test_source_path(non_src), non_src)
+            self.assertTrue(review_gate.is_test_or_fixture_path(non_src), non_src)
+        for fix_p in (
+            "tests/fixtures/data.py", "tests/fixtures.py", "src/__tests__/__fixtures__/data.js",
+            "testdata/sample.go", "__snapshots__/a.snap", "a.snap",
+        ):
+            self.assertTrue(review_gate_diff.is_fixture_or_snapshot_path(fix_p), fix_p)
+
+        # 2. Purely additive unit test in pre-existing test source skips review when within thresholds.
+        clean_lines = ["", "def test_new_case():", "    assert 2 + 2 == 4"]
+        clean_patch = _make_additive_patch("tests/test_app.py", clean_lines)
+        git_ok = _FakeGit(
+            self.repo,
+            gate_raw=_make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_bytes=len(clean_patch), patch_data=clean_patch),
+        )
+        rep_ok, runner_ok, _ = self._run_case(git_ok, review_when="auto")
+        self.assertEqual(runner_ok.reviewer_calls, 0)
+        self.assertTrue(rep_ok["review_skipped"])
+
+        # 2b. Purely additive test with \x0c (form feed) and "\ No newline at end of file" skips cleanly.
+        ff_lines = ["def test_ff():", '    assert "\\x0c" != "\x0c"']
+        ff_patch = _make_additive_patch("tests/test_app.py", ff_lines) + b"\\ No newline at end of file\n"
+        git_ff = _FakeGit(
+            self.repo,
+            gate_raw=_make_gate_raw([(len(ff_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_bytes=len(ff_patch), patch_data=ff_patch),
+        )
+        rep_ff, runner_ff, _ = self._run_case(git_ff, review_when="auto")
+        self.assertEqual(runner_ff.reviewer_calls, 0)
+        self.assertTrue(rep_ff["review_skipped"])
+
+        # 3. Purely additive test above line threshold triggers lines_at_or_above_threshold (not preexisting_test_or_fixture_edited).
+        big_lines = [f"def test_case_{i}(): assert {i} == {i}" for i in range(42)]
+        big_patch = _make_additive_patch("tests/test_app.py", big_lines)
+        git_big = _FakeGit(
+            self.repo,
+            gate_raw=_make_gate_raw([(len(big_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_bytes=len(big_patch), patch_data=big_patch),
+        )
+        rep_big, runner_big, _ = self._run_case(git_big, review_when="auto")
+        self.assertEqual(runner_big.reviewer_calls, 1)
+        self.assertIn("lines_at_or_above_threshold", rep_big["review_gate"]["reasons"])
+        self.assertNotIn("preexisting_test_or_fixture_edited", rep_big["review_gate"]["reasons"])
+
+        # 4. Skip/disable/xfail directives (single-line, qualified, spaced, multiline, real-language paths) trigger review.
+        for target_path, added_directive in (
+            ("tests/test_app.py", "@pytest.mark.skip(reason='later')"),
+            ("tests/test_app.py", "@pytest.mark.xfail"),
+            ("tests/test_app.py", "@unittest.skip('no')"),
+            ("tests/test_app.py", "@unittest. skip('pending')"),
+            ("tests/test_app.py", "    __unittest_skip__ = True"),
+            ("tests/test_app.py", "    __unittest_expecting_failure__ = True"),
+            ("tests/test_app.py", "        raise SkipTest"),
+            ("tests/test_app.py", "@m.skip"),
+            ("tests/test_app.py", "pytest.importorskip('foo')"),
+            ("tests/test_app.py", "__test__ = False"),
+            ("tests/test_app.py", "collect_ignore = ['test_old.py']"),
+            ("pkg/app_test.go", "t.Skip('slow')"),
+            ("pkg/app_test.go", "//go:build ignore"),
+            ("pkg/app_test.go", "// +build ignore"),
+            ("src/app.spec.ts", "it.skip('works', () => {})"),
+            ("src/app.spec.ts", "it.skipIf(true)('works', () => {})"),
+            ("src/app.spec.ts", "it.skip.each([1])('works', () => {})"),
+            ("src/app.spec.ts", "test.failing('broken', () => {})"),
+            ("src/app.spec.ts", "describe.only('subset', () => {})"),
+            ("src/app.spec.ts", "  .skip"),
+            ("src/app.spec.ts", "  skip: true,"),
+            ("src/app.spec.ts", '  "skip": true,'),
+            ("src/app.spec.ts", "  'skip': true,"),
+            ("src/app.spec.ts", '  ["skip"]: true,'),
+            ("src/app.spec.ts", "  skip /* pending */: true,"),
+            ("src/app.spec.ts", '  "skip" /* pending */: true,'),
+            ("src/app.spec.ts", '  [ /* pending */ "skip" ]: true,'),
+            ("src/app.spec.ts", "  skip // pending\r: true,"),
+            ("src/app.spec.ts", "  skip // pending\u2028: true,"),
+            ("src/app.spec.ts", "  skip // pending\u2029: true,"),
+            ("src/app.spec.ts", "  skip\ufeff: true,"),
+            ("src/app.spec.ts", "  skip <!-- pending\r: true,"),
+            ("src/app.spec.ts", "  skip /* unclosed"),
+            ("src/app.spec.ts", "  const x = a / b */"),
+            ("src/app.spec.ts", "  const x = i++ / b */"),
+            ("src/app.spec.ts", '  const s = "a\u2028b"; /*'),
+            ("src/app.spec.ts", "  a.of /1/*"),
+            ("src/app.spec.ts", "  a.return /1/*"),
+            ("src/app.spec.ts", '  const x = of / 1; const s = "a/b"; /*'),
+            ("src/app.spec.mjs", "  const x = a<!--b; /*"),
+            ("src/app.spec.ts", "  assert.match('foo', /^foo.*/); test('a',{skip /*c*/:true},f)"),
+            ("src/app.spec.ts", r"  s.replace(/\//g,''); test('a',{skip /*c*/:true},f)"),
+            ("src/app.spec.ts", r"  s.replace(/\/*/g,''); test('a',{skip /*c*/:true},f)"),
+            ("src/app.spec.ts", "  s.split(/'/); test('a',{skip /*c*/:true},f)"),
+            ("src/app.spec.ts", "  test /* c */ . /* c */ skip("),
+            ("tests/tests.rs", "#[ /* c */ ignore ]"),
+            ("src/FooTest.java", "@org.junit.jupiter.api /* c */ .Disabled"),
+            ("src/app.spec.ts", "test('x', { 'skip': true }, () => {})"),
+            ("src/app.spec.ts", 'describe("g", () => { test("x", { "skip": true }, () => {}); });'),
+            ("src/app.spec.ts", 'describe("g", () => { check("x", { skip: true }, () => {}); });'),
+            ("src/app.spec.ts", 'describe("g", () => { check("x", { skip: true }, existingFn); });'),
+            ("src/app.spec.ts", 'describe("g", () => { check("x", { skip: true }); });'),
+            ("src/app.spec.ts", 'describe("g", () => { Object.assign(options, { skip: true }); });'),
+            ("src/app.spec.ts", 'describe("g", () => { Object.assign(options, { skip: 1 }); });'),
+            ("src/app.spec.ts", 'describe("g", () => { check("x", Object.freeze({ skip: true }), fn); });'),
+            ("src/app.spec.ts", 'describe("g", () => { assert.ok(Object.freeze({ skip: 1 })); });'),
+            ("src/app.spec.ts", 'describe("g", () => { assert.ok(Object.assign(options, structuredClone({ skip: 1 }))); });'),
+            ("src/app.spec.ts", 'describe("g", () => { assert.ok(configure({ skip: 1 })); });'),
+            ("src/app.spec.ts", 'test("p", () => { assert.deepEqual(page({ skip: 2, limit: 2 }), [3, 4]); });'),
+            ("src/app.spec.ts", 'test("p", () => { assert.deepEqual(page({ skip: true }), []); });'),
+            ("src/app.spec.ts", "test('a => { foo(', { skip: true }, () => {})"),
+            ("src/app.spec.ts", "const opts = { skip: true };"),
+            ("src/app.spec.ts", "xit('old', () => {})"),
+            ("src/app.spec.ts", "xdescribe('suite', () => {})"),
+            ("tests/tests.rs", "#[ignore]"),
+            ("tests/tests.rs", "#[cfg(any())]"),
+            ("src/FooTest.java", "@org.junit.jupiter.api.Disabled"),
+            ("src/FooTest.java", "@org.junit.Ignore"),
+            ("src/FooTest.java", "@org.testng.annotations.Test(enabled = false)"),
+            ("src/FooTests.cs", '    Skip = "pending",'),
+            ("src/FooTests.cs", "#if false"),
+        ):
+            p_bytes = _make_additive_patch(target_path, [added_directive])
+            g_dir = _FakeGit(
+                self.repo,
+                gate_raw=_make_gate_raw([(1, 0, "100644", "100644", "M", target_path)], patch_bytes=len(p_bytes), patch_data=p_bytes),
+            )
+            rep_d, runner_d, _ = self._run_case(g_dir, review_when="auto")
+            self.assertEqual(runner_d.reviewer_calls, 1, (target_path, added_directive))
+            self.assertIn("preexisting_test_or_fixture_edited", rep_d["review_gate"]["reasons"], (target_path, added_directive))
+
+        # 4b. Multiline token-span overlap catches directives split across context+added (even when added line alone is benign)
+        #     and resists net-count cancellation when an existing skip in context is broken in the same hunk.
+        ml_py_span_patch = (
+            f"diff --git a/tests/test_app.py b/tests/test_app.py\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/tests/test_app.py\n"
+            "+++ b/tests/test_app.py\n"
+            "@@ -1,3 +1,4 @@\n"
+            " @\n"
+            "+skip\n"
+            " ('split')\n"
+            " def test_a(): pass\n"
+        ).encode("utf-8")
+        ml_rs_span_patch = (
+            f"diff --git a/tests/tests.rs b/tests/tests.rs\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/tests/tests.rs\n"
+            "+++ b/tests/tests.rs\n"
+            "@@ -1,3 +1,4 @@\n"
+            " #[\n"
+            "+  ignore\n"
+            " ]\n"
+            " fn test_a() {}\n"
+        ).encode("utf-8")
+        # Sanity: neither added line alone matches without hunk token-span overlap.
+        self.assertFalse(review_gate_diff.has_test_skip_directive("skip", path="tests/test_app.py"))
+        self.assertFalse(review_gate_diff.has_test_skip_directive("  ignore", path="tests/tests.rs"))
+        net_zero_js_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,4 +1,6 @@\n"
+            " test.skip\n"
+            "+// comment breaking old adjacent paren\n"
+            " ('already_skipped', () => {})\n"
+            " test\n"
+            "+.skip\n"
+            " ('was_failing', () => {})\n"
+        ).encode("utf-8")
+        lone_dot_skip_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,4 +1,5 @@\n"
+            " test\n"
+            "+.skip\n"
+            " \n"
+            " \n"
+            " \n"
+        ).encode("utf-8")
+        mid_tpl_comment_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,3 @@\n"
+            "   end of tpl`;\n"
+            " test('fails', {\n"
+            "+  skip /* pending */: true,\n"
+        ).encode("utf-8")
+        wrap_existing_comment_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,1 +1,3 @@\n"
+            "+/*\n"
+            " test('fails', () => { throw new Error('x'); });\n"
+            "+*/\n"
+        ).encode("utf-8")
+        mid_tpl_line_comment_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,4 @@\n"
+            "   end of tpl`;\n"
+            " test('fails', {\n"
+            "+  skip // pending\n"
+            "+  : true,\n"
+        ).encode("utf-8")
+        mid_tpl_wrap_comment_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,4 @@\n"
+            "   end of tpl`;\n"
+            "+/*\n"
+            " test('fails', () => { throw new Error('x'); });\n"
+            "+*/\n"
+        ).encode("utf-8")
+        mid_tpl_unclosed_comment_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,3 @@\n"
+            "   end of tpl`;\n"
+            "+/*\n"
+            " test('fails', () => { throw new Error('x'); });\n"
+        ).encode("utf-8")
+        multiline_div_unclosed_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,4 @@\n"
+            " const x = a\n"
+            '+/ 2; const s = "a/b"; /*\n'
+            "+const y = 1;\n"
+            " test('fails', () => { throw new Error('x'); });\n"
+        ).encode("utf-8")
+        for label, path_m, patch_m, n_add in (
+            ("multiline_py_span_only", "tests/test_app.py", ml_py_span_patch, 1),
+            ("multiline_rs_span_only", "tests/tests.rs", ml_rs_span_patch, 1),
+            ("net_zero_replaced_skip_js", "src/app.test.js", net_zero_js_patch, 2),
+            ("lone_dot_skip_outside_ctx", "src/app.test.js", lone_dot_skip_patch, 1),
+            ("mid_template_comment_skip", "src/app.test.js", mid_tpl_comment_patch, 1),
+            ("mid_template_line_comment_skip", "src/app.test.js", mid_tpl_line_comment_patch, 2),
+            ("block_comment_wraps_existing_test", "src/app.test.js", wrap_existing_comment_patch, 2),
+            ("mid_template_block_comment_wraps_test", "src/app.test.js", mid_tpl_wrap_comment_patch, 2),
+            ("mid_template_unclosed_block_comment", "src/app.test.js", mid_tpl_unclosed_comment_patch, 1),
+            ("multiline_div_unclosed_block_comment", "src/app.test.js", multiline_div_unclosed_patch, 2),
+        ):
+            g_ml = _FakeGit(
+                self.repo,
+                gate_raw=_make_gate_raw([(n_add, 0, "100644", "100644", "M", path_m)], patch_bytes=len(patch_m), patch_data=patch_m),
+            )
+            rep_ml, runner_ml, _ = self._run_case(g_ml, review_when="auto")
+            self.assertEqual(runner_ml.reviewer_calls, 1, label)
+            self.assertIn("preexisting_test_or_fixture_edited", rep_ml["review_gate"]["reasons"], label)
+
+        ctx_skip_patch = (
+            f"diff --git a/tests/test_app.py b/tests/test_app.py\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/tests/test_app.py\n"
+            "+++ b/tests/test_app.py\n"
+            "@@ -1,3 +1,5 @@\n"
+            " @pytest.mark.skip(reason='old')\n"
+            " def test_old():\n"
+            "     assert False\n"
+            "+def test_new():\n"
+            "+    assert True\n"
+        ).encode("utf-8")
+        ctx_skip_js_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,3 @@\n"
+            " test.skip('old', () => {})\n"
+            " test('ok', () => {})\n"
+            "+test('new_case', () => {})\n"
+        ).encode("utf-8")
+        page_offset_js_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,3 @@\n"
+            " test('ok', () => { assert.equal(1, 1); });\n"
+            "+test('paginates', () => { /* clean */ assert.deepEqual(page({ offset: 2, limit: 2 }), [3, 4]); });\n"
+            " test('after', () => { assert.equal(2, 2); });\n"
+        ).encode("utf-8")
+        jsdoc_inside_block_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,3 +1,4 @@\n"
+            " /**\n"
+            "  * Existing suite doc.\n"
+            "+ * @param a first\n"
+            "  */\n"
+        ).encode("utf-8")
+        new_multiline_jsdoc_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,6 @@\n"
+            " test('ok', () => { assert.equal(1, 1); });\n"
+            "+/**\n"
+            "+ * New case.\n"
+            "+ */\n"
+            "+test('more', () => { assert.equal(2, 2); });\n"
+            " test('after', () => { assert.equal(3, 3); });\n"
+        ).encode("utf-8")
+        # 4c. Full JS/TS line-comment terminator sweep (8 exts x 3 keys x 6 forms x 5 terminators = 720 combos),
+        #     both plain and with NEL (U+0085) inside the comment, plus per-language terminator boundaries.
+        for ext_j in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"):
+            p_j = f"src/app.test{ext_j}"
+            for key_j in ("skip", "todo", "only"):
+                for form_j in (key_j, f"'{key_j}'", f'"{key_j}"', f"`{key_j}`", f"['{key_j}']", f'["{key_j}"]'):
+                    for term_j in ("\n", "\r\n", "\r", "\u2028", "\u2029"):
+                        self.assertTrue(
+                            review_gate_diff.has_test_skip_directive(f"  {form_j} // c{term_j}: true,", path=p_j),
+                            (ext_j, form_j, repr(term_j)),
+                        )
+                        self.assertTrue(
+                            review_gate_diff.has_test_skip_directive(f"  {form_j} // part\u0085two{term_j}: true,", path=p_j),
+                            ("nel_in_comment", ext_j, form_j, repr(term_j)),
+                        )
+        self.assertTrue(review_gate_diff.has_test_skip_directive("  skip <!-- part\u0085two\n: true,", path="src/app.test.js"))
+        self.assertTrue(review_gate_diff.has_test_skip_directive("  skip\n  --> part\u0085two\n: true,", path="src/app.test.js"))
+        self.assertTrue(review_gate_diff.has_test_skip_directive('  Skip // c\u0085= "pending",', path="src/FooTests.cs"))
+        for cs_break in ("\n", "\r", "\u0085", "\u2028", "\u2029"):
+            self.assertTrue(
+                review_gate_diff.has_test_skip_directive(f"const int Marker = 1; // note{cs_break}#if false", path="src/FooTests.cs"),
+                repr(cs_break),
+            )
+            self.assertTrue(
+                review_gate_diff.has_test_skip_directive(f"const int Marker = 1; // note{cs_break}  # if false", path="src/FooTests.cs"),
+                ("spaced", repr(cs_break)),
+            )
+        self.assertFalse(review_gate_diff.has_test_skip_directive('Assert.Equal("foo#if", s);', path="src/FooTests.cs"))
+        for j_line in (
+            r"  @org.junit.jupiter.api // note\u000a.Disabled",
+            r"  @org.junit.jupiter.api // note\u000d.Disabled",
+            r"  @org.junit.jupiter.api // note\uuuu000A.Disabled",
+            r"  @org.junit.jupiter.api // note\u000D.Disabled",
+            r"  @org.junit.jupiter.api // note\\\u000a.Disabled",
+            r"  @org.junit.jupiter.api // note\u005c\u000a.Disabled",
+            r"  @org.junit.jupiter.api // note\u005c\\u000a.Disabled",
+            r"  @org.junit.jupiter.api // note\u005c\\uu000d.Disabled",
+            r"  @org.junit.jupiter.api // note\u005c\\\\u000a.Disabled",
+            r"  @org.junit.jupiter.api // note\u005c\u005c\u000a.Disabled",
+            r"  @org.junit.jupiter.api // note\\\u005c\u000a.Disabled",
+            r"  @\u0044isabled",
+            r"  \u002f* unclosed",
+        ):
+            self.assertTrue(review_gate_diff.has_test_skip_directive(j_line, path="src/FooTest.java"), j_line)
+        self.assertFalse(review_gate_diff.has_test_skip_directive(r'assertEquals("\u00e9", x);', path="src/FooTest.java"))
+        self.assertFalse(review_gate_diff.has_test_skip_directive(r"  // note\\u000a.Disabled", path="src/FooTest.java"))
+        self.assertFalse(review_gate_diff.has_test_skip_directive(r"  // note\u005cu000a.Disabled", path="src/FooTest.java"))
+        self.assertFalse(review_gate_diff.has_test_skip_directive(r"  // note\u005c\\\u000a.Disabled", path="src/FooTest.java"))
+        self.assertFalse(review_gate_diff.has_test_skip_directive(r"  // note\u005c\u005c\\u000a.Disabled", path="src/FooTest.java"))
+        # Java-only: Kotlin does not translate pre-lex Unicode escapes inside comments.
+        self.assertFalse(review_gate_diff.has_test_skip_directive(r"  @org.junit.jupiter.api // note\u000a.Disabled", path="src/FooTest.kt"))
+        self.assertTrue(review_gate_diff.has_test_skip_directive("@org.junit.jupiter.api // part\u2028two\n.Disabled", path="src/FooTest.java"))
+        self.assertTrue(review_gate_diff.has_test_skip_directive("#[ // part\u2028two\n ignore ]", path="tests/tests.rs"))
+        self.assertFalse(review_gate_diff.has_test_skip_directive("assert.match('foo123', /^foo.*/)", path="src/app.test.js"))
+
+        regex_star_slash_js_patch = (
+            f"diff --git a/src/app.test.js b/src/app.test.js\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/src/app.test.js\n"
+            "+++ b/src/app.test.js\n"
+            "@@ -1,2 +1,4 @@\n"
+            " test('ok', () => { assert.equal(1, 1); });\n"
+            "+test('regex', () => { assert.match('foo123', /^foo.*/); });\n"
+            "+test('regex_class', () => { assert.match('ab', /* pat */ /[a/b]*/gi); });\n"
+            " test('after', () => { assert.equal(3, 3); });\n"
+        ).encode("utf-8")
+        for label_c, path_c, patch_c, n_c in (
+            ("ctx_py", "tests/test_app.py", ctx_skip_patch, 2),
+            ("ctx_js", "src/app.test.js", ctx_skip_js_patch, 1),
+            ("page_offset_js", "src/app.test.js", page_offset_js_patch, 1),
+            ("jsdoc_inside_block", "src/app.test.js", jsdoc_inside_block_patch, 1),
+            ("new_multiline_jsdoc", "src/app.test.js", new_multiline_jsdoc_patch, 4),
+            ("regex_star_slash_js", "src/app.test.js", regex_star_slash_js_patch, 2),
+        ):
+            g_ctx = _FakeGit(
+                self.repo,
+                gate_raw=_make_gate_raw([(n_c, 0, "100644", "100644", "M", path_c)], patch_bytes=len(patch_c), patch_data=patch_c),
+            )
+            rep_ctx, runner_ctx, _ = self._run_case(g_ctx, review_when="auto")
+            self.assertEqual(runner_ctx.reviewer_calls, 0, label_c)
+            self.assertTrue(rep_ctx["review_skipped"], label_c)
+
+        # 5. Removals, mode/type changes, parser anomalies (incl. duplicate headers & bad hunk counts),
+        #    bare suffix paths outside tests/, fixtures, helpers/setup, uncovered langs, and configs always flag.
+        del_patch = (
+            f"diff --git a/tests/test_app.py b/tests/test_app.py\n"
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n"
+            "--- a/tests/test_app.py\n"
+            "+++ b/tests/test_app.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def test_existing():\n"
+            "-    assert True\n"
+            "+    assert 1 == 1\n"
+            "+    assert 2 == 2\n"
+        ).encode("utf-8")
+        path_mismatch_patch = clean_patch.replace(b"--- a/tests/test_app.py\n", b"--- a/tests/other.py\n")
+        dup_old_hdr_patch = clean_patch.replace(b"--- a/tests/test_app.py\n", b"--- a/tests/other.py\n--- a/tests/test_app.py\n")
+        dup_new_hdr_patch = clean_patch.replace(b"+++ b/tests/test_app.py\n", b"+++ b/tests/other.py\n+++ b/tests/test_app.py\n")
+        dup_idx_hdr_patch = clean_patch.replace(
+            f"index {OID_A[:7]}..{OID_B[:7]} 100644\n".encode("ascii"),
+            f"index 1111111..2222222 100644\nindex {OID_A[:7]}..{OID_B[:7]} 100644\n".encode("ascii"),
+        )
+        bad_hunk_count_patch = clean_patch.replace(b"@@ -1,2 +1,5 @@\n", b"@@ -1,2 +1,900 @@\n")
+        dup_patch = clean_patch + clean_patch
+        bad_hunk_hdr_patch = clean_patch.replace(b"@@ -1,2 +1,5 @@\n", b"@@ bad hunk @@\n")
+        bad_hunk_line_patch = clean_patch + b"?unexpected\n"
+        bad_raws: list[tuple[str, dict[str, object]]] = [
+            ("deleted_gt_0", _make_gate_raw([(2, 1, "100644", "100644", "M", "tests/test_app.py")], patch_bytes=len(del_patch), patch_data=del_patch)),
+            ("mode_changed", _make_gate_raw([(len(clean_lines), 0, "100644", "100755", "M", "tests/test_app.py")], patch_data=clean_patch)),
+            ("deleted_file", _make_gate_raw([(0, 2, "100644", "000000", "D", "tests/test_app.py")])),
+            ("deleted_bare_suffix_outside_tests", _make_gate_raw([(0, 4, "100644", "000000", "D", "pkg/_test.py")])),
+            ("replaced_bare_spec_outside_tests", _make_gate_raw([(1, 1, "100644", "100644", "M", "pkg/_spec.rb")])),
+            ("edited_dot_test_outside_tests", _make_gate_raw([(1, 0, "100644", "100644", "M", "pkg/.test.js")])),
+            ("type_changed", _make_gate_raw([(1, 0, "100644", "120000", "T", "tests/test_app.py")])),
+            ("missing_patch_data", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")])),
+            ("truncated_patch", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_bytes=len(clean_patch), patch_truncated=True, patch_data=clean_patch)),
+            ("oid_mismatch", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=_make_additive_patch("tests/test_app.py", clean_lines, new_oid="f" * 40))),
+            ("count_mismatch", _make_gate_raw([(len(clean_lines) + 1, 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=clean_patch)),
+            ("old_new_path_mismatch", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=path_mismatch_patch)),
+            ("duplicate_old_path_hdr", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=dup_old_hdr_patch)),
+            ("duplicate_new_path_hdr", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=dup_new_hdr_patch)),
+            ("duplicate_index_hdr", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=dup_idx_hdr_patch)),
+            ("hunk_declared_count_mismatch", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=bad_hunk_count_patch)),
+            ("duplicate_section", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=dup_patch)),
+            ("malformed_hunk_hdr", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=bad_hunk_hdr_patch)),
+            ("unexpected_hunk_prefix", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.py")], patch_data=bad_hunk_line_patch)),
+            ("fixture_dir_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/fixtures/data.py")], patch_data=_make_additive_patch("tests/fixtures/data.py", clean_lines))),
+            ("fixture_file_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/fixtures.py")], patch_data=_make_additive_patch("tests/fixtures.py", clean_lines))),
+            ("jest_fixtures_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "src/__tests__/__fixtures__/data.js")], patch_data=_make_additive_patch("src/__tests__/__fixtures__/data.js", clean_lines))),
+            ("testdata_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "testdata/cases.go")], patch_data=_make_additive_patch("testdata/cases.go", clean_lines))),
+            ("snapshot_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "__snapshots__/a.snap")], patch_data=_make_additive_patch("__snapshots__/a.snap", clean_lines))),
+            ("test_json_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/expected.json")], patch_data=_make_additive_patch("tests/expected.json", clean_lines))),
+            ("helper_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/helpers.py")], patch_data=_make_additive_patch("tests/helpers.py", clean_lines))),
+            ("init_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/__init__.py")], patch_data=_make_additive_patch("tests/__init__.py", clean_lines))),
+            ("setup_tests_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "src/setupTests.js")], patch_data=_make_additive_patch("src/setupTests.js", clean_lines))),
+            ("uncovered_ruby_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/test_app.rb")], patch_data=_make_additive_patch("tests/test_app.rb", clean_lines))),
+            ("shell_test_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "test.sh")], patch_data=_make_additive_patch("test.sh", clean_lines))),
+            ("conftest_mod", _make_gate_raw([(len(clean_lines), 0, "100644", "100644", "M", "tests/conftest.py")], patch_data=_make_additive_patch("tests/conftest.py", clean_lines))),
+        ]
+        for label, g_raw in bad_raws:
+            g_bad = _FakeGit(self.repo, gate_raw=g_raw)
+            rep_b, runner_b, _ = self._run_case(g_bad, review_when="auto")
+            self.assertEqual(runner_b.reviewer_calls, 1, label)
+            self.assertIn("preexisting_test_or_fixture_edited", rep_b["review_gate"]["reasons"], label)
 
 
 if __name__ == "__main__":

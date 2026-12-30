@@ -40,9 +40,9 @@ Each run writes `report.md` and `report.json` under `<git-common-dir>/sortie/run
 
 | Option | What it does |
 | --- | --- |
-| `--reviewer AGENT:MODEL` | Override auto-picked cross-family reviewer (defaults: `claude` `opus` high, `codex` `gpt-6.3-astra` medium, `agy` `gemini-4-neon-medium`) |
+| `--reviewer AGENT:MODEL` | Override auto-picked cross-family reviewer (order: `claude` `opus` high, `agy` `gemini-4-neon-medium`, `codex` `gpt-6.3-astra` medium) |
 | `--setup-cmd` / `--test-cmd` | Prepare the clean scratch export and tell the reviewer how to run tests (`--test-cmd` is never run by the host) |
-| `--review-when always\|auto\|never` | Review every commit (`always`, default), skip small clean non-test diffs (`auto`), or build only (`never`) |
+| `--review-when always\|auto\|never` | Review every commit (`always`, default), skip small clean diffs without altered tests/fixtures (`auto`), or build only (`never`) |
 | `--review-existing BASE` | Review an existing `HEAD` commit against `BASE` without running a round-0 build |
 | `--verify-repair-cmd CMD` | Host-executed regression gate on `C0` and provisionally accepted repairs (restores `C0` on regression) |
 | `--repair-scope PATH` | Pin protected behaviors, file boundaries, and optional Linux behavioral compatibility checks |

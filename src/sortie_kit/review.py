@@ -359,11 +359,19 @@ def parse_review(
         raise Refused("runs must be a list")
     runs_out: list[dict[str, Any]] = []
     for i, item in enumerate(runs_in):
-        if not isinstance(item, dict) or set(item) != {"command", "ran", "exit_code", "summary", "why"}:
+        if not isinstance(item, dict):
+            raise Refused("invalid run entry")
+        keys = set(item)
+        if keys not in (
+            {"command", "ran", "exit_code", "summary", "why"},
+            {"command", "ran", "exit_code", "summary"},
+        ):
             raise Refused("invalid run entry")
         ran = item["ran"]
         if type(ran) is not bool:
             raise Refused("run.ran must be boolean")
+        if not ran and "why" not in item:
+            raise Refused("invalid run entry")
         exit_code = item["exit_code"]
         if not ran and exit_code is not None:
             raise Refused("run.exit_code must be null when ran is false")
@@ -374,7 +382,7 @@ def parse_review(
             "ran": ran,
             "exit_code": exit_code,
             "summary": _req_str(item, "summary", max_len=MAX_LONG, allow_empty=not ran, cut=cut, field=f"runs[{i}].summary"),
-            "why": _req_str(item, "why", max_len=MAX_LONG, allow_empty=ran, cut=cut, field=f"runs[{i}].why"),
+            "why": _req_str(item, "why", max_len=MAX_LONG, allow_empty=ran, cut=cut, field=f"runs[{i}].why") if "why" in item else "",
         })
 
     # Examined / not_examined

@@ -57,8 +57,13 @@ class AgentTests(unittest.TestCase):
     def test_reviewer_model_resolution_pin_validation_and_family_conflicts(self) -> None:
         which = _fake_which({"codex", "claude", "agy"})
         cl_builder = agents.resolve_builder("claude", which=which)
-        codex_rev, same = agents.resolve_reviewer(None, cl_builder, executable_review=True, which=which)
+        # Auto-pick prefers agy ahead of codex for a Claude builder, falling back to codex when agy is absent.
+        auto_agy_rev, same = agents.resolve_reviewer(None, cl_builder, executable_review=True, which=which)
         self.assertFalse(same)
+        self.assertEqual((auto_agy_rev.agent, auto_agy_rev.model, auto_agy_rev.model_resolution, auto_agy_rev.effort, auto_agy_rev.mode), ("agy", "gemini-4-neon-medium", "pin", "medium", "review-run"))
+        which_no_agy = _fake_which({"codex", "claude"})
+        codex_rev, same_fb = agents.resolve_reviewer(None, cl_builder, executable_review=True, which=which_no_agy)
+        self.assertFalse(same_fb)
         self.assertEqual((codex_rev.agent, codex_rev.model, codex_rev.model_resolution, codex_rev.effort), ("codex", "gpt-6.3-astra", "pin", "medium"))
         codex_exp, _ = agents.resolve_reviewer("codex:gpt-6.1-sol", cl_builder, executable_review=True, which=which)
         self.assertEqual((codex_exp.agent, codex_exp.model, codex_exp.model_resolution, codex_exp.effort), ("codex", "gpt-6.1-sol", "explicit", "medium"))
@@ -70,6 +75,11 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((agy_rev.agent, agy_rev.model, agy_rev.model_resolution, agy_rev.effort, agy_rev.mode), ("agy", "gemini-4-neon-medium", "pin", "medium", "review-run"))
         agy_ro, _ = agents.resolve_reviewer("agy", cl_builder, executable_review=False, which=which)
         self.assertEqual((agy_ro.agent, agy_ro.model, agy_ro.effort, agy_ro.mode), ("agy", "gemini-4-neon-medium", "medium", "review-read"))
+        # Non-Claude builders (codex and agy) still auto-pick claude opus first.
+        agy_builder = agents.resolve_builder("agy:gemini-4-neon-xhigh", which=which)
+        cl_from_agy, same_cl = agents.resolve_reviewer(None, agy_builder, executable_review=True, which=which)
+        self.assertFalse(same_cl)
+        self.assertEqual((cl_from_agy.agent, cl_from_agy.model, cl_from_agy.model_resolution, cl_from_agy.effort), ("claude", "opus", "alias", "high"))
 
         # extract_effort handles --effort, Codex -c/--config model_reasoning_effort, trimming, quotes, last-wins, and -- termination.
         from sortie_kit.models import extract_effort
@@ -445,8 +455,8 @@ class ReviewContractTests(unittest.TestCase):
             "the source of the expectation and the exact file and line. Put the input, expected and observed results "
             "and a short, self-contained way to repeat the check in `evidence`. Show why the proposed change would fix "
             "the failure while preserving the nearby case. Fit the complete check in the 2,000-character evidence "
-            "field, including how to invoke it without your scratch files. For a build break, missing deliverable or "
-            "lost test coverage, show the exact command or before-and-after evidence that establishes the loss. Retain "
+            "field, including how to invoke it without your scratch files. For a build break or missing deliverable, "
+            "show the exact command or before-and-after evidence that establishes the loss. Retain "
             "other material observations as advice. Never promote an unresolved interpretation to a mandatory edit. "
             "When no defect is demonstrated, apply the verdict rules below. For each independent defect, give one "
             "complete, single-line check in the finding. Include its working directory, setup, input and assertion. It "
@@ -464,6 +474,11 @@ class ReviewContractTests(unittest.TestCase):
             how = p_text.split("## How to Review\n", 1)[1].split("\n## ", 1)[0].splitlines()
             self.assertEqual([line.split(" ", 1)[0] for line in how], ["1.", "2.", "3.", "4.", "5.", "6."])
             self.assertEqual(how[4], step5)
+            self.assertNotIn("lost test coverage", p_text)
+            self.assertIn("dropping or altering user-visible behavior preserved by the original code", p_text)
+            self.assertIn("cookies, flash/error messages, or persisted state) unless explicitly requested by `brief.md`", p_text)
+            self.assertIn("Optional extra tests, speculative edge cases outside normal contract scope", p_text)
+            self.assertIn("Style or personal preference is not a finding.", p_text)
             self.assertTrue(how[2].startswith(rule_f), how[2])
             self.assertIn("requirement conflict", how[2])
             self.assertTrue(how[3].startswith(verify_prefix), how[3])
@@ -678,6 +693,32 @@ class ReviewContractTests(unittest.TestCase):
         ))
         with self.assertRaises(Refused):
             review.parse_review(t3, begin_marker=b3, end_marker=e3, expected_commit=COMMIT, executable=False)
+
+        # ran=True omitting "why" normalizes to ""; ran=False still requires non-empty "why", and bad keys/types stay refused.
+        t_no_why, b_nw, e_nw = self._wrap(self._valid_obj(
+            runs=[
+                {"command": "pytest", "ran": True, "exit_code": 0, "summary": "12 passed"},
+                {"command": "net_test", "ran": False, "exit_code": None, "summary": "", "why": "sandbox blocked"},
+            ]
+        ))
+        parsed_nw = review.parse_review(t_no_why, begin_marker=b_nw, end_marker=e_nw, expected_commit=COMMIT, executable=True)
+        self.assertEqual(parsed_nw["verdict"], "ACCEPT")
+        self.assertEqual(parsed_nw["runs"][0]["why"], "")
+        self.assertEqual(parsed_nw["runs"][1]["why"], "sandbox blocked")
+
+        for bad_run, expected_msg in (
+            ({"command": "pytest", "ran": False, "exit_code": None, "summary": ""}, "invalid run entry"),
+            ({"command": "pytest", "ran": False, "exit_code": None, "summary": "", "why": ""}, "cannot be empty"),
+            ({"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "why": None}, "must be a string"),
+            ({"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "why": 123}, "must be a string"),
+            ({"command": "pytest", "ran": True, "exit_code": 0, "summary": "ok", "extra": 1}, "invalid run entry"),
+            ({"command": "pytest", "ran": True, "exit_code": 0}, "invalid run entry"),
+            ({"command": "pytest", "ran": 1, "exit_code": 0, "summary": "ok"}, "run.ran must be boolean"),
+        ):
+            t_br, b_br, e_br = self._wrap(self._valid_obj(runs=[bad_run]))
+            with self.assertRaises(Refused, msg=repr(bad_run)) as ctx_br:
+                review.parse_review(t_br, begin_marker=b_br, end_marker=e_br, expected_commit=COMMIT, executable=False)
+            self.assertIn(expected_msg, str(ctx_br.exception), repr(bad_run))
 
         # not_met requirement without any finding -> refused
         t4, b4, e4 = self._wrap(self._valid_obj(

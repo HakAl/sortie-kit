@@ -2434,6 +2434,285 @@ class RealOsIntegrationTests(unittest.TestCase):
                 self.assertFalse(rep_ns["accepted"], label)
                 self.assertEqual(rep_ns["stop_reason"], "host_error", label)
 
+        # 8. Real-Git additive test-source edits under --review-when auto:
+        # purely additive test in existing tests/test_app.py skips; line removal, @pytest.mark.skip,
+        # fixture edit, and conftest.py edit all trigger preexisting_test_or_fixture_edited.
+        for case_name, setup_files, edit_fn, expect_skip in (
+            (
+                "additive_test",
+                {"tests/test_app.py": "def test_one():\n    assert 1 == 1\n"},
+                lambda r: (r / "tests/test_app.py").write_text("def test_one():\n    assert 1 == 1\n\ndef test_two():\n    assert 2 == 2\n", encoding="utf-8"),
+                True,
+            ),
+            (
+                "additive_space_and_utf8",
+                {"tests/test_caf\u00e9 space.py": "def test_a():\n    assert True\n"},
+                lambda r: (r / "tests/test_caf\u00e9 space.py").write_text("def test_a():\n    assert True\n\ndef test_b():\n    assert True\n", encoding="utf-8"),
+                True,
+            ),
+            (
+                "delete_test_line",
+                {"tests/test_app.py": "def test_one():\n    assert 1 == 1\n"},
+                lambda r: (r / "tests/test_app.py").write_text("def test_one():\n    assert True\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "additive_pytest_skip",
+                {"tests/test_app.py": "import pytest\n\ndef test_one():\n    assert 1 == 1\n"},
+                lambda r: (r / "tests/test_app.py").write_text("import pytest\n\n@pytest.mark.skip(reason='later')\ndef test_one():\n    assert 1 == 1\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "additive_unittest_skip_attr",
+                {"tests/test_x.py": "import unittest\n\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(1, 2)\n"},
+                lambda r: (r / "tests/test_x.py").write_text("import unittest\n\nclass T(unittest.TestCase):\n    __unittest_skip__ = True\n    def test_one(self):\n        self.assertEqual(1, 2)\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "additive_bare_raise_skiptest",
+                {"tests/test_bare.py": "from unittest import SkipTest, TestCase\n\nclass T(TestCase):\n    def test_one(self):\n        self.assertEqual(1, 2)\n"},
+                lambda r: (r / "tests/test_bare.py").write_text("from unittest import SkipTest, TestCase\n\nclass T(TestCase):\n    def test_one(self):\n        raise SkipTest\n        self.assertEqual(1, 2)\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "additive_go_build_ignore",
+                {"pkg/foo_test.go": "package pkg\n\nimport \"testing\"\n\nfunc TestFoo(t *testing.T) { t.Fatal(\"x\") }\n"},
+                lambda r: (r / "pkg/foo_test.go").write_text("//go:build ignore\n\npackage pkg\n\nimport \"testing\"\n\nfunc TestFoo(t *testing.T) { t.Fatal(\"x\") }\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_replaced_skip_same_hunk",
+                {"tests/app.test.js": "import test from 'node:test';\ntest.skip\n('a', () => {});\ntest\n('b', () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\ntest.skip\n// comment\n('a', () => {});\ntest\n.skip\n('b', () => { throw new Error('x'); });\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_lone_dot_skip_outside_ctx",
+                {"tests/app.test.js": "import test from 'node:test';\ntest\n\n\n\n('b', () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\ntest\n.skip\n\n\n\n('b', () => { throw new Error('x'); });\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_opt_bare_skip",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n  skip: true,\n}, () => { throw new Error('x'); });\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_opt_dquote_skip",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text('import test from \'node:test\';\ntest(\'fails\', {\n  timeout: 1000,\n  "skip": true,\n}, () => { throw new Error(\'x\'); });\n', encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_opt_squote_skip",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n  'skip': true,\n}, () => { throw new Error('x'); });\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_opt_computed_skip",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text('import test from \'node:test\';\ntest(\'fails\', {\n  timeout: 1000,\n  ["skip"]: true,\n}, () => { throw new Error(\'x\'); });\n', encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_opt_comment_bare_skip",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n  skip /* pending */: true,\n}, () => { throw new Error('x'); });\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_opt_comment_quoted_skip",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text('import test from \'node:test\';\ntest(\'fails\', {\n  timeout: 1000,\n  "skip" /* pending */: true,\n}, () => { throw new Error(\'x\'); });\n', encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_opt_comment_computed_skip",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text('import test from \'node:test\';\ntest(\'fails\', {\n  timeout: 1000,\n  [ /* pending */ "skip" ]: true,\n}, () => { throw new Error(\'x\'); });\n', encoding="utf-8"),
+                False,
+            ),
+            *(
+                (
+                    f"node_opt_line_comment_term_{t_name}",
+                    {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                    (lambda term: lambda r: (r / "tests/app.test.js").write_bytes(
+                        f"import test from 'node:test';\ntest('fails', {{\n  timeout: 1000,\n  skip // pending{term}: true,\n}}, () => {{ throw new Error('x'); }});\n".encode("utf-8")
+                    ))(t_val),
+                    False,
+                )
+                for t_name, t_val in (("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r"), ("ls", "\u2028"), ("ps", "\u2029"))
+            ),
+            (
+                "node_opt_line_comment_nel_inside_comment",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n}, () => { throw new Error('x'); });\n"},
+                lambda r: (r / "tests/app.test.js").write_bytes(
+                    "import test from 'node:test';\ntest('fails', {\n  timeout: 1000,\n  skip // part\u0085two\n    : true,\n}, () => { throw new Error('x'); });\n".encode("utf-8")
+                ),
+                False,
+            ),
+            (
+                "node_regex_literal_star_slash_control",
+                {"tests/app.test.js": "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert.equal(1, 1); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert.equal(1, 1); });\ntest('matches', () => { assert.match('foo123', /^foo.*/); });\n", encoding="utf-8"),
+                True,
+            ),
+            (
+                "node_division_unmatched_closer_fails_closed",
+                {"tests/app.test.js": "import test from 'node:test';\ntest('ok', () => {});\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\ntest('ok', () => {});\nconst x = a / b */\n", encoding="utf-8"),
+                False,
+            ),
+            *(
+                (
+                    f"java_line_comment_{j_name}",
+                    {"src/FooTest.java": "class FooTest {\n  @org.junit.jupiter.api.Test\n  void fails() { throw new RuntimeException(); }\n}\n"},
+                    (lambda brk: lambda r: (r / "src/FooTest.java").write_bytes(
+                        f"class FooTest {{\n  @org.junit.jupiter.api // note{brk}.Disabled\n  @org.junit.jupiter.api.Test\n  void fails() {{ throw new RuntimeException(); }}\n}}\n".encode("utf-8")
+                    ))(j_brk),
+                    False,
+                )
+                for j_name, j_brk in (
+                    ("escaped_lf", r"\u000a"),
+                    ("escaped_cr", r"\u000d"),
+                    ("escaped_multi_u_upper_lf", r"\uuuu000A"),
+                    ("escaped_slash2_lf", r"\u005c\\u000a"),
+                    ("escaped_slash2_multi_u_cr", r"\u005c\\uu000d"),
+                    ("escaped_slash4_lf", r"\u005c\\\\u000a"),
+                    ("physical_lf", "\n"),
+                    ("physical_cr", "\r"),
+                )
+            ),
+            (
+                "java_benign_unicode_string_control",
+                {"src/FooTest.java": "class FooTest {\n  @org.junit.jupiter.api.Test\n  void ok() {}\n}\n"},
+                lambda r: (r / "src/FooTest.java").write_text('class FooTest {\n  @org.junit.jupiter.api.Test\n  void ok() {}\n  @org.junit.jupiter.api.Test\n  void accented() { String s = "\\u00e9"; }\n}\n', encoding="utf-8"),
+                True,
+            ),
+            *(
+                (
+                    f"csharp_pp_if_after_code_{c_name}",
+                    {"src/FooTests.cs": "class FooTests {\n  [Fact]\n  public void Fails() { throw new System.Exception(); }\n}\n"},
+                    (lambda brk: lambda r: (r / "src/FooTests.cs").write_bytes(
+                        f"class FooTests {{\n  const int Marker = 1; // note{brk}#if false\n  [Fact]\n  public void Fails() {{ throw new System.Exception(); }}\n  #endif\n}}\n".encode("utf-8")
+                    ))(c_brk),
+                    False,
+                )
+                for c_name, c_brk in (("lf", "\n"), ("cr", "\r"), ("nel", "\u0085"), ("ls", "\u2028"), ("ps", "\u2029"))
+            ),
+            (
+                "node_helper_object_assign_skip",
+                {"tests/app.test.js": "import { describe, test } from 'node:test';\ndescribe('suite', () => {\n  const options = { timeout: 1000 };\n  test('current', options, () => { throw new Error('x'); });\n});\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import { describe, test } from 'node:test';\ndescribe('suite', () => {\n  const options = { timeout: 1000 };\n  Object.assign(options, { skip: true });\n  test('current', options, () => { throw new Error('x'); });\n});\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_helper_object_freeze_alias_skip",
+                {"tests/app.test.js": "import { describe, test as check } from 'node:test';\ndescribe('suite', () => {\n  check(\n    'current',\n    () => { throw new Error('x'); },\n  );\n});\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import { describe, test as check } from 'node:test';\ndescribe('suite', () => {\n  check(\n    'current',\n    Object.freeze({ skip: true }),\n    () => { throw new Error('x'); },\n  );\n});\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_helper_nested_clone_skip",
+                {"tests/app.test.js": "import { describe, test } from 'node:test';\nimport assert from 'node:assert/strict';\ndescribe('suite', () => {\n  const options = { timeout: 1000 };\n  test('current', options, () => { throw new Error('x'); });\n});\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import { describe, test } from 'node:test';\nimport assert from 'node:assert/strict';\ndescribe('suite', () => {\n  const options = { timeout: 1000 };\n  assert.ok(Object.assign(options, structuredClone({ skip: 1 })));\n  test('current', options, () => { throw new Error('x'); });\n});\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_ambiguous_page_skip_fails_closed",
+                {"tests/app.test.js": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nconst page = ({ skip, limit }) => [1, 2, 3, 4].slice(skip, skip + limit);\ntest('ok', () => { assert.equal(1, 1); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\nimport assert from 'node:assert/strict';\nconst page = ({ skip, limit }) => [1, 2, 3, 4].slice(skip, skip + limit);\ntest('ok', () => { assert.equal(1, 1); });\ntest('paginates', () => { assert.deepEqual(page({ skip: 2, limit: 2 }), [3, 4]); });\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "node_plain_additive_offset_control",
+                {"tests/app.test.js": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nconst page = ({ offset, limit }) => [1, 2, 3, 4].slice(offset, offset + limit);\ntest('ok', () => { assert.equal(1, 1); });\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\nimport assert from 'node:assert/strict';\nconst page = ({ offset, limit }) => [1, 2, 3, 4].slice(offset, offset + limit);\ntest('ok', () => { assert.equal(1, 1); });\ntest('paginates', () => { assert.deepEqual(page({ offset: 2, limit: 2 }), [3, 4]); });\n", encoding="utf-8"),
+                True,
+            ),
+            (
+                "node_nearby_skip_control",
+                {"tests/app.test.js": "import test from 'node:test';\ntest.skip('old', () => {});\ntest('ok', () => {});\n"},
+                lambda r: (r / "tests/app.test.js").write_text("import test from 'node:test';\ntest.skip('old', () => {});\ntest('ok', () => {});\ntest('new_case', () => {});\n", encoding="utf-8"),
+                True,
+            ),
+            (
+                "delete_bare_suffix_outside_tests",
+                {"pkg/_test.py": "import unittest\n\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"},
+                lambda r: (r / "pkg/_test.py").unlink(),
+                False,
+            ),
+            (
+                "replace_bare_spec_outside_tests",
+                {"pkg/_spec.rb": "describe 'x' do\n  it('works') { expect(1).to eq(1) }\nend\n"},
+                lambda r: (r / "pkg/_spec.rb").write_text("describe 'x' do\n  it('works') { expect(true).to eq(true) }\nend\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "additive_fixture",
+                {"tests/fixtures/sample.py": "DATA = [1]\n"},
+                lambda r: (r / "tests/fixtures/sample.py").write_text("DATA = [1]\nEXTRA = [2]\n", encoding="utf-8"),
+                False,
+            ),
+            (
+                "additive_conftest",
+                {"tests/conftest.py": "VALUE = 1\n"},
+                lambda r: (r / "tests/conftest.py").write_text("VALUE = 1\nOTHER = 2\n", encoding="utf-8"),
+                False,
+            ),
+        ):
+            repo_ad = self.root / f"rw_add_{case_name}"
+            _init_repo(repo_ad)
+            for rel, body in setup_files.items():
+                p = repo_ad / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+            _git(repo_ad, "add", ".")
+            _git(repo_ad, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "setup tests")
+
+            class _AdditiveCaseRunner:
+                def __init__(self, target: Path, fn) -> None:
+                    self.target = target
+                    self.fn = fn
+                    self.reviewer_calls = 0
+
+                def run(self, argv, *, cwd, timeout_seconds, env=None) -> ExecResult:
+                    if argv[0].endswith("codex"):
+                        self.fn(self.target)
+                        _git(self.target, "add", ".")
+                        _git(self.target, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "edit")
+                        return ExecResult(0, False, 0.1, b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n', b"")
+                    self.reviewer_calls += 1
+                    review_md = (Path(cwd) / "REVIEW.md").read_text(encoding="utf-8")
+                    nonce = review_md.split("===BEGIN-SORTIE-REVIEW-", 1)[1].split("===", 1)[0]
+                    payload = {
+                        "schema": "sortie.review.v1", "target": {"kind": "commit", "commit": export.git_head(self.target)}, "verdict": "ACCEPT",
+                        "requirements": [{"asked": "x", "status": "met", "where": "tests/test_app.py:1"}],
+                        "runs": [{"command": "ok", "ran": True, "exit_code": 0, "summary": "ok", "why": ""}],
+                        "findings": [], "prior": [], "examined": ["tests/test_app.py"], "not_examined": [],
+                    }
+                    body = f"===BEGIN-SORTIE-REVIEW-{nonce}===\n{json.dumps(payload)}\n===END-SORTIE-REVIEW-{nonce}===\n"
+                    return ExecResult(0, False, 0.1, (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": body}) + "\n").encode("utf-8"), b"")
+
+            out_ad = self.root / f"rw_add_out_{case_name}"
+            r_ad = _AdditiveCaseRunner(repo_ad, edit_fn)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_ad = cli.main(
+                    ["run", str(repo_ad), str(direction), "--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5", "--review-when", "auto", "--out", str(out_ad)],
+                    which=which, runner=r_ad, admission=LocalAdmission(stream=io.StringIO()),
+                    sandbox_check=lambda seat, **_kw: seat,
+                )
+            self.assertEqual(rc_ad, 0, case_name)
+            rep_ad = json.loads((out_ad / "report.json").read_text(encoding="utf-8"))
+            if expect_skip:
+                self.assertEqual(r_ad.reviewer_calls, 0, case_name)
+                self.assertTrue(rep_ad.get("review_skipped"), case_name)
+            else:
+                self.assertEqual(r_ad.reviewer_calls, 1, case_name)
+                self.assertIn("preexisting_test_or_fixture_edited", rep_ad["review_gate"]["reasons"], case_name)
+
     def test_real_git_auto_with_verify_repair_cmd_interaction(self) -> None:
         from contextlib import redirect_stderr, redirect_stdout
         import io

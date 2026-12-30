@@ -19,7 +19,7 @@ MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\Z")
 FAMILY_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 
 PLACEHOLDERS = ("{prompt}", "{model}", "{cwd}")
-REVIEW_ORDER = ("claude", "codex", "agy")
+REVIEW_ORDER = ("claude", "agy", "codex")
 PROFILE_LIMIT = 64 * 1024
 
 ALLOWED_FIELDS = {

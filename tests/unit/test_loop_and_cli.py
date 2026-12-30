@@ -1890,7 +1890,9 @@ class LoopAndCliTests(unittest.TestCase):
         # 1. Dry-run prints effective provider, model, effort, resolution with zero API calls.
         for label, extra_args, exp in (
             ("alias", ["--builder", "codex:gpt-6.1-sol"], ("claude", "opus", "high", "alias")),
-            ("pin-codex", ["--builder", "claude"], ("codex", "gpt-6.3-astra", "medium", "pin")),
+            ("alias-from-agy", ["--builder", "agy:gemini-4-neon-xhigh"], ("claude", "opus", "high", "alias")),
+            ("pin-agy-auto", ["--builder", "claude"], ("agy", "gemini-4-neon-medium", "medium", "pin")),
+            ("pin-codex-explicit", ["--builder", "claude", "--reviewer", "codex"], ("codex", "gpt-6.3-astra", "medium", "pin")),
             ("pin-agy", ["--builder", "claude", "--reviewer", "agy"], ("agy", "gemini-4-neon-medium", "medium", "pin")),
             ("pin-agy-ro", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], ("agy", "gemini-4-neon-medium", "medium", "pin")),
             ("explicit", ["--builder", "codex:gpt-6.1-sol", "--reviewer", "claude:claude-sonnet-5-5"], ("claude", "claude-sonnet-5-5", "high", "explicit")),
@@ -1907,6 +1909,15 @@ class LoopAndCliTests(unittest.TestCase):
             self.assertIn(f"model={exp[1]}", txt, label)
             self.assertIn(f"effort={exp[2]}", txt, label)
             self.assertIn(f"resolution={exp[3]}", txt, label)
+        # Without agy installed, --builder claude falls back to codex.
+        which_no_agy = lambda exe: f"/usr/bin/{exe}" if exe in {"claude", "codex"} else None
+        buf_fb = io.StringIO()
+        self.assertEqual(
+            cli.main(["run", str(self.repo), str(self.direction), "--builder", "claude", "--dry-run"], which=which_no_agy, git_ops=FakeGitOps([BASE]), admission=LocalAdmission(stream=buf_fb)),
+            0,
+        )
+        self.assertIn("provider=codex", buf_fb.getvalue())
+        self.assertIn("model=gpt-6.3-astra", buf_fb.getvalue())
 
         class _NonceRunner:
             def __init__(self, git_obj: FakeGitOps, handlers: list) -> None:
@@ -2164,10 +2175,11 @@ class LoopAndCliTests(unittest.TestCase):
         self.assertIn(f"- Reviewer override: pass --reviewer AGENT:MODEL to override (logs: `{exp_cl_logs[0]}`, `{exp_cl_logs[1]}`)", md_cl)
         self.assertNotIn("did not respond", md_cl)
 
-        # 2. Failed agy/codex pins record fixed host error + override_hint + log paths.
-        for label, extra_args, err_b in (
-            ("agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-neon-medium' was not found\n"),
-            ("codex", ["--builder", "claude"], b"Error: model not found\n"),
+        # 2. Failed agy/codex pins (auto-picked and explicit) record fixed host error + override_hint + log paths.
+        for label, exp_agent, extra_args, err_b in (
+            ("agy-auto", "agy", ["--builder", "claude"], b"Error: Model 'gemini-4-neon-medium' was not found\n"),
+            ("agy-ro", "agy", ["--builder", "claude", "--reviewer", "agy", "--reviewer-reads"], b"Error: Model 'gemini-4-neon-medium' was not found\n"),
+            ("codex", "codex", ["--builder", "claude", "--reviewer", "codex"], b"Error: model not found\n"),
         ):
             out_pin = self.root / f"out-pin-{label}"
             r_pin = FakeRunner([ExecResult(0, False, 2.0, _claude_stdout("built"), b""), ExecResult(1, False, 1.0, b"", err_b)])
@@ -2177,6 +2189,7 @@ class LoopAndCliTests(unittest.TestCase):
             )
             self.assertEqual(rc_pin, 1, label)
             rep_pin = json.loads((out_pin / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_pin["reviewer"]["agent"], exp_agent, label)
             self.assertEqual(rep_pin["stop_reason"], "review_invalid", label)
             self.assertEqual(rep_pin["reviewer"]["model_id_status"], "id not observed", label)
             self.assertEqual(rep_pin["reviewer"].get("override_hint"), "pass --reviewer AGENT:MODEL to override", label)

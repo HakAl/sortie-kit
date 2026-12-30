@@ -395,6 +395,7 @@ def git_diff_gate_raw(
         out["patch_bytes"] = len(patch_data)
         out["patch_truncated"] = patch_trunc
         out["patch_has_nul"] = b"\x00" in patch_data
+        out["patch_data"] = patch_data
     return out
 
 

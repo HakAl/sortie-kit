@@ -20,9 +20,11 @@ developer's own OS account in a local Git repository:
   `evidence/HOST.md` if they could not be created) and relies on each reviewer
   CLI's own sandbox (`claude --settings sandbox`, `codex --sandbox
   workspace-write`, `agy --sandbox --settings`). Because `agy` defines
-  `review_run_argv`, `sortie run` can auto-select `agy` for executable review
-  without `--reviewer` when `claude` and `codex` are unavailable or share the
-  builder's model family. For `claude`, web tools are explicitly denied
+  `review_run_argv` and auto-pick order is `claude`, `agy`, `codex`, `sortie run`
+  auto-selects `agy` for executable review without `--reviewer` whenever `claude`
+  is unavailable or shares the builder's model family (for example, any Claude
+  builder when `agy` is installed); pass `--reviewer codex` to avoid `agy`'s
+  built-in web search. For `claude`, web tools are explicitly denied
   (`--disallowedTools Agent WebFetch WebSearch`) and the CLI sandbox blocks
   host-repo writes and outbound network while allowing writes to system
   temporary directories (such as `/tmp`). For `codex`, `--sandbox

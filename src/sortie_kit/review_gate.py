@@ -8,6 +8,13 @@ from typing import Any, Callable
 
 from . import mask
 from .models import Refused, RunConfig
+from .review_gate_diff import (
+    _SPECIAL_MODES,
+    is_purely_additive_test_source_edit,
+    is_test_config_path,
+    is_test_or_fixture_path,
+    parse_patch_sections,
+)
 
 REVIEW_WHEN_CHOICES: tuple[str, ...] = ("always", "auto", "never")
 DEFAULT_REVIEW_MIN_LINES = 40
@@ -20,29 +27,16 @@ STOP_REVIEW_SKIPPED = "review_skipped_by_policy"
 GATE_TIMEOUT_SECONDS = 30.0
 MAX_BLOB_SCAN_BYTES = 1024 * 1024
 MAX_TOTAL_BLOB_SCAN_BYTES = 4 * 1024 * 1024
-_MAX_RECORDED_PATHS = 16
-_SPECIAL_MODES = ("120000", "160000")
 _ZERO_OID_RE = re.compile(r"^0+\Z")
+_MODE_RE = re.compile(r"^[0-7]{6}\Z")
+_OID_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
+_STATUS_RE = re.compile(r"^[AMDTUXB]\Z")
+_MAX_RECORDED_PATHS = 16
 _KIT_ROUND0_OUT_FILES = (
     "round-0-builder-prompt.md",
     "round-0-builder.stdout.log",
     "round-0-builder.stderr.log",
 )
-
-_MODE_RE = re.compile(r"^[0-7]{6}\Z")
-_OID_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
-_STATUS_RE = re.compile(r"^[AMDTUXB]\Z")
-
-_TEST_CONFIG_RE = re.compile(
-    r"(?:^|/)(?:conftest\.py|\.?pytest\.ini|tox\.ini|noxfile\.py|pyproject\.toml|setup\.cfg|package\.json|jest\.config\.[^/]+|vitest\.config\.[^/]+|\.mocharc(?:\.[^/]+)?)\Z",
-    re.IGNORECASE,
-)
-_TEST_OR_FIXTURE_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|specs?|fixtures?|testdata|__snapshots__)/"
-    r"|(?:^|/)test_[^/]+\Z|_tests?\.[^/]+\Z|_specs?\.[^/]+\Z|\.(?:spec|test|snap)\.[^/]+\Z|\.snap\Z|(?:^|/)tests?\.[^/]+\Z",
-    re.IGNORECASE,
-)
-_CAMEL_TEST_RE = re.compile(r"Tests?\.[A-Za-z0-9]+\Z")
 
 
 def _check_threshold(name: str, value: int | None, upper: int) -> None:
@@ -120,15 +114,16 @@ def safe_diff_numstat(git: Any, repo: Path, base_head: str, head_cur: str) -> di
         return {"files_touched": 0, "lines_added": 0, "lines_deleted": 0, "unavailable": True}
 
 
-def is_test_config_path(path: str) -> bool:
-    return bool(_TEST_CONFIG_RE.search(path))
-
-
-def is_test_or_fixture_path(path: str) -> bool:
-    if _TEST_CONFIG_RE.search(path) or _TEST_OR_FIXTURE_RE.search(path):
-        return True
-    base = path.rsplit("/", 1)[-1]
-    return bool(_CAMEL_TEST_RE.search(base))
+def _kit_round0_out_entries(out_path: Path, repo: Path, *, out_in_working_tree: bool) -> frozenset[str]:
+    if not out_in_working_tree:
+        return frozenset()
+    try:
+        out_real = Path(os.path.realpath(out_path))
+        repo_real = Path(os.path.realpath(repo))
+        rel_dir = out_real.relative_to(repo_real)
+    except (OSError, ValueError):
+        return frozenset()
+    return frozenset(f"?? {(rel_dir / name).as_posix()}" for name in _KIT_ROUND0_OUT_FILES)
 
 
 def parse_numstat_z(raw: bytes) -> list[tuple[int | None, int | None, str]]:
@@ -140,8 +135,7 @@ def parse_numstat_z(raw: bytes) -> list[tuple[int | None, int | None, str]]:
     rows: list[tuple[int | None, int | None, str]] = []
     seen: set[str] = set()
     for item in raw.removesuffix(b"\x00").split(b"\x00"):
-        entry = item.decode("utf-8", "surrogateescape")
-        parts = entry.split("\t", 2)
+        parts = item.decode("utf-8", "surrogateescape").split("\t", 2)
         if len(parts) != 3 or not parts[2]:
             raise Refused("malformed git diff --numstat -z entry")
         a_s, d_s, path = parts
@@ -173,19 +167,11 @@ def parse_raw_z(raw: bytes) -> list[tuple[str, str, str, str, str, str]]:
             hdr = parts[i].decode("ascii")
         except UnicodeDecodeError as exc:
             raise Refused("non-ASCII header in git diff --raw -z output") from exc
-        if not hdr.startswith(":"):
-            raise Refused("malformed git diff --raw -z header")
-        toks = hdr[1:].split(" ")
+        toks = hdr[1:].split(" ") if hdr.startswith(":") else []
         if len(toks) != 5:
-            raise Refused("malformed git diff --raw -z header tokens")
+            raise Refused("malformed git diff --raw -z header")
         old_m, new_m, old_oid, new_oid, status = toks
-        if (
-            not _MODE_RE.fullmatch(old_m)
-            or not _MODE_RE.fullmatch(new_m)
-            or not _OID_RE.fullmatch(old_oid)
-            or not _OID_RE.fullmatch(new_oid)
-            or not _STATUS_RE.fullmatch(status)
-        ):
+        if not (_MODE_RE.fullmatch(old_m) and _MODE_RE.fullmatch(new_m) and _OID_RE.fullmatch(old_oid) and _OID_RE.fullmatch(new_oid) and _STATUS_RE.fullmatch(status)):
             raise Refused("invalid fields in git diff --raw -z header")
         path = parts[i + 1].decode("utf-8", "surrogateescape")
         if not path or path in seen:
@@ -202,10 +188,7 @@ def _scan_blobs_for_nul(
     *,
     rem_fn: Callable[[], float],
 ) -> tuple[bool, bool]:
-    """Read committed old/new blobs boundedly to detect NUL bytes independent of diff attributes.
-
-    Returns (blob_has_nul, inspection_failed).
-    """
+    """Read committed old/new blobs boundedly to detect NUL bytes independent of diff attributes."""
     if not hasattr(git, "read_blob"):
         return False, True
     scanned = 0
@@ -227,18 +210,6 @@ def _scan_blobs_for_nul(
             if b"\x00" in blob:
                 return True, False
     return False, False
-
-
-def _kit_round0_out_entries(out_path: Path, repo: Path, *, out_in_working_tree: bool) -> frozenset[str]:
-    if not out_in_working_tree:
-        return frozenset()
-    try:
-        out_real = Path(os.path.realpath(out_path))
-        repo_real = Path(os.path.realpath(repo))
-        rel_dir = out_real.relative_to(repo_real)
-    except (OSError, ValueError):
-        return frozenset()
-    return frozenset(f"?? {(rel_dir / name).as_posix()}" for name in _KIT_ROUND0_OUT_FILES)
 
 
 def _mask_paths(paths: list[str]) -> list[str]:
@@ -355,22 +326,36 @@ def evaluate_review_gate(
                 )
                 num_rows = parse_numstat_z(raw_data["numstat_raw"])
                 meta_rows = parse_raw_z(raw_data["raw_meta"])
-                if len(num_rows) != len(meta_rows) or {p for _, _, p in num_rows} != {p for _, _, _, _, _, p in meta_rows}:
+                num_by_path = {p: (a, d) for a, d, p in num_rows}
+                if len(num_rows) != len(meta_rows) or set(num_by_path) != {p for _, _, _, _, _, p in meta_rows}:
                     raise Refused("git diff --numstat and --raw path sets diverged")
                 files_touched = len(num_rows)
                 lines_changed = sum((a or 0) + (d or 0) for a, d, _ in num_rows)
                 binary_files = sum(1 for a, d, _ in num_rows if a is None or d is None)
+                patch_sections = None
                 if include_patch:
                     patch_bytes = int(raw_data["patch_bytes"])
                     patch_truncated = bool(raw_data["patch_truncated"])
                     patch_has_nul = bool(raw_data.get("patch_has_nul", False))
-                for old_m, new_m, _old_oid, _new_oid, status, path in meta_rows:
+                    raw_patch = raw_data.get("patch_data")
+                    if isinstance(raw_patch, (bytes, bytearray)) and not patch_truncated:
+                        patch_sections = parse_patch_sections(bytes(raw_patch))
+                for old_m, new_m, old_oid, new_oid, status, path in meta_rows:
                     if old_m in _SPECIAL_MODES or new_m in _SPECIAL_MODES:
                         special_mode_paths.append(path)
-                    if status in ("M", "D", "T") and is_test_or_fixture_path(path):
+                    if status in ("D", "T") and is_test_or_fixture_path(path):
                         edited_test_paths.append(path)
                     elif status == "A" and is_test_config_path(path):
                         edited_test_paths.append(path)
+                    elif status == "M" and is_test_or_fixture_path(path):
+                        added, deleted = num_by_path[path]
+                        if not is_purely_additive_test_source_edit(
+                            path=path, old_m=old_m, new_m=new_m,
+                            old_oid=old_oid, new_oid=new_oid,
+                            added=added, deleted=deleted,
+                            patch_sections=patch_sections, patch_truncated=patch_truncated,
+                        ):
+                            edited_test_paths.append(path)
                 stats_ok = True
             except (Refused, OSError, KeyError, TypeError, ValueError):
                 reasons.append("git_diff_inspection_failed")
