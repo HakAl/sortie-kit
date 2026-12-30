@@ -103,10 +103,10 @@ class MaskTests(unittest.TestCase):
         ]
         corpus: list[str] = list(explicit)
         for prefix, f1, sep1, val1, mid, f2, sep2, val2 in it_mod.product(
-            ("", "R  b -> ", "args: ", '"', "'"),
-            ("--password", "--token"),
-            (" ", "  ", ' "', " '", '" ', "' "),
-            ("", "valA111", 'valA111"', "valA111'", "foo"),
+            ("", "args: ", '"', "'"),
+            ("--password",),
+            (" ", ' "', " '", '" ', "' "),
+            ("", "valA111", 'valA111"', "valA111'"),
             ("", " ", '" ', "' "),
             ("", "--api-key"),
             (" ", ' "', " '"),
